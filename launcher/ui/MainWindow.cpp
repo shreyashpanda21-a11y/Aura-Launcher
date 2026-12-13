@@ -435,6 +435,31 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     view->setFocus();
 
     retranslateUi();
+
+    // Built-in default Aura Farming background
+    setStyleSheet(QStringLiteral(R"(
+        QMainWindow {
+            border-image: url(:/background.png) 0 0 0 0 stretch stretch;
+        }
+        QMainWindow > QWidget#centralWidget {
+            background: transparent;
+            border: none;
+        }
+        QMainWindow > QToolBar {
+            background-color: rgba(12, 20, 26, 165);
+            border: none;
+            color: #e8f5ee;
+        }
+        QMainWindow > QToolBar QToolButton {
+            color: #e8f5ee;
+        }
+        QMainWindow > QStatusBar {
+            background-color: rgba(12, 20, 26, 185);
+            color: #e8f5ee;
+        }
+    )"));
+    view->setStyleSheet(QStringLiteral("background: transparent; border: none; color: #e8f5ee;"));
+    view->viewport()->setAutoFillBackground(false);
 }
 
 // macOS always has a native menu bar, so these fixes are not applicable
@@ -657,7 +682,7 @@ void MainWindow::repopulateAccountsMenu()
 
     auto accounts = APPLICATION->accounts();
     MinecraftAccountPtr defaultAccount = accounts->defaultAccount();
-    
+
     bool canChangeSkin = defaultAccount && (defaultAccount->accountType() == AccountType::MSA) && !defaultAccount->isActive();
     ui->actionManageSkins->setEnabled(canChangeSkin);
 
