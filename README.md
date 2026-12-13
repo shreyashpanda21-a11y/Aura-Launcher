@@ -1,76 +1,72 @@
-> [!CAUTION]
-> **There's now malicious links in the wild that disguise themselves as this project.**
->
-> Make sure that you download PineconeMC from `elyprismlauncher.github.io` and/or `pineconemc.ru`.
+# Aura Farming Launcher
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="/program_info/ru.pineconemc.launcher.logo-darkmode.svg">
-  <source media="(prefers-color-scheme: light)" srcset="/program_info/ru.pineconemc.launcher.logo.svg">
-  <img alt="ru.pineconemc.launcher" src="/program_info/ru.pineconemc.launcher.logo.svg" width="40%">
-</picture>
-</p>
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Build Status](https://github.com/shreyashpanda21-a11y/Launcher/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/shreyashpanda21-a11y/Launcher/actions/workflows/build.yml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](#installation)
 
-<p align="center">
-  This <b>fork</b> of Prism Launcher adds integrated support for Ely.by accounts (MSA accounts can still be used)<br />
-  <br />This is <b>not</b> endorsed by Prism Launcher or Ely.by.
-</p>
+A customized, rebranded Minecraft launcher forked from [PineconeMC (ElyPrismLauncher)](https://github.com/ElyPrismLauncher/Launcher) and [Prism Launcher](https://github.com/PrismLauncher/PrismLauncher), focused on clean visual styling, portable Windows builds, and distraction-free instance management.
 
-## Why this fork?
+<!-- Uncomment and add a screenshot once your build is running:
+![Aura Farming Launcher Preview](docs/screenshot.png)
+-->
 
-There are already quite a few forks out in the wild that add Ely.by support and/or disable the Microsoft account requirement. This fork goes beyond simply adding a login-password prompt and authlib-injector download.
+## Features
 
-- Modern and secure login: PineconeMC uses OAuth2 to log you in. This means that your credentials are never transferred to the launcher. Instead, you log into your account on the official Ely.by page in the browser, and Ely.by gives the launcher a token to access your account with limited privileges.
-- Skins support on servers: All other forks rely exclusively on authlib-injector to patch Minecraft to support Ely.by. But authlib-injector can't provide skins on servers that don't have a special skins plugin installed. PineconeMC uses Ely.by's official Authlib patches, allowing you to see skins anywhere
+- **Isolated Instances:** Keep Minecraft versions, saves, configs, shaders, and mods completely separate.
+- **Modloader & Mod Management:** Install and manage Fabric, Forge, NeoForge, Quilt, and browse mods or modpacks directly from Modrinth.
+- **Portable by Default:** Extract and run from any folder without modifying system files.
+- **Full Visual Customization:** Supports custom Qt themes (`themes/`), SVG icon packs (`iconthemes/`), and custom mascots (`catpacks/`).
+- **Clean Interface:** Removed external news feeds and streamlined branding for a minimal desktop workflow.
+- **Java Management:** Detect local JDKs or manage per-instance Java versions and JVM arguments.
 
-## Installation
+## Installation (Windows x64)
 
-- All downloads and instructions for PineconeMC can be found on the [Releases](https://github.com/ElyPrismLauncher/Launcher/releases/latest) page.
-- Last build status can be found in the [GitHub Actions](https://github.com/ElyPrismLauncher/Launcher/actions) tab.
+1. Go to the **[Releases](https://github.com/shreyashpanda21-a11y/Launcher/releases)** page (or open the latest passing run under **[Actions](https://github.com/shreyashpanda21-a11y/Launcher/actions)** and scroll to **Artifacts**).
+2. Download the Windows x64 Portable `.zip` archive (`Windows-MSVC` or `Windows-MinGW-w64`).
+3. Extract the `.zip` into a clean folder (for example, `C:\AuraFarmingLauncher`).
+4. Launch **`AuraFarmingLauncher.exe`**.
 
-### Development Builds
+> **Windows SmartScreen:** Because community builds are not code-signed, Windows Defender SmartScreen may display an "Unrecognized app" prompt on first launch. Click **More info** → **Run anyway** to proceed.
 
-Please understand that these builds are not intended for most users. There may be bugs, and other instabilities. You have been warned.
+## Customizing Themes & Icons
 
-There are development builds available through:
+To apply custom styling in a portable build, place your packs inside the extracted launcher directory and enable them under **Settings → Appearance**:
 
-- [GitHub Actions](https://github.com/ElyPrismLauncher/Launcher/actions) (includes builds from pull requests opened by contributors)
-- [nightly.link](https://nightly.link/ElyPrismLauncher/Launcher/workflows/build/develop) (this will always point only to the latest version of develop)
+- `themes/` — Custom QSS stylesheets and color palettes
+- `iconthemes/` — Custom SVG toolbar and UI icon sets
+- `catpacks/` — Custom background mascots
 
-These have debug information in the binaries, so their file sizes are relatively larger.
+## Building from Source
 
-## Community & Support
+### Cloud Build (GitHub Actions)
 
-Feel free to create a GitHub issue if you find a bug or want to suggest a new feature. We have a Discord server where other community members can help you:
+1. Fork this repository and enable **GitHub Actions** in the **Actions** tab.
+2. Select the **Build** workflow and click **Run workflow** on the `develop` branch.
+3. Download the compiled `.zip` from **Artifacts** once the Windows x64 job completes.
 
-[![Octol1ttle's Studio Discord server](https://discordapp.com/api/guilds/1201522867901313045/widget.png?style=banner3)](https://discord.gg/5kcBCvnbTp)
+### Local Build Requirements
 
-## Building
+- **CMake** 3.25+
+- **Qt** 6.8+ (`Core`, `Widgets`, `Concurrent`, `Network`, `Xml`, `NetworkAuth`, `OpenGL`)
+- **C++20** compiler (MSVC or MinGW-w64)
+- **Extra CMake Modules (ECM)**, **cmark**, **zlib**, **libarchive**, **libqrencode**, and **toml++**
 
-If you want to build PineconeMC yourself, check the [build instructions](https://prismlauncher.org/wiki/development/build-instructions).
+## API Keys Notice
 
-## The following comes from the original Prism Launcher README
+In accordance with third-party platform terms, upstream API keys (Microsoft, CurseForge, Ely.by) are omitted from this fork by default. To enable those integrations in your own builds, supply your own keys via CMake cache variables (`Launcher_MSA_CLIENT_ID`, `Launcher_CURSEFORGE_API_KEY`, `Launcher_ELY_CLIENT_ID`).
 
-### Forking/Redistributing/Custom builds policy
+## Credits & Acknowledgments
 
-You are free to fork, redistribute and provide custom builds as long as you follow the terms of the [license](LICENSE) (this is a legal responsibility), and if you made code changes rather than just packaging a custom build, please do the following as a basic courtesy:
+Aura Farming Launcher is built upon the work of the open-source Minecraft launcher community:
 
-- Make it clear that your fork is not Prism Launcher and is not endorsed by or affiliated with the Prism Launcher project (<https://prismlauncher.org>).
-- Go through [CMakeLists.txt](CMakeLists.txt) and change Prism Launcher's API keys to your own or set them to empty strings (`""`) to disable them (this way the program will still compile but the functionality requiring those keys will be disabled).
+- [ElyPrismLauncher / PineconeMC](https://github.com/ElyPrismLauncher/Launcher)
+- [Prism Launcher](https://github.com/PrismLauncher/PrismLauncher)
+- PolyMC & MultiMC Contributors
 
-If you have any questions or want any clarification on the above conditions please make an issue and ask us.
+## License
 
-If you are just building Prism Launcher for your distribution, please make sure to set the `Launcher_BUILD_PLATFORM` to a slug representing your distribution. Examples are `archlinux`, `fedora` and `nixpkgs`.
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0-only)** — see the [LICENSE](LICENSE) file for details.
 
-Note that if you build this software without removing the provided API keys in [CMakeLists.txt](CMakeLists.txt) you are accepting the following terms and conditions:
+---
 
-- [Microsoft Identity Platform Terms of Use](https://docs.microsoft.com/en-us/legal/microsoft-identity-platform/terms-of-use)
-- [CurseForge 3rd Party API Terms and Conditions](https://support.curseforge.com/en/support/solutions/articles/9000207405-curse-forge-3rd-party-api-terms-and-conditions)
-
-If you do not agree with these terms and conditions, then remove the associated API keys from the [CMakeLists.txt](CMakeLists.txt) file by setting them to an empty string (`""`).
-
-### License [![https://github.com/PrismLauncher/PrismLauncher/blob/develop/LICENSE](https://img.shields.io/github/license/PrismLauncher/PrismLauncher?label=License&logo=gnu&color=C4282D)](LICENSE)
-
-All launcher code is available under the GPL-3.0-only license.
-
-The logo and related assets are under the CC BY-SA 4.0 license.
+*Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.*
