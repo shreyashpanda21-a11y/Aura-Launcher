@@ -45,6 +45,10 @@
 
 #include "InstanceView.h"
 
+namespace {
+constexpr int kHeaderGap = 8;
+}  // namespace
+
 VisualGroup::VisualGroup(QString text, InstanceView* view) : view(view), text(std::move(text)), collapsed(false) {}
 
 VisualGroup::VisualGroup(const VisualGroup* other) : view(other->view), text(other->text), collapsed(other->collapsed) {}
@@ -52,7 +56,12 @@ VisualGroup::VisualGroup(const VisualGroup* other) : view(other->view), text(oth
 void VisualGroup::update()
 {
     auto temp_items = items();
-    auto itemsPerRow = view->itemsPerRow();
+    if (temp_items.isEmpty()) {
+        rows.clear();
+        return;
+    }
+
+    const int itemsPerRow = qMax(1, view->itemsPerRow());
 
     int numRows = qMax(1, qCeil((qreal)temp_items.size() / (qreal)itemsPerRow));
     rows = QList<VisualRow>(numRows);
@@ -69,7 +78,7 @@ void VisualGroup::update()
             if (currentRow >= rows.size()) {
                 currentRow = rows.size() - 1;
             }
-            offsetFromTop += maxRowHeight + 5;
+            offsetFromTop += maxRowHeight + view->m_spacing;
             positionInRow = 0;
             maxRowHeight = 0;
         }
@@ -105,12 +114,18 @@ QPair<int, int> VisualGroup::positionOf(const QModelIndex& index) const
 int VisualGroup::rowTopOf(const QModelIndex& index) const
 {
     auto position = positionOf(index);
+    if (position.second < 0 || position.second >= rows.size()) {
+        return 0;
+    }
     return rows[position.second].top;
 }
 
 int VisualGroup::rowHeightOf(const QModelIndex& index) const
 {
     auto position = positionOf(index);
+    if (position.second < 0 || position.second >= rows.size()) {
+        return 0;
+    }
     return rows[position.second].height;
 }
 
@@ -118,17 +133,15 @@ VisualGroup::HitResults VisualGroup::hitScan(const QPoint& pos) const
 {
     VisualGroup::HitResults results = VisualGroup::NoHit;
     int y_start = verticalPosition();
-    int body_start = y_start + headerHeight();
+    int body_start = y_start + headerHeight() + kHeaderGap;
     int body_end = body_start + contentHeight();
     int y = pos.y();
-    // int x = pos.x();
     if (y < y_start) {
         results = VisualGroup::NoHit;
     } else if (y < body_start) {
         results = VisualGroup::HeaderHit;
         int collapseSize = headerHeight() - 4;
 
-        // the icon
         QRect iconRect = QRect(view->m_leftMargin + 2, 2 + y_start, view->width() - 4, collapseSize);
         if (iconRect.contains(pos)) {
             results |= VisualGroup::CheckboxHit;
@@ -150,15 +163,15 @@ void VisualGroup::drawHeader(QPainter* painter, const QStyleOptionViewItem& opti
 
     QPen pen;
     pen.setWidth(2);
-    QColor penColor = option.palette.text().color();
-    penColor.setAlphaF(0.6f);
+    QColor penColor = QColor(232, 245, 238);
+    penColor.setAlphaF(0.85f);
     pen.setColor(penColor);
     painter->setPen(pen);
     painter->setRenderHint(QPainter::Antialiasing);
 
     // sizes and offsets, to keep things consistent below
-    const int arrowOffsetLeft = fontMetrics.height() / 2 + 7;
-    const int textOffsetLeft = arrowOffsetLeft * 2;
+    const int arrowOffsetLeft = optRect.left() + fontMetrics.height() / 2 + 4;
+    const int textOffsetLeft = arrowOffsetLeft + fontMetrics.height() / 2 + 8;
     const int centerHeight = optRect.top() + fontMetrics.height() / 2;
     const QString& textToDraw = text.isEmpty() ? QObject::tr("Ungrouped") : text;
 
@@ -194,25 +207,28 @@ void VisualGroup::drawHeader(QPainter* painter, const QStyleOptionViewItem& opti
 
     // BEGIN: horizontal line
     {
-        penColor.setAlphaF(0.05f);
+        penColor.setAlphaF(0.18f);
         pen.setColor(penColor);
         painter->setPen(pen);
-        // startPoint is left + arrow + text + space
         const int startPoint =
-            optRect.left() + fontMetrics.height() + fontMetrics.size(Qt::AlignLeft | Qt::AlignVCenter, textToDraw).width() + 20;
+            textOffsetLeft + fontMetrics.size(Qt::AlignLeft | Qt::AlignVCenter, textToDraw).width() + 14;
         painter->setRenderHint(QPainter::Antialiasing, false);
         QPolygon polygon;
-        // for some reason the height (yPos) doesn't look centered, so we are adding 1 to the center height
         const int lineHeight = centerHeight + 1;
-        polygon << QPoint(startPoint, lineHeight) << QPoint(optRect.right() - 3, lineHeight);
-        painter->drawPolyline(polygon);
+        if (startPoint < optRect.right() - 3) {
+            polygon << QPoint(startPoint, lineHeight) << QPoint(optRect.right() - 3, lineHeight);
+            painter->drawPolyline(polygon);
+        }
     }
     // END: horizontal line
 }
 
 int VisualGroup::totalHeight() const
 {
-    return headerHeight() + contentHeight();
+    if (collapsed) {
+        return headerHeight();
+    }
+    return headerHeight() + kHeaderGap + contentHeight();
 }
 
 int VisualGroup::headerHeight()
@@ -224,18 +240,11 @@ int VisualGroup::headerHeight()
     const int height = fontMetrics.height() + 1 /* 1 pixel-width gradient */
                        + 11 /* top and bottom separation */;
     return height;
-    /*
-    int raw = view->viewport()->fontMetrics().height() + 4;
-    // add english. maybe. depends on font height.
-    if (raw % 2 == 0)
-        raw++;
-    return std::min(raw, 25);
-    */
 }
 
 int VisualGroup::contentHeight() const
 {
-    if (collapsed) {
+    if (collapsed || rows.isEmpty()) {
         return 0;
     }
     auto last = rows[numRows() - 1];

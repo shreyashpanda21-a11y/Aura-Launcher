@@ -47,13 +47,20 @@
 #include "InstanceList.h"
 #include "InstanceView.h"
 
+namespace {
+constexpr int kCardWidth = 148;
+constexpr int kIconSize = 84;
+constexpr int kCardPadding = 10;
+constexpr int kIconTextGap = 8;
+constexpr int kCardRadius = 10;
+}  // namespace
+
 // Origin: Qt
 static void viewItemTextLayout(QTextLayout& textLayout, int lineWidth, qreal& height, qreal& widthUsed)
 {
     height = 0;
     widthUsed = 0;
     textLayout.beginLayout();
-    QString str = textLayout.text();
     while (true) {
         QTextLine line = textLayout.createLine();
         if (!line.isValid())
@@ -72,13 +79,24 @@ ListViewDelegate::ListViewDelegate(QObject* parent) : QStyledItemDelegate(parent
 
 void drawSelectionRect(QPainter* painter, const QStyleOptionViewItem& option, const QRect& rect)
 {
-    if ((option.state & QStyle::State_Selected))
-        painter->fillRect(rect, option.palette.brush(QPalette::Highlight));
-    else {
-        QColor backgroundColor = option.palette.color(QPalette::Window);
-        backgroundColor.setAlpha(160);
-        painter->fillRect(rect, QBrush(backgroundColor));
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    const QRectF cardRect = QRectF(rect).adjusted(1.0, 1.0, -1.0, -1.0);
+    if (option.state & QStyle::State_Selected) {
+        QColor fillColor = option.palette.color(QPalette::Highlight);
+        fillColor.setAlpha(155);
+        QColor borderColor = option.palette.color(QPalette::Highlight).lighter(125);
+        borderColor.setAlpha(235);
+        painter->setBrush(fillColor);
+        painter->setPen(QPen(borderColor, 1.5));
+    } else {
+        painter->setBrush(QColor(14, 22, 28, 165));
+        painter->setPen(QPen(QColor(255, 255, 255, 38), 1.0));
     }
+
+    painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
+    painter->restore();
 }
 
 void drawFocusRect(QPainter* painter, const QStyleOptionViewItem& option, const QRect& rect)
@@ -90,35 +108,31 @@ void drawFocusRect(QPainter* painter, const QStyleOptionViewItem& option, const 
     opt.fontMetrics = option.fontMetrics;
     opt.palette = option.palette;
     opt.rect = rect;
-    // opt.state           = option.state | QStyle::State_KeyboardFocusChange |
-    // QStyle::State_Item;
     auto col = option.state & QStyle::State_Selected ? QPalette::Highlight : QPalette::Base;
     opt.backgroundColor = option.palette.color(col);
-    // Apparently some widget styles expect this hint to not be set
     painter->setRenderHint(QPainter::Antialiasing, false);
 
     QStyle* style = option.widget ? option.widget->style() : QApplication::style();
-
     style->drawPrimitive(QStyle::PE_FrameFocusRect, &opt, painter, option.widget);
 
     painter->setRenderHint(QPainter::Antialiasing);
 }
 
-// TODO this can be made a lot prettier
-void drawProgressOverlay(QPainter* painter, const QStyleOptionViewItem& option, const int value, const int maximum)
+void drawProgressOverlay(QPainter* painter, const QStyleOptionViewItem& option, const QRect& iconRect, const int value, const int maximum)
 {
     if (maximum == 0 || value == maximum) {
         return;
     }
 
     painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
 
     qreal percent = (qreal)value / (qreal)maximum;
     QColor color = option.palette.color(QPalette::Dark);
     color.setAlphaF(0.70f);
     painter->setBrush(color);
-    painter->setPen(QPen(QBrush(), 0));
-    painter->drawPie(option.rect, 90 * 16, -percent * 360 * 16);
+    painter->setPen(Qt::NoPen);
+    painter->drawPie(iconRect, 90 * 16, -percent * 360 * 16);
 
     painter->restore();
 }
@@ -134,46 +148,46 @@ void drawBadges(QPainter* painter, const QStyleOptionViewItem& option, BaseInsta
     if (instance->hasUpdateAvailable()) {
         pixmaps.append("checkupdate");
     }
+    if (pixmaps.isEmpty()) {
+        return;
+    }
 
     static const int itemSide = 24;
-    static const int spacing = 1;
-    const int itemsPerRow = qMax(1, qFloor(double(option.rect.width() + spacing) / double(itemSide + spacing)));
+    static const int spacing = 2;
+    const QRect area = option.rect.adjusted(kCardPadding, kCardPadding, -kCardPadding, -kCardPadding);
+    const int itemsPerRow = qMax(1, qFloor(double(area.width() + spacing) / double(itemSide + spacing)));
     const int rows = qCeil((double)pixmaps.size() / (double)itemsPerRow);
+
+    painter->save();
+    painter->translate(area.topLeft());
     QListIterator<QString> it(pixmaps);
-    painter->translate(option.rect.topLeft());
     for (int y = 0; y < rows; ++y) {
         for (int x = 0; x < itemsPerRow; ++x) {
             if (!it.hasNext()) {
+                painter->restore();
                 return;
             }
-            // FIXME: inject this.
             auto icon = QIcon::fromTheme(it.next());
-            // opt.icon.paint(painter, iconbox, Qt::AlignCenter, mode, state);
-            const QPixmap pixmap;
-            // itemSide
-            QRect badgeRect(option.rect.width() - x * itemSide + qMax(x - 1, 0) * spacing - itemSide,
-                            y * itemSide + qMax(y - 1, 0) * spacing, itemSide, itemSide);
+            QRect badgeRect(area.width() - (x + 1) * itemSide - x * spacing, y * (itemSide + spacing), itemSide, itemSide);
             icon.paint(painter, badgeRect, Qt::AlignCenter, mode, state);
         }
     }
-    painter->translate(-option.rect.topLeft());
+    painter->restore();
 }
 
 static QSize viewItemTextSize(const QStyleOptionViewItem* option)
 {
-    QStyle* style = option->widget ? option->widget->style() : QApplication::style();
     QTextOption textOption;
     textOption.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     QTextLayout textLayout;
     textLayout.setTextOption(textOption);
     textLayout.setFont(option->font);
     textLayout.setText(option->text);
-    const int textMargin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, option, option->widget) + 1;
-    QRect bounds(0, 0, 100 - 2 * textMargin, 600);
+
+    const int maxTextWidth = kCardWidth - 2 * kCardPadding;
     qreal height = 0, widthUsed = 0;
-    viewItemTextLayout(textLayout, bounds.width(), height, widthUsed);
-    const QSize size(qCeil(widthUsed), qCeil(height));
-    return QSize(size.width() + 2 * textMargin, size.height());
+    viewItemTextLayout(textLayout, maxTextWidth, height, widthUsed);
+    return QSize(qCeil(widthUsed) + 2 * kCardPadding, qMax(option->fontMetrics.height(), qCeil(height)));
 }
 
 void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const
@@ -188,81 +202,13 @@ void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     opt.textElideMode = Qt::ElideRight;
     opt.displayAlignment = Qt::AlignTop | Qt::AlignHCenter;
 
-    QStyle* style = opt.widget ? opt.widget->style() : QApplication::style();
+    const QRect iconbox(opt.rect.left() + (opt.rect.width() - kIconSize) / 2, opt.rect.top() + kCardPadding, kIconSize, kIconSize);
+    const QRect textRect = opt.rect.adjusted(kCardPadding, kCardPadding + kIconSize + kIconTextGap, -kCardPadding, -kCardPadding);
 
-    // const int iconSize =  style->pixelMetric(QStyle::PM_IconViewIconSize);
-    const int iconSize = 48;
-    QRect iconbox = opt.rect;
-    const int textMargin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, 0, opt.widget) + 1;
-    QRect textRect = opt.rect;
-    QRect textHighlightRect = textRect;
-    // clip the decoration on top, remove width padding
-    textRect.adjust(textMargin, iconSize + textMargin + 5, -textMargin, 0);
+    // Draw full card frame
+    drawSelectionRect(painter, opt, opt.rect);
 
-    textHighlightRect.adjust(0, iconSize + 5, 0, 0);
-
-    // draw background
-    {
-        // FIXME: unused
-        // QSize textSize = viewItemTextSize ( &opt );
-        drawSelectionRect(painter, opt, textHighlightRect);
-        /*
-        QPalette::ColorGroup cg;
-        QStyleOptionViewItem opt2(opt);
-
-        if ((opt.widget && opt.widget->isEnabled()) || (opt.state & QStyle::State_Enabled))
-        {
-            if (!(opt.state & QStyle::State_Active))
-                cg = QPalette::Inactive;
-            else
-                cg = QPalette::Normal;
-        }
-        else
-        {
-            cg = QPalette::Disabled;
-        }
-        */
-        /*
-        opt2.palette.setCurrentColorGroup(cg);
-
-        // fill in background, if any
-
-
-        if (opt.backgroundBrush.style() != Qt::NoBrush)
-        {
-            QPointF oldBO = painter->brushOrigin();
-            painter->setBrushOrigin(opt.rect.topLeft());
-            painter->fillRect(opt.rect, opt.backgroundBrush);
-            painter->setBrushOrigin(oldBO);
-        }
-
-        drawSelectionRect(painter, opt2, textHighlightRect);
-        */
-
-        /*
-        if (opt.showDecorationSelected)
-        {
-            drawSelectionRect(painter, opt2, opt.rect);
-            drawFocusRect(painter, opt2, opt.rect);
-            // painter->fillRect ( opt.rect, opt.palette.brush ( cg, QPalette::Highlight ) );
-        }
-        else
-        {
-
-            // if ( opt.state & QStyle::State_Selected )
-            {
-                // QRect textRect = subElementRect ( QStyle::SE_ItemViewItemText,  opt,
-                // opt.widget );
-                // painter->fillRect ( textHighlightRect, opt.palette.brush ( cg,
-                // QPalette::Highlight ) );
-                drawSelectionRect(painter, opt2, textHighlightRect);
-                drawFocusRect(painter, opt2, textHighlightRect);
-            }
-        }
-        */
-    }
-
-    // icon mode and state, also used for badges
+    // Icon mode and state, also used for badges
     QIcon::Mode mode = QIcon::Normal;
     if (!(opt.state & QStyle::State_Enabled))
         mode = QIcon::Disabled;
@@ -270,22 +216,35 @@ void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         mode = QIcon::Selected;
     QIcon::State state = opt.state & QStyle::State_Open ? QIcon::On : QIcon::Off;
 
-    // draw the icon
-    {
-        iconbox.setHeight(iconSize);
-        opt.icon.paint(painter, iconbox, Qt::AlignCenter, mode, state);
-    }
-    // set the text colors
-    QPalette::ColorGroup cg = opt.state & QStyle::State_Enabled ? QPalette::Normal : QPalette::Disabled;
-    if (cg == QPalette::Normal && !(opt.state & QStyle::State_Active))
-        cg = QPalette::Inactive;
-    if (opt.state & QStyle::State_Selected) {
-        painter->setPen(opt.palette.color(cg, QPalette::HighlightedText));
-    } else {
-        painter->setPen(opt.palette.color(cg, QPalette::Text));
+    // Draw high-quality icon centered inside iconbox
+    if (!opt.icon.isNull()) {
+        const qreal dpr = painter->device() ? painter->device()->devicePixelRatioF() : 1.0;
+        QPixmap pixmap = opt.icon.pixmap(QSize(kIconSize, kIconSize), dpr, mode, state);
+        if (!pixmap.isNull()) {
+            const qreal pixDpr = pixmap.devicePixelRatio() > 0.0 ? pixmap.devicePixelRatio() : 1.0;
+            QSize logicalSize(qMax(1, qRound(pixmap.width() / pixDpr)), qMax(1, qRound(pixmap.height() / pixDpr)));
+            QSize scaledSize = logicalSize.scaled(kIconSize, kIconSize, Qt::KeepAspectRatio);
+            QRect targetRect(iconbox.left() + (iconbox.width() - scaledSize.width()) / 2,
+                             iconbox.top() + (iconbox.height() - scaledSize.height()) / 2, scaledSize.width(), scaledSize.height());
+
+            const bool isPixelArt = (pixmap.width() <= 32 && pixmap.height() <= 32);
+            painter->save();
+            painter->setRenderHint(QPainter::SmoothPixmapTransform, !isPixelArt);
+            painter->drawPixmap(targetRect, pixmap);
+            painter->restore();
+        }
     }
 
-    // draw the text
+    // Set text color for clean readability over cards
+    if (!(opt.state & QStyle::State_Enabled)) {
+        painter->setPen(QColor(180, 195, 190, 140));
+    } else if (opt.state & QStyle::State_Selected) {
+        painter->setPen(QColor(255, 255, 255));
+    } else {
+        painter->setPen(QColor(232, 245, 238));
+    }
+
+    // Draw wrapped instance name
     QTextOption textOption;
     textOption.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
     textOption.setTextDirection(opt.direction);
@@ -295,11 +254,10 @@ void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     textLayout.setFont(opt.font);
     textLayout.setText(opt.text);
 
-    qreal width, height;
+    qreal width = 0, height = 0;
     viewItemTextLayout(textLayout, textRect.width(), height, width);
 
     const int lineCount = textLayout.lineCount();
-
     const QRect layoutRect = QStyle::alignedRect(opt.direction, opt.displayAlignment, QSize(textRect.width(), int(height)), textRect);
     const QPointF position = layoutRect.topLeft();
     for (int i = 0; i < lineCount; ++i) {
@@ -307,13 +265,12 @@ void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
         line.draw(painter, position);
     }
 
-    // FIXME: this really has no business of being here. Make generic.
     auto instance = (BaseInstance*)index.data(InstanceList::InstancePointerRole).value<void*>();
     if (instance) {
         drawBadges(painter, opt, instance, mode, state);
     }
 
-    drawProgressOverlay(painter, opt, index.data(InstanceViewRoles::ProgressValueRole).toInt(),
+    drawProgressOverlay(painter, opt, iconbox, index.data(InstanceViewRoles::ProgressValueRole).toInt(),
                         index.data(InstanceViewRoles::ProgressMaximumRole).toInt());
 
     painter->restore();
@@ -328,14 +285,9 @@ QSize ListViewDelegate::sizeHint(const QStyleOptionViewItem& option, const QMode
     opt.textElideMode = Qt::ElideRight;
     opt.displayAlignment = Qt::AlignTop | Qt::AlignHCenter;
 
-    QStyle* style = opt.widget ? opt.widget->style() : QApplication::style();
-    const int textMargin = style->pixelMetric(QStyle::PM_FocusFrameHMargin, &option, opt.widget) + 1;
-    int height = 48 + textMargin * 2 + 5;  // TODO: turn constants into variables
-    QSize szz = viewItemTextSize(&opt);
-    height += szz.height();
-    // FIXME: maybe the icon items could scale and keep proportions?
-    QSize sz(100, height);
-    return sz;
+    const QSize textSz = viewItemTextSize(&opt);
+    const int height = kCardPadding + kIconSize + kIconTextGap + textSz.height() + kCardPadding;
+    return QSize(kCardWidth, height);
 }
 
 class NoReturnTextEdit : public QTextEdit {
@@ -371,10 +323,7 @@ void ListViewDelegate::updateEditorGeometry(QWidget* editor,
                                             const QStyleOptionViewItem& option,
                                             [[maybe_unused]] const QModelIndex& index) const
 {
-    const int iconSize = 48;
-    QRect textRect = option.rect;
-    // QStyle *style = option.widget ? option.widget->style() : QApplication::style();
-    textRect.adjust(0, iconSize + 5, 0, 0);
+    QRect textRect = option.rect.adjusted(kCardPadding, kCardPadding + kIconSize + kIconTextGap, -kCardPadding, -kCardPadding);
     editor->setGeometry(textRect);
 }
 

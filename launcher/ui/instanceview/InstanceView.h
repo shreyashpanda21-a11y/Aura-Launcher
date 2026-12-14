@@ -119,13 +119,13 @@ class InstanceView : public QAbstractItemView {
 
     visibilityFunction m_fVisibility;
 
-    // geometry
-    int m_leftMargin = 5;
-    int m_rightMargin = 5;
-    int m_bottomMargin = 5;
-    int m_categoryMargin = 5;
-    int m_spacing = 5;
-    int m_itemWidth = 100;
+    // geometry (synced with InstanceDelegate.cpp kCardWidth = 148)
+    int m_leftMargin = 16;
+    int m_rightMargin = 16;
+    int m_bottomMargin = 16;
+    int m_categoryMargin = 12;
+    int m_spacing = 16;
+    int m_itemWidth = 148;
     int m_currentItemsPerRow = -1;
     int m_currentCursorColumn = -1;
     mutable QCache<int, QRect> m_geometryCache;
