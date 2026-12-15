@@ -36,6 +36,7 @@
 #include "InstanceDelegate.h"
 #include <QApplication>
 #include <QDebug>
+#include <QLinearGradient>
 #include <QPainter>
 #include <QTextLayout>
 #include <QTextOption>
@@ -52,7 +53,7 @@ constexpr int kCardWidth = 148;
 constexpr int kIconSize = 84;
 constexpr int kCardPadding = 10;
 constexpr int kIconTextGap = 8;
-constexpr int kCardRadius = 10;
+constexpr int kCardRadius = 14;
 }  // namespace
 
 // Origin: Qt
@@ -82,20 +83,47 @@ void drawSelectionRect(QPainter* painter, const QStyleOptionViewItem& option, co
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
 
-    const QRectF cardRect = QRectF(rect).adjusted(1.0, 1.0, -1.0, -1.0);
+    const QRectF cardRect = QRectF(rect).adjusted(2.0, 2.0, -2.0, -2.0);
+    QLinearGradient bg(cardRect.topLeft(), cardRect.bottomLeft());
+
     if (option.state & QStyle::State_Selected) {
-        QColor fillColor = option.palette.color(QPalette::Highlight);
-        fillColor.setAlpha(155);
-        QColor borderColor = option.palette.color(QPalette::Highlight).lighter(125);
-        borderColor.setAlpha(235);
-        painter->setBrush(fillColor);
-        painter->setPen(QPen(borderColor, 1.5));
+        // Subtle emerald outer glow halo
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor(46, 204, 113, 85), 3.0));
+        painter->drawRoundedRect(cardRect, kCardRadius + 1, kCardRadius + 1);
+
+        // Deep emerald-tinted frosted glass fill
+        bg.setColorAt(0.0, QColor(28, 128, 86, 150));
+        bg.setColorAt(1.0, QColor(12, 46, 38, 205));
+        painter->setBrush(bg);
+        painter->setPen(QPen(QColor(110, 248, 180, 235), 1.6));
+        painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
+
+        // Crisp inner glass highlight
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor(215, 255, 236, 48), 1.0));
+        painter->drawRoundedRect(cardRect.adjusted(1.5, 1.5, -1.5, -1.5), kCardRadius - 1, kCardRadius - 1);
+    } else if (option.state & QStyle::State_MouseOver) {
+        // Slightly lifted frosted glass on hover
+        bg.setColorAt(0.0, QColor(24, 42, 54, 175));
+        bg.setColorAt(1.0, QColor(12, 22, 31, 205));
+        painter->setBrush(bg);
+        painter->setPen(QPen(QColor(155, 255, 210, 105), 1.2));
+        painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
     } else {
-        painter->setBrush(QColor(14, 22, 28, 165));
-        painter->setPen(QPen(QColor(255, 255, 255, 38), 1.0));
+        // Dark frosted glass fill
+        bg.setColorAt(0.0, QColor(16, 26, 35, 165));
+        bg.setColorAt(1.0, QColor(10, 17, 24, 198));
+        painter->setBrush(bg);
+        painter->setPen(QPen(QColor(185, 255, 225, 45), 1.0));
+        painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
+
+        // Soft inner glass sheen
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor(255, 255, 255, 24), 1.0));
+        painter->drawRoundedRect(cardRect.adjusted(1.0, 1.0, -1.0, -1.0), kCardRadius - 1, kCardRadius - 1);
     }
 
-    painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
     painter->restore();
 }
 
@@ -205,7 +233,7 @@ void ListViewDelegate::paint(QPainter* painter, const QStyleOptionViewItem& opti
     const QRect iconbox(opt.rect.left() + (opt.rect.width() - kIconSize) / 2, opt.rect.top() + kCardPadding, kIconSize, kIconSize);
     const QRect textRect = opt.rect.adjusted(kCardPadding, kCardPadding + kIconSize + kIconTextGap, -kCardPadding, -kCardPadding);
 
-    // Draw full card frame
+    // Draw full glass card frame
     drawSelectionRect(painter, opt, opt.rect);
 
     // Icon mode and state, also used for badges

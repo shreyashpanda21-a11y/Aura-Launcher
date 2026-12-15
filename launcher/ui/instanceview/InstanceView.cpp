@@ -38,8 +38,10 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QCache>
+#include <QCursor>
 #include <QDrag>
 #include <QFont>
+#include <QLinearGradient>
 #include <QListView>
 #include <QMimeData>
 #include <QMouseEvent>
@@ -72,6 +74,7 @@ InstanceView::InstanceView(QWidget* parent) : QAbstractItemView(parent)
     setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     setAcceptDrops(true);
     setAutoScroll(true);
+    viewport()->setAttribute(Qt::WA_Hover, true);
     setPaintCat(APPLICATION->settings()->get("TheCat").toBool());
     connect(verticalScrollBar(), &QScrollBar::valueChanged, viewport(), QOverload<>::of(&QWidget::update));
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, viewport(), QOverload<>::of(&QWidget::update));
@@ -455,6 +458,10 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
 {
     executeDelayedItemsLayout();
 
+    if (!model()) {
+        return;
+    }
+
     QPainter painter(this->viewport());
 
     if (m_cat) {
@@ -476,30 +483,41 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         QRect bounds = viewport()->geometry();
         bounds.moveTop(0);
         auto innerBounds = bounds;
-        innerBounds.adjust(10, 10, -10, -10);
+        innerBounds.adjust(24, 24, -24, -24);
 
-        QColor background = QApplication::palette().color(QPalette::WindowText);
-        QColor foreground = QApplication::palette().color(QPalette::Base);
-        foreground.setAlpha(190);
         painter.setFont(font);
         auto fontMetrics = painter.fontMetrics();
         auto textRect = fontMetrics.boundingRect(innerBounds, Qt::AlignHCenter | Qt::TextWordWrap, emptyString);
         textRect.moveCenter(bounds.center());
 
-        auto wrapRect = textRect;
-        wrapRect.adjust(-10, -10, 10, 10);
+        auto wrapRect = textRect.adjusted(-28, -20, 28, 20);
 
         if (!event->rect().intersects(wrapRect)) {
             painter.restore();
             return;
         }
 
-        painter.setBrush(QBrush(background));
-        painter.setPen(foreground);
-        painter.drawRoundedRect(wrapRect, 5.0, 5.0);
+        const QRectF glassRect(wrapRect);
 
-        painter.setPen(foreground);
-        painter.setFont(font);
+        // Subtle emerald outer glow
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor(46, 204, 113, 65), 3.0));
+        painter.drawRoundedRect(glassRect, 17.0, 17.0);
+
+        // Dark frosted glass card body
+        QLinearGradient bg(glassRect.topLeft(), glassRect.bottomLeft());
+        bg.setColorAt(0.0, QColor(14, 26, 36, 192));
+        bg.setColorAt(1.0, QColor(9, 16, 23, 215));
+        painter.setBrush(bg);
+        painter.setPen(QPen(QColor(110, 248, 180, 145), 1.5));
+        painter.drawRoundedRect(glassRect, 16.0, 16.0);
+
+        // Crisp inner glass rim
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
+        painter.drawRoundedRect(glassRect.adjusted(1.5, 1.5, -1.5, -1.5), 15.0, 15.0);
+
+        painter.setPen(QColor(232, 245, 238));
         painter.drawText(textRect, Qt::AlignHCenter | Qt::TextWordWrap, emptyString);
 
         painter.restore();
@@ -521,6 +539,10 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         option.rect = backup;
     }
 
+    const QStyle::State baseState = option.state;
+    const bool viewportHovered = viewport()->underMouse();
+    const QPoint mousePos = viewportHovered ? viewport()->mapFromGlobal(QCursor::pos()) : QPoint(-1, -1);
+
     for (int i = 0; i < model()->rowCount(); ++i) {
         const QModelIndex index = model()->index(i, 0);
         if (isIndexHidden(index)) {
@@ -529,14 +551,25 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         Qt::ItemFlags flags = index.flags();
         option.rect = visualRect(index);
         option.features |= QStyleOptionViewItem::WrapText;
-        if (flags & Qt::ItemIsSelectable && selectionModel()->isSelected(index)) {
-            option.state |= selectionModel()->isSelected(index) ? QStyle::State_Selected : QStyle::State_None;
+        option.state = baseState;
+
+        if ((flags & Qt::ItemIsSelectable) && selectionModel()->isSelected(index)) {
+            option.state |= QStyle::State_Selected;
         } else {
             option.state &= ~QStyle::State_Selected;
         }
-        option.state |= (index == currentIndex()) ? QStyle::State_HasFocus : QStyle::State_None;
+        if (index == currentIndex()) {
+            option.state |= QStyle::State_HasFocus;
+        } else {
+            option.state &= ~QStyle::State_HasFocus;
+        }
         if (!(flags & Qt::ItemIsEnabled)) {
             option.state &= ~QStyle::State_Enabled;
+        }
+        if (viewportHovered && option.rect.contains(mousePos)) {
+            option.state |= QStyle::State_MouseOver;
+        } else {
+            option.state &= ~QStyle::State_MouseOver;
         }
         itemDelegate()->paint(&painter, option, index);
     }

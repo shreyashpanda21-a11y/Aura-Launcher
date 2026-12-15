@@ -387,6 +387,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Add "manage accounts" button, right align
     QWidget* spacer = new QWidget();
     spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    spacer->setStyleSheet(QStringLiteral("background: transparent;"));
     ui->mainToolBar->insertWidget(ui->actionAccountsButton, spacer);
 
     // Use undocumented property... https://stackoverflow.com/questions/7121718/create-a-scrollbar-in-a-submenu-qt
@@ -436,7 +437,34 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     retranslateUi();
 
-    // Built-in default Aura Farming background
+    // Built-in default Aura Farming floating glass dock UI
+    ui->mainToolBar->setIconSize(QSize(20, 20));
+    ui->instanceToolBar->setIconSize(QSize(18, 18));
+    ui->instanceToolBar->setMinimumWidth(196);
+    changeIconButton->setIconSize(QSize(64, 64));
+
+    if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
+        addBtn->setObjectName(QStringLiteral("addInstanceButton"));
+    } else {
+        for (auto* btn : ui->mainToolBar->findChildren<QToolButton*>()) {
+            if (btn->defaultAction() == ui->actionAddInstance) {
+                btn->setObjectName(QStringLiteral("addInstanceButton"));
+                break;
+            }
+        }
+    }
+
+    if (auto* launchBtn = qobject_cast<QToolButton*>(ui->instanceToolBar->widgetForAction(ui->actionLaunchInstance))) {
+        launchBtn->setObjectName(QStringLiteral("launchButton"));
+    } else {
+        for (auto* btn : ui->instanceToolBar->findChildren<QToolButton*>()) {
+            if (btn->defaultAction() == ui->actionLaunchInstance) {
+                btn->setObjectName(QStringLiteral("launchButton"));
+                break;
+            }
+        }
+    }
+
     setStyleSheet(QStringLiteral(R"(
         QMainWindow {
             border-image: url(:/background.png) 0 0 0 0 stretch stretch;
@@ -445,20 +473,227 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             background: transparent;
             border: none;
         }
-        QMainWindow > QToolBar {
-            background-color: rgba(12, 20, 26, 165);
+
+        /* Clean toolbar handles and subtle glass dividers */
+        QMainWindow > QToolBar::handle {
+            image: none;
+            width: 0px;
+            height: 0px;
+        }
+        QMainWindow > QToolBar::separator {
+            background-color: rgba(185, 255, 225, 36);
+            width: 1px;
+            height: 1px;
+            margin: 6px 6px;
+        }
+
+        /* Floating top translucent dock */
+        QMainWindow > QToolBar#mainToolBar {
+            background-color: rgba(10, 18, 25, 178);
+            border: 1px solid rgba(175, 255, 220, 48);
+            border-radius: 16px;
+            margin: 10px 14px 4px 14px;
+            padding: 5px 10px;
+            spacing: 6px;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton {
+            background-color: rgba(255, 255, 255, 10);
+            border: 1px solid rgba(255, 255, 255, 20);
+            border-radius: 10px;
+            padding: 6px 12px;
+            color: #e8f5ee;
+            font-size: 13px;
+            font-weight: 500;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton[popupMode="2"] {
+            padding-right: 22px;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton::menu-indicator {
+            subcontrol-origin: padding;
+            subcontrol-position: right center;
+            right: 7px;
+            width: 8px;
+            height: 8px;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton:hover {
+            background-color: rgba(255, 255, 255, 28);
+            border: 1px solid rgba(155, 255, 210, 95);
+            color: #ffffff;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton:pressed,
+        QMainWindow > QToolBar#mainToolBar QToolButton:checked {
+            background-color: rgba(46, 204, 113, 65);
+            border: 1px solid rgba(110, 248, 180, 145);
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(34, 178, 108, 215),
+                stop:1 rgba(20, 138, 92, 215));
+            border: 1px solid rgba(165, 255, 212, 135);
+            color: #ffffff;
+            font-weight: 600;
+        }
+        QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(48, 204, 126, 235),
+                stop:1 rgba(28, 162, 108, 235));
+            border: 1px solid rgba(205, 255, 232, 190);
+        }
+
+        /* Floating right translucent instance dock */
+        QMainWindow > QToolBar#instanceToolBar {
+            background-color: rgba(10, 18, 25, 178);
+            border: 1px solid rgba(175, 255, 220, 48);
+            border-radius: 18px;
+            margin: 6px 14px 8px 6px;
+            padding: 10px 8px;
+            spacing: 4px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton {
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 10px;
+            padding: 7px 10px;
+            color: #e6f4ec;
+            font-size: 13px;
+            font-weight: 500;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton:hover {
+            background-color: rgba(255, 255, 255, 22);
+            border: 1px solid rgba(175, 255, 220, 58);
+            color: #ffffff;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton:pressed {
+            background-color: rgba(46, 204, 113, 60);
+            border: 1px solid rgba(110, 248, 180, 120);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton:disabled {
+            color: rgba(230, 244, 236, 95);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton {
+            background-color: rgba(255, 255, 255, 14);
+            border: 1px solid rgba(175, 255, 220, 40);
+            border-radius: 14px;
+            padding: 8px;
+            margin-bottom: 2px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton:hover {
+            background-color: rgba(255, 255, 255, 28);
+            border: 1px solid rgba(110, 248, 180, 120);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#renameButton {
+            font-size: 14px;
+            font-weight: 700;
+            color: #ffffff;
+            padding: 5px 8px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(34, 178, 108, 225),
+                stop:1 rgba(20, 138, 92, 225));
+            border: 1px solid rgba(165, 255, 212, 145);
+            border-radius: 11px;
+            padding: 9px 12px;
+            color: #ffffff;
+            font-weight: 700;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:hover {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(48, 204, 126, 245),
+                stop:1 rgba(28, 162, 108, 245));
+            border: 1px solid rgba(205, 255, 232, 200);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:disabled {
+            background-color: rgba(34, 178, 108, 55);
+            border: 1px solid rgba(165, 255, 212, 35);
+            color: rgba(230, 244, 236, 110);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton::menu-button {
+            border: none;
+            border-left: 1px solid rgba(255, 255, 255, 45);
+            border-top-right-radius: 11px;
+            border-bottom-right-radius: 11px;
+            width: 22px;
+        }
+
+        /* Floating bottom news pill & subtle glass status bar */
+        QMainWindow > QToolBar#newsToolBar {
+            background-color: rgba(10, 18, 25, 155);
+            border: 1px solid rgba(175, 255, 220, 34);
+            border-radius: 12px;
+            margin: 2px 14px 6px 14px;
+            padding: 2px 8px;
+        }
+        QMainWindow > QToolBar#newsToolBar QToolButton {
+            background: transparent;
+            border: none;
+            border-radius: 8px;
+            padding: 4px 8px;
+            color: rgba(232, 245, 238, 195);
+            font-size: 12px;
+        }
+        QMainWindow > QToolBar#newsToolBar QToolButton:hover {
+            background-color: rgba(255, 255, 255, 20);
+            color: #ffffff;
+        }
+        QMainWindow > QStatusBar {
+            background-color: rgba(8, 14, 20, 190);
+            border-top: 1px solid rgba(175, 255, 220, 30);
+            color: rgba(232, 245, 238, 215);
+            padding: 2px 10px;
+        }
+        QMainWindow > QStatusBar::item {
+            border: none;
+        }
+
+        /* Matching dark glass dropdown & context menus */
+        QMenu {
+            background-color: rgba(12, 21, 29, 238);
+            border: 1px solid rgba(175, 255, 220, 58);
+            border-radius: 10px;
+            padding: 6px;
+            color: #e8f5ee;
+        }
+        QMenu::item {
+            padding: 6px 24px 6px 12px;
+            border-radius: 6px;
+        }
+        QMenu::item:selected {
+            background-color: rgba(46, 204, 113, 85);
+            color: #ffffff;
+        }
+        QMenu::separator {
+            height: 1px;
+            background-color: rgba(185, 255, 225, 30);
+            margin: 4px 8px;
+        }
+    )"));
+    view->setStyleSheet(QStringLiteral(R"(
+        QAbstractItemView {
+            background: transparent;
             border: none;
             color: #e8f5ee;
         }
-        QMainWindow > QToolBar QToolButton {
-            color: #e8f5ee;
+        QScrollBar:vertical {
+            background: rgba(10, 18, 25, 90);
+            width: 10px;
+            margin: 8px 4px 8px 0px;
+            border-radius: 5px;
         }
-        QMainWindow > QStatusBar {
-            background-color: rgba(12, 20, 26, 185);
-            color: #e8f5ee;
+        QScrollBar::handle:vertical {
+            background: rgba(165, 255, 212, 95);
+            min-height: 28px;
+            border-radius: 5px;
+        }
+        QScrollBar::handle:vertical:hover {
+            background: rgba(110, 248, 180, 165);
+        }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+        QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+            background: none;
+            height: 0px;
         }
     )"));
-    view->setStyleSheet(QStringLiteral("background: transparent; border: none; color: #e8f5ee;"));
     view->viewport()->setAutoFillBackground(false);
 }
 
