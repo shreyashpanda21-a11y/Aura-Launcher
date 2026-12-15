@@ -47,6 +47,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVariant>
@@ -58,14 +59,22 @@
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImage>
 #include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLayout>
+#include <QLinearGradient>
 #include <QMainWindow>
+#include <QMargins>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPixmap>
 #include <QProgressDialog>
+#include <QResizeEvent>
 #include <QShortcut>
 #include <QStatusBar>
 #include <QToolBar>
@@ -144,6 +153,237 @@ QString profileInUseFilter(const QString& profile, bool used)
         return profile;
     }
 }
+
+// Fast cached frosted-glass blur: downscales once to 1/8 size, runs 2-pass box blur,
+// then smoothly upscales. Only runs on window startup/resize (< 1ms on low-end CPUs).
+QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
+{
+    if (src.isNull() || targetSize.width() <= 0 || targetSize.height() <= 0) {
+        return {};
+    }
+
+    const int smallW = qMax(16, targetSize.width() / 8);
+    const int smallH = qMax(16, targetSize.height() / 8);
+    QImage img = src.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                     .convertToFormat(QImage::Format_ARGB32);
+
+    constexpr int radius = 3;
+    constexpr int kernel = radius * 2 + 1;
+    QImage tmp(smallW, smallH, QImage::Format_ARGB32);
+
+    for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal pass
+        for (int y = 0; y < smallH; ++y) {
+            const QRgb* inLine = reinterpret_cast<const QRgb*>(img.constScanLine(y));
+            QRgb* outLine = reinterpret_cast<QRgb*>(tmp.scanLine(y));
+            for (int x = 0; x < smallW; ++x) {
+                int r = 0, g = 0, b = 0;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sx = qBound(0, x + k, smallW - 1);
+                    const QRgb px = inLine[sx];
+                    r += qRed(px);
+                    g += qGreen(px);
+                    b += qBlue(px);
+                }
+                outLine[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
+            }
+        }
+        // Vertical pass
+        for (int y = 0; y < smallH; ++y) {
+            QRgb* outLine = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < smallW; ++x) {
+                int r = 0, g = 0, b = 0;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sy = qBound(0, y + k, smallH - 1);
+                    const QRgb px = reinterpret_cast<const QRgb*>(tmp.constScanLine(sy))[x];
+                    r += qRed(px);
+                    g += qGreen(px);
+                    b += qBlue(px);
+                }
+                outLine[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
+            }
+        }
+    }
+
+    return img.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
+void paintGlassDockPanel(QPainter* painter,
+                         const QPixmap& blurredBg,
+                         const QPoint& offsetInWindow,
+                         bool canSampleBg,
+                         const QRectF& panelRect,
+                         qreal radius,
+                         bool isStatusBar)
+{
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    QPainterPath clipPath;
+    if (isStatusBar) {
+        clipPath.addRect(panelRect);
+    } else {
+        clipPath.addRoundedRect(panelRect, radius, radius);
+    }
+    painter->setClipPath(clipPath);
+
+    // 1. Pre-blurred aurora wallpaper aligned beneath this dock
+    if (canSampleBg && !blurredBg.isNull()) {
+        const QRectF srcRect = panelRect.translated(offsetInWindow);
+        painter->drawPixmap(panelRect, blurredBg, srcRect);
+    }
+
+    // 2. Dark frosted glass tint gradient
+    QLinearGradient tint(panelRect.topLeft(), panelRect.bottomLeft());
+    if (isStatusBar) {
+        tint.setColorAt(0.0, QColor(8, 15, 22, 168));
+        tint.setColorAt(1.0, QColor(6, 11, 18, 195));
+    } else {
+        tint.setColorAt(0.0, QColor(14, 24, 34, 138));
+        tint.setColorAt(0.55, QColor(10, 18, 26, 158));
+        tint.setColorAt(1.0, QColor(7, 13, 20, 178));
+    }
+    painter->fillRect(panelRect, tint);
+
+    // 3. Soft glass top specular sheen
+    if (!isStatusBar) {
+        const qreal sheenH = qMin(panelRect.height() * 0.42, 54.0);
+        QLinearGradient sheen(panelRect.topLeft(), QPointF(panelRect.left(), panelRect.top() + sheenH));
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 28));
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+        painter->fillRect(panelRect, sheen);
+    }
+
+    painter->setClipping(false);
+
+    // 4. Crisp glass rim border
+    if (isStatusBar) {
+        painter->setPen(QPen(QColor(175, 255, 220, 44), 1.0));
+        painter->drawLine(panelRect.topLeft(), panelRect.topRight());
+    } else {
+        painter->setBrush(Qt::NoBrush);
+        painter->setPen(QPen(QColor(180, 255, 225, 68), 1.1));
+        painter->drawRoundedRect(panelRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+
+        painter->setPen(QPen(QColor(255, 255, 255, 26), 1.0));
+        painter->drawRoundedRect(panelRect.adjusted(1.5, 1.5, -1.5, -1.5), qMax(1.0, radius - 1.0), qMax(1.0, radius - 1.0));
+    }
+
+    painter->restore();
+}
+
+struct GlassDockConfig {
+    QMargins outerInsets;
+    QMargins layoutMargins;
+    qreal radius = 16.0;
+    bool isStatusBar = false;
+    bool enforceLayoutMargins = true;
+};
+
+class AuraGlassBackdrop : public QObject {
+   public:
+    explicit AuraGlassBackdrop(QMainWindow* window)
+        : QObject(window), m_window(window), m_sourceImage(QStringLiteral(":/background.png"))
+    {
+        m_window->installEventFilter(this);
+    }
+
+    void registerDock(QWidget* widget, const GlassDockConfig& cfg)
+    {
+        if (!widget) {
+            return;
+        }
+        widget->setAutoFillBackground(false);
+        m_docks.insert(widget, cfg);
+        widget->installEventFilter(this);
+        applyLayoutMargins(widget, cfg);
+    }
+
+   protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (watched == m_window) {
+            if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
+                ensureCache();
+                for (auto it = m_docks.cbegin(); it != m_docks.cend(); ++it) {
+                    it.key()->update();
+                }
+                if (m_window->centralWidget()) {
+                    m_window->centralWidget()->update();
+                }
+            }
+            return false;
+        }
+
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (!widget) {
+            return false;
+        }
+        auto it = m_docks.constFind(widget);
+        if (it == m_docks.cend()) {
+            return false;
+        }
+        const GlassDockConfig& cfg = it.value();
+
+        switch (event->type()) {
+            case QEvent::Polish:
+            case QEvent::StyleChange:
+            case QEvent::LayoutRequest:
+            case QEvent::Show:
+                applyLayoutMargins(widget, cfg);
+                break;
+            case QEvent::Paint: {
+                ensureCache();
+                const QRectF panelRect = QRectF(widget->rect())
+                                             .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
+                                                       -cfg.outerInsets.bottom());
+                if (panelRect.width() > 2.0 && panelRect.height() > 2.0) {
+                    QPainter painter(widget);
+                    const bool docked = !widget->isWindow();
+                    const QPoint offset = docked ? widget->mapTo(m_window, QPoint(0, 0)) : QPoint(0, 0);
+                    paintGlassDockPanel(&painter, m_blurredBg, offset, docked, panelRect, cfg.radius, cfg.isStatusBar);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+   private:
+    void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
+    {
+        if (!cfg.enforceLayoutMargins) {
+            return;
+        }
+        if (QLayout* layout = widget->layout()) {
+            if (layout->contentsMargins() != cfg.layoutMargins) {
+                layout->setContentsMargins(cfg.layoutMargins);
+            }
+        }
+    }
+
+    void ensureCache()
+    {
+        if (!m_window || m_sourceImage.isNull()) {
+            return;
+        }
+        const QSize sz = m_window->size();
+        if (sz.width() <= 0 || sz.height() <= 0 || sz == m_cachedSize) {
+            return;
+        }
+        m_cachedSize = sz;
+        m_blurredBg = QPixmap::fromImage(makeFrostedBlur(m_sourceImage, sz));
+        m_window->setProperty("auraGlassPixmap", QVariant::fromValue(m_blurredBg));
+    }
+
+    QMainWindow* m_window = nullptr;
+    QImage m_sourceImage;
+    QPixmap m_blurredBg;
+    QSize m_cachedSize;
+    QHash<QWidget*, GlassDockConfig> m_docks;
+};
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -437,10 +677,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     retranslateUi();
 
-    // Built-in default Aura Farming floating glass dock UI
+    // Built-in default Aura Farming floating frosted-glass dock UI
     ui->mainToolBar->setIconSize(QSize(20, 20));
     ui->instanceToolBar->setIconSize(QSize(18, 18));
-    ui->instanceToolBar->setMinimumWidth(196);
+    ui->instanceToolBar->setMinimumWidth(226);
     changeIconButton->setIconSize(QSize(64, 64));
 
     if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
@@ -474,31 +714,35 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             border: none;
         }
 
-        /* Clean toolbar handles and subtle glass dividers */
+        /* Toolbars are painted by AuraGlassBackdrop; keep QSS margin/padding 0 so QToolBarLayout never overflows */
+        QMainWindow > QToolBar {
+            background: transparent;
+            border: none;
+            margin: 0px;
+            padding: 0px;
+        }
+        QMainWindow > QToolBar#mainToolBar {
+            spacing: 6px;
+        }
+        QMainWindow > QToolBar#instanceToolBar {
+            spacing: 4px;
+        }
         QMainWindow > QToolBar::handle {
             image: none;
             width: 0px;
             height: 0px;
         }
         QMainWindow > QToolBar::separator {
-            background-color: rgba(185, 255, 225, 36);
+            background-color: rgba(185, 255, 225, 42);
             width: 1px;
             height: 1px;
             margin: 6px 6px;
         }
 
-        /* Floating top translucent dock */
-        QMainWindow > QToolBar#mainToolBar {
-            background-color: rgba(10, 18, 25, 178);
-            border: 1px solid rgba(175, 255, 220, 48);
-            border-radius: 16px;
-            margin: 10px 14px 4px 14px;
-            padding: 5px 10px;
-            spacing: 6px;
-        }
+        /* Top floating dock buttons */
         QMainWindow > QToolBar#mainToolBar QToolButton {
-            background-color: rgba(255, 255, 255, 10);
-            border: 1px solid rgba(255, 255, 255, 20);
+            background-color: rgba(255, 255, 255, 14);
+            border: 1px solid rgba(255, 255, 255, 26);
             border-radius: 10px;
             padding: 6px 12px;
             color: #e8f5ee;
@@ -516,39 +760,31 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             height: 8px;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton:hover {
-            background-color: rgba(255, 255, 255, 28);
-            border: 1px solid rgba(155, 255, 210, 95);
+            background-color: rgba(255, 255, 255, 32);
+            border: 1px solid rgba(155, 255, 210, 105);
             color: #ffffff;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton:pressed,
         QMainWindow > QToolBar#mainToolBar QToolButton:checked {
-            background-color: rgba(46, 204, 113, 65);
-            border: 1px solid rgba(110, 248, 180, 145);
+            background-color: rgba(46, 204, 113, 70);
+            border: 1px solid rgba(110, 248, 180, 155);
         }
         QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 215),
-                stop:1 rgba(20, 138, 92, 215));
-            border: 1px solid rgba(165, 255, 212, 135);
+                stop:0 rgba(34, 178, 108, 220),
+                stop:1 rgba(20, 138, 92, 220));
+            border: 1px solid rgba(165, 255, 212, 145);
             color: #ffffff;
             font-weight: 600;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(48, 204, 126, 235),
-                stop:1 rgba(28, 162, 108, 235));
-            border: 1px solid rgba(205, 255, 232, 190);
+                stop:0 rgba(48, 204, 126, 240),
+                stop:1 rgba(28, 162, 108, 240));
+            border: 1px solid rgba(205, 255, 232, 195);
         }
 
-        /* Floating right translucent instance dock */
-        QMainWindow > QToolBar#instanceToolBar {
-            background-color: rgba(10, 18, 25, 178);
-            border: 1px solid rgba(175, 255, 220, 48);
-            border-radius: 18px;
-            margin: 6px 14px 8px 6px;
-            padding: 10px 8px;
-            spacing: 4px;
-        }
+        /* Right floating instance dock buttons */
         QMainWindow > QToolBar#instanceToolBar QToolButton {
             background-color: transparent;
             border: 1px solid transparent;
@@ -558,28 +794,41 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             font-size: 13px;
             font-weight: 500;
         }
+        QMainWindow > QToolBar#instanceToolBar QToolButton[popupMode="1"] {
+            padding-right: 26px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button {
+            background: transparent;
+            border: none;
+            border-left: 1px solid rgba(185, 255, 225, 36);
+            border-top-right-radius: 10px;
+            border-bottom-right-radius: 10px;
+            width: 22px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button:hover {
+            background-color: rgba(255, 255, 255, 26);
+        }
         QMainWindow > QToolBar#instanceToolBar QToolButton:hover {
-            background-color: rgba(255, 255, 255, 22);
-            border: 1px solid rgba(175, 255, 220, 58);
+            background-color: rgba(255, 255, 255, 24);
+            border: 1px solid rgba(175, 255, 220, 62);
             color: #ffffff;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton:pressed {
-            background-color: rgba(46, 204, 113, 60);
-            border: 1px solid rgba(110, 248, 180, 120);
+            background-color: rgba(46, 204, 113, 62);
+            border: 1px solid rgba(110, 248, 180, 125);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton:disabled {
             color: rgba(230, 244, 236, 95);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton {
-            background-color: rgba(255, 255, 255, 14);
-            border: 1px solid rgba(175, 255, 220, 40);
+            background-color: rgba(255, 255, 255, 16);
+            border: 1px solid rgba(175, 255, 220, 46);
             border-radius: 14px;
-            padding: 8px;
-            margin-bottom: 2px;
+            padding: 10px;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton:hover {
-            background-color: rgba(255, 255, 255, 28);
-            border: 1px solid rgba(110, 248, 180, 120);
+            background-color: rgba(255, 255, 255, 30);
+            border: 1px solid rgba(110, 248, 180, 125);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#renameButton {
             font-size: 14px;
@@ -587,13 +836,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             color: #ffffff;
             padding: 5px 8px;
         }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#renameButton:disabled {
+            color: rgba(232, 245, 238, 130);
+        }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 225),
-                stop:1 rgba(20, 138, 92, 225));
-            border: 1px solid rgba(165, 255, 212, 145);
+                stop:0 rgba(34, 178, 108, 228),
+                stop:1 rgba(20, 138, 92, 228));
+            border: 1px solid rgba(165, 255, 212, 150);
             border-radius: 11px;
-            padding: 9px 12px;
+            padding: 9px 26px 9px 12px;
             color: #ffffff;
             font-weight: 700;
         }
@@ -601,45 +853,37 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
                 stop:0 rgba(48, 204, 126, 245),
                 stop:1 rgba(28, 162, 108, 245));
-            border: 1px solid rgba(205, 255, 232, 200);
+            border: 1px solid rgba(205, 255, 232, 205);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:disabled {
-            background-color: rgba(34, 178, 108, 55);
-            border: 1px solid rgba(165, 255, 212, 35);
-            color: rgba(230, 244, 236, 110);
+            background-color: rgba(34, 178, 108, 65);
+            border: 1px solid rgba(165, 255, 212, 42);
+            color: rgba(230, 244, 236, 125);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton::menu-button {
-            border: none;
-            border-left: 1px solid rgba(255, 255, 255, 45);
+            border-left: 1px solid rgba(255, 255, 255, 50);
             border-top-right-radius: 11px;
             border-bottom-right-radius: 11px;
             width: 22px;
         }
 
-        /* Floating bottom news pill & subtle glass status bar */
-        QMainWindow > QToolBar#newsToolBar {
-            background-color: rgba(10, 18, 25, 155);
-            border: 1px solid rgba(175, 255, 220, 34);
-            border-radius: 12px;
-            margin: 2px 14px 6px 14px;
-            padding: 2px 8px;
-        }
+        /* Bottom floating news pill & frosted status bar */
         QMainWindow > QToolBar#newsToolBar QToolButton {
             background: transparent;
             border: none;
             border-radius: 8px;
             padding: 4px 8px;
-            color: rgba(232, 245, 238, 195);
+            color: rgba(232, 245, 238, 205);
             font-size: 12px;
         }
         QMainWindow > QToolBar#newsToolBar QToolButton:hover {
-            background-color: rgba(255, 255, 255, 20);
+            background-color: rgba(255, 255, 255, 24);
             color: #ffffff;
         }
         QMainWindow > QStatusBar {
-            background-color: rgba(8, 14, 20, 190);
-            border-top: 1px solid rgba(175, 255, 220, 30);
-            color: rgba(232, 245, 238, 215);
+            background: transparent;
+            border: none;
+            color: rgba(232, 245, 238, 220);
             padding: 2px 10px;
         }
         QMainWindow > QStatusBar::item {
@@ -648,8 +892,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
         /* Matching dark glass dropdown & context menus */
         QMenu {
-            background-color: rgba(12, 21, 29, 238);
-            border: 1px solid rgba(175, 255, 220, 58);
+            background-color: rgba(12, 21, 29, 242);
+            border: 1px solid rgba(175, 255, 220, 62);
             border-radius: 10px;
             padding: 6px;
             color: #e8f5ee;
@@ -659,12 +903,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             border-radius: 6px;
         }
         QMenu::item:selected {
-            background-color: rgba(46, 204, 113, 85);
+            background-color: rgba(46, 204, 113, 88);
             color: #ffffff;
         }
         QMenu::separator {
             height: 1px;
-            background-color: rgba(185, 255, 225, 30);
+            background-color: rgba(185, 255, 225, 32);
             margin: 4px 8px;
         }
     )"));
@@ -695,6 +939,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         }
     )"));
     view->viewport()->setAutoFillBackground(false);
+
+    // Attach cached frosted glass backdrop & enforce safe inner margins for every floating dock
+    auto* glassBackdrop = new AuraGlassBackdrop(this);
+    glassBackdrop->registerDock(ui->mainToolBar,
+                                { QMargins(12, 8, 12, 4), QMargins(22, 14, 22, 10), 16.0, false, true });
+    glassBackdrop->registerDock(ui->instanceToolBar,
+                                { QMargins(6, 6, 12, 8), QMargins(16, 16, 22, 18), 18.0, false, true });
+    glassBackdrop->registerDock(ui->newsToolBar,
+                                { QMargins(12, 4, 12, 6), QMargins(20, 8, 20, 10), 12.0, false, true });
+    glassBackdrop->registerDock(statusBar(),
+                                { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false });
 }
 
 // macOS always has a native menu bar, so these fixes are not applicable

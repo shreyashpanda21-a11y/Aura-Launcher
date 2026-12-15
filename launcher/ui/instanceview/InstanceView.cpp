@@ -46,6 +46,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPersistentModelIndex>
 #include <QScrollBar>
 #include <QtMath>
@@ -501,20 +502,44 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
 
         // Subtle emerald outer glow
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(46, 204, 113, 65), 3.0));
+        painter.setPen(QPen(QColor(46, 204, 113, 68), 3.0));
         painter.drawRoundedRect(glassRect, 17.0, 17.0);
 
-        // Dark frosted glass card body
+        // Clip and blit cached frosted blur behind Welcome card
+        QPainterPath clipPath;
+        clipPath.addRoundedRect(glassRect, 16.0, 16.0);
+        painter.save();
+        painter.setClipPath(clipPath);
+
+        if (QWidget* win = window()) {
+            const QVariant v = win->property("auraGlassPixmap");
+            if (v.isValid()) {
+                const QPixmap blurredBg = v.value<QPixmap>();
+                if (!blurredBg.isNull()) {
+                    const QPoint offset = viewport()->mapTo(win, QPoint(0, 0));
+                    painter.drawPixmap(glassRect, blurredBg, glassRect.translated(offset));
+                }
+            }
+        }
+
+        // Frosted dark glass tint + top sheen
         QLinearGradient bg(glassRect.topLeft(), glassRect.bottomLeft());
-        bg.setColorAt(0.0, QColor(14, 26, 36, 192));
-        bg.setColorAt(1.0, QColor(9, 16, 23, 215));
-        painter.setBrush(bg);
-        painter.setPen(QPen(QColor(110, 248, 180, 145), 1.5));
+        bg.setColorAt(0.0, QColor(14, 26, 36, 150));
+        bg.setColorAt(1.0, QColor(9, 16, 23, 185));
+        painter.fillRect(glassRect, bg);
+
+        QLinearGradient sheen(glassRect.topLeft(), QPointF(glassRect.left(), glassRect.top() + 48.0));
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 30));
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+        painter.fillRect(glassRect, sheen);
+        painter.restore();
+
+        // Crisp emerald rim + inner highlight
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(QColor(110, 248, 180, 155), 1.5));
         painter.drawRoundedRect(glassRect, 16.0, 16.0);
 
-        // Crisp inner glass rim
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(255, 255, 255, 28), 1.0));
+        painter.setPen(QPen(QColor(255, 255, 255, 30), 1.0));
         painter.drawRoundedRect(glassRect.adjusted(1.5, 1.5, -1.5, -1.5), 15.0, 15.0);
 
         painter.setPen(QColor(232, 245, 238));

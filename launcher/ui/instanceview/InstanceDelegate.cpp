@@ -34,10 +34,12 @@
  */
 
 #include "InstanceDelegate.h"
+#include <QAbstractScrollArea>
 #include <QApplication>
 #include <QDebug>
 #include <QLinearGradient>
 #include <QPainter>
+#include <QPainterPath>
 #include <QTextLayout>
 #include <QTextOption>
 #include <QtMath>
@@ -84,43 +86,79 @@ void drawSelectionRect(QPainter* painter, const QStyleOptionViewItem& option, co
     painter->setRenderHint(QPainter::Antialiasing, true);
 
     const QRectF cardRect = QRectF(rect).adjusted(2.0, 2.0, -2.0, -2.0);
-    QLinearGradient bg(cardRect.topLeft(), cardRect.bottomLeft());
+    const bool selected = (option.state & QStyle::State_Selected);
+    const bool hovered = (option.state & QStyle::State_MouseOver);
 
-    if (option.state & QStyle::State_Selected) {
-        // Subtle emerald outer glow halo
+    // Subtle outer emerald glow halo for selected card
+    if (selected) {
         painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(QColor(46, 204, 113, 85), 3.0));
+        painter->setPen(QPen(QColor(46, 204, 113, 88), 3.0));
         painter->drawRoundedRect(cardRect, kCardRadius + 1, kCardRadius + 1);
+    }
 
-        // Deep emerald-tinted frosted glass fill
-        bg.setColorAt(0.0, QColor(28, 128, 86, 150));
-        bg.setColorAt(1.0, QColor(12, 46, 38, 205));
-        painter->setBrush(bg);
-        painter->setPen(QPen(QColor(110, 248, 180, 235), 1.6));
+    // Clip to rounded card shape and blit pre-blurred cached backdrop
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(cardRect, kCardRadius, kCardRadius);
+    painter->save();
+    painter->setClipPath(clipPath);
+
+    if (option.widget) {
+        if (QWidget* win = option.widget->window()) {
+            const QVariant v = win->property("auraGlassPixmap");
+            if (v.isValid()) {
+                const QPixmap blurredBg = v.value<QPixmap>();
+                if (!blurredBg.isNull()) {
+                    const QWidget* sourceWidget = option.widget;
+                    if (auto* scrollArea = qobject_cast<const QAbstractScrollArea*>(option.widget)) {
+                        if (scrollArea->viewport()) {
+                            sourceWidget = scrollArea->viewport();
+                        }
+                    }
+                    const QPoint offset = sourceWidget->mapTo(win, QPoint(0, 0));
+                    painter->drawPixmap(cardRect, blurredBg, cardRect.translated(offset));
+                }
+            }
+        }
+    }
+
+    // Frosted glass tint overlay
+    QLinearGradient bg(cardRect.topLeft(), cardRect.bottomLeft());
+    if (selected) {
+        bg.setColorAt(0.0, QColor(28, 134, 90, 128));
+        bg.setColorAt(1.0, QColor(10, 44, 36, 178));
+    } else if (hovered) {
+        bg.setColorAt(0.0, QColor(24, 42, 54, 145));
+        bg.setColorAt(1.0, QColor(10, 20, 28, 178));
+    } else {
+        bg.setColorAt(0.0, QColor(14, 24, 34, 132));
+        bg.setColorAt(1.0, QColor(8, 15, 22, 168));
+    }
+    painter->fillRect(cardRect, bg);
+
+    // Top glass sheen reflection
+    const qreal sheenH = qMin(cardRect.height() * 0.45, 52.0);
+    QLinearGradient sheen(cardRect.topLeft(), QPointF(cardRect.left(), cardRect.top() + sheenH));
+    sheen.setColorAt(0.0, QColor(255, 255, 255, selected ? 38 : (hovered ? 32 : 24)));
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(cardRect, sheen);
+    painter->restore();
+
+    // Outer glass rim & crisp inner highlight
+    painter->setBrush(Qt::NoBrush);
+    if (selected) {
+        painter->setPen(QPen(QColor(110, 248, 180, 238), 1.6));
         painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
 
-        // Crisp inner glass highlight
-        painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(QColor(215, 255, 236, 48), 1.0));
+        painter->setPen(QPen(QColor(220, 255, 238, 52), 1.0));
         painter->drawRoundedRect(cardRect.adjusted(1.5, 1.5, -1.5, -1.5), kCardRadius - 1, kCardRadius - 1);
-    } else if (option.state & QStyle::State_MouseOver) {
-        // Slightly lifted frosted glass on hover
-        bg.setColorAt(0.0, QColor(24, 42, 54, 175));
-        bg.setColorAt(1.0, QColor(12, 22, 31, 205));
-        painter->setBrush(bg);
-        painter->setPen(QPen(QColor(155, 255, 210, 105), 1.2));
+    } else if (hovered) {
+        painter->setPen(QPen(QColor(155, 255, 210, 120), 1.2));
         painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
     } else {
-        // Dark frosted glass fill
-        bg.setColorAt(0.0, QColor(16, 26, 35, 165));
-        bg.setColorAt(1.0, QColor(10, 17, 24, 198));
-        painter->setBrush(bg);
-        painter->setPen(QPen(QColor(185, 255, 225, 45), 1.0));
+        painter->setPen(QPen(QColor(185, 255, 225, 58), 1.0));
         painter->drawRoundedRect(cardRect, kCardRadius, kCardRadius);
 
-        // Soft inner glass sheen
-        painter->setBrush(Qt::NoBrush);
-        painter->setPen(QPen(QColor(255, 255, 255, 24), 1.0));
+        painter->setPen(QPen(QColor(255, 255, 255, 26), 1.0));
         painter->drawRoundedRect(cardRect.adjusted(1.0, 1.0, -1.0, -1.0), kCardRadius - 1, kCardRadius - 1);
     }
 
