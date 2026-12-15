@@ -56,6 +56,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QDialog>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -75,6 +76,7 @@
 #include <QPixmap>
 #include <QProgressDialog>
 #include <QResizeEvent>
+#include <QScrollArea>
 #include <QShortcut>
 #include <QStatusBar>
 #include <QToolBar>
@@ -272,6 +274,412 @@ void paintGlassDockPanel(QPainter* painter,
     painter->restore();
 }
 
+void paintGlassDialogBackdrop(QPainter* painter, QWidget* dialog, QMainWindow* mainWin, const QPixmap& blurredBg)
+{
+    const QRect rect = dialog->rect();
+    if (rect.width() <= 0 || rect.height() <= 0) {
+        return;
+    }
+
+    painter->save();
+
+    // 1. Pre-blurred aurora backdrop (fallback full-rect, then pixel-aligned slice over MainWindow)
+    if (!blurredBg.isNull()) {
+        painter->drawPixmap(rect, blurredBg, blurredBg.rect());
+        if (mainWin && mainWin->isVisible() && blurredBg.size() == mainWin->size()) {
+            const QPoint offset = dialog->mapToGlobal(QPoint(0, 0)) - mainWin->mapToGlobal(QPoint(0, 0));
+            const QRect winInDialog = mainWin->rect().translated(-offset);
+            const QRect localOverlap = rect.intersected(winInDialog);
+            if (!localOverlap.isEmpty()) {
+                painter->drawPixmap(localOverlap, blurredBg, localOverlap.translated(offset));
+            }
+        }
+    } else {
+        painter->fillRect(rect, QColor(10, 18, 26));
+    }
+
+    // 2. Frosted dark glass tint tuned for crisp text readability inside dialogs
+    QLinearGradient tint(rect.topLeft(), rect.bottomLeft());
+    tint.setColorAt(0.0, QColor(12, 22, 32, 168));
+    tint.setColorAt(0.55, QColor(9, 17, 25, 184));
+    tint.setColorAt(1.0, QColor(7, 13, 20, 198));
+    painter->fillRect(rect, tint);
+
+    // 3. Soft glass top specular sheen
+    const int sheenH = qMin(rect.height() / 3, 72);
+    QLinearGradient sheen(rect.topLeft(), QPoint(rect.left(), rect.top() + sheenH));
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 24));
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(QRect(rect.left(), rect.top(), rect.width(), sheenH), sheen);
+
+    // 4. Subtle emerald-tinted inner glass edge
+    painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(QColor(175, 255, 220, 52), 1.0));
+    painter->drawRect(rect.adjusted(0, 0, -1, -1));
+
+    painter->restore();
+}
+
+const QString& dialogGlassStyleSheet()
+{
+    static const QString kQss = QStringLiteral(R"(
+        QDialog, QMainWindow {
+            background: transparent;
+            color: #e8f5ee;
+        }
+        QMainWindow > QWidget,
+        QStackedWidget,
+        QStackedWidget > QWidget,
+        QScrollArea,
+        QWidget#qt_scrollarea_viewport,
+        QSplitter {
+            background: transparent;
+            border: none;
+        }
+        QLabel {
+            background: transparent;
+            color: #e8f5ee;
+        }
+        QLabel:disabled {
+            color: rgba(232, 245, 238, 105);
+        }
+        QFrame[frameShape="4"], QFrame[frameShape="5"] {
+            color: rgba(180, 255, 225, 42);
+            background-color: rgba(180, 255, 225, 42);
+            border: none;
+        }
+
+        /* Frosted glass section cards */
+        QGroupBox {
+            background-color: rgba(10, 19, 28, 118);
+            border: 1px solid rgba(175, 255, 220, 44);
+            border-radius: 12px;
+            margin-top: 14px;
+            padding: 12px 10px 10px 10px;
+            color: #e8f5ee;
+            font-weight: 600;
+        }
+        QGroupBox::title {
+            subcontrol-origin: margin;
+            subcontrol-position: top left;
+            left: 12px;
+            padding: 0 6px;
+            color: #baf7dc;
+            background: transparent;
+        }
+
+        /* Frosted glass sidebar lists, version tables, and trees */
+        QListView, QListWidget, QTreeView, QTreeWidget, QTableView, QTableWidget {
+            background-color: rgba(8, 16, 24, 146);
+            alternate-background-color: rgba(255, 255, 255, 10);
+            border: 1px solid rgba(175, 255, 220, 48);
+            border-radius: 12px;
+            padding: 4px;
+            color: #e8f5ee;
+            outline: none;
+            selection-background-color: rgba(34, 178, 108, 185);
+            selection-color: #ffffff;
+        }
+        QListView::item, QListWidget::item {
+            padding: 6px 10px;
+            border-radius: 8px;
+            margin: 1px 0px;
+            color: #e8f5ee;
+        }
+        QTreeView::item, QTreeWidget::item, QTableView::item, QTableWidget::item {
+            padding: 4px 6px;
+            color: #e8f5ee;
+        }
+        QListView::item:hover, QListWidget::item:hover,
+        QTreeView::item:hover, QTreeWidget::item:hover,
+        QTableView::item:hover, QTableWidget::item:hover {
+            background-color: rgba(255, 255, 255, 24);
+            color: #ffffff;
+        }
+        QListView::item:selected, QListWidget::item:selected,
+        QTreeView::item:selected, QTreeWidget::item:selected,
+        QTableView::item:selected, QTableWidget::item:selected {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(34, 178, 108, 215),
+                stop:1 rgba(20, 138, 92, 215));
+            border: 1px solid rgba(165, 255, 212, 155);
+            color: #ffffff;
+        }
+        QHeaderView {
+            background: transparent;
+        }
+        QHeaderView::section {
+            background-color: rgba(14, 26, 36, 188);
+            color: #c8f7e0;
+            padding: 6px 8px;
+            border: none;
+            border-right: 1px solid rgba(175, 255, 220, 26);
+            border-bottom: 1px solid rgba(175, 255, 220, 44);
+            font-weight: 600;
+        }
+        QTableCornerButton::section {
+            background-color: rgba(14, 26, 36, 188);
+            border: none;
+        }
+
+        /* Glass text inputs, combos, and spin boxes */
+        QLineEdit, QPlainTextEdit, QTextEdit, QTextBrowser,
+        QComboBox, QSpinBox, QDoubleSpinBox {
+            background-color: rgba(8, 16, 24, 168);
+            border: 1px solid rgba(175, 255, 220, 52);
+            border-radius: 9px;
+            padding: 5px 10px;
+            color: #eef9f3;
+            selection-background-color: rgba(34, 178, 108, 190);
+            selection-color: #ffffff;
+        }
+        QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
+        QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
+            background-color: rgba(10, 20, 30, 195);
+            border: 1px solid rgba(110, 248, 180, 195);
+        }
+        QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+            background-color: rgba(8, 16, 24, 95);
+            border: 1px solid rgba(175, 255, 220, 22);
+            color: rgba(232, 245, 238, 105);
+        }
+        QComboBox::drop-down {
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 24px;
+            border-left: 1px solid rgba(175, 255, 220, 34);
+            border-top-right-radius: 9px;
+            border-bottom-right-radius: 9px;
+            background-color: rgba(255, 255, 255, 10);
+        }
+        QComboBox QAbstractItemView {
+            background-color: rgba(11, 20, 28, 246);
+            border: 1px solid rgba(175, 255, 220, 68);
+            border-radius: 10px;
+            padding: 4px;
+            color: #e8f5ee;
+            selection-background-color: rgba(34, 178, 108, 185);
+            selection-color: #ffffff;
+        }
+
+        /* Glass pill buttons & emerald primary OK/default buttons */
+        QPushButton, QToolButton {
+            background-color: rgba(255, 255, 255, 16);
+            border: 1px solid rgba(175, 255, 220, 52);
+            border-radius: 10px;
+            padding: 6px 14px;
+            color: #e8f5ee;
+            font-weight: 500;
+        }
+        QPushButton:hover, QToolButton:hover {
+            background-color: rgba(255, 255, 255, 34);
+            border: 1px solid rgba(145, 255, 205, 125);
+            color: #ffffff;
+        }
+        QPushButton:pressed, QToolButton:pressed, QToolButton:checked {
+            background-color: rgba(46, 204, 113, 72);
+            border: 1px solid rgba(110, 248, 180, 165);
+        }
+        QPushButton:disabled, QToolButton:disabled {
+            background-color: rgba(255, 255, 255, 8);
+            border: 1px solid rgba(175, 255, 220, 22);
+            color: rgba(232, 245, 238, 95);
+        }
+        QPushButton:default {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(34, 178, 108, 222),
+                stop:1 rgba(20, 138, 92, 222));
+            border: 1px solid rgba(165, 255, 212, 155);
+            color: #ffffff;
+            font-weight: 700;
+        }
+        QPushButton:default:hover {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(48, 204, 126, 242),
+                stop:1 rgba(28, 162, 108, 242));
+            border: 1px solid rgba(205, 255, 232, 205);
+        }
+
+        /* Glass tabs */
+        QTabWidget::pane {
+            background-color: rgba(10, 19, 28, 122);
+            border: 1px solid rgba(175, 255, 220, 44);
+            border-radius: 12px;
+            padding: 6px;
+        }
+        QTabBar::tab {
+            background-color: rgba(255, 255, 255, 12);
+            border: 1px solid rgba(175, 255, 220, 36);
+            border-radius: 9px;
+            padding: 6px 14px;
+            margin-right: 4px;
+            margin-bottom: 4px;
+            color: rgba(232, 245, 238, 205);
+        }
+        QTabBar::tab:hover {
+            background-color: rgba(255, 255, 255, 26);
+            color: #ffffff;
+        }
+        QTabBar::tab:selected {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                stop:0 rgba(34, 178, 108, 210),
+                stop:1 rgba(20, 138, 92, 210));
+            border: 1px solid rgba(165, 255, 212, 155);
+            color: #ffffff;
+            font-weight: 600;
+        }
+
+        /* Emerald glass checkboxes & radio buttons */
+        QCheckBox, QRadioButton {
+            background: transparent;
+            color: #e8f5ee;
+            spacing: 8px;
+        }
+        QCheckBox:disabled, QRadioButton:disabled {
+            color: rgba(232, 245, 238, 100);
+        }
+        QCheckBox::indicator {
+            width: 15px;
+            height: 15px;
+            border-radius: 4px;
+            background-color: rgba(8, 16, 24, 175);
+            border: 1.5px solid rgba(175, 255, 220, 95);
+        }
+        QCheckBox::indicator:hover {
+            border: 1.5px solid rgba(145, 255, 205, 175);
+        }
+        QCheckBox::indicator:checked {
+            background-color: #2ecc71;
+            border: 2px solid #c6ffe3;
+        }
+        QRadioButton::indicator {
+            width: 15px;
+            height: 15px;
+            border-radius: 8px;
+            background-color: rgba(8, 16, 24, 175);
+            border: 1.5px solid rgba(175, 255, 220, 95);
+        }
+        QRadioButton::indicator:hover {
+            border: 1.5px solid rgba(145, 255, 205, 175);
+        }
+        QRadioButton::indicator:checked {
+            background-color: #2ecc71;
+            border: 3px solid #c6ffe3;
+        }
+
+        /* Sliders & progress bars */
+        QSlider::groove:horizontal {
+            height: 6px;
+            background-color: rgba(8, 16, 24, 175);
+            border: 1px solid rgba(175, 255, 220, 42);
+            border-radius: 3px;
+        }
+        QSlider::sub-page:horizontal {
+            background-color: rgba(46, 204, 113, 210);
+            border-radius: 3px;
+        }
+        QSlider::handle:horizontal {
+            background-color: #c8ffe4;
+            border: 1.5px solid #2ecc71;
+            width: 14px;
+            height: 14px;
+            margin: -5px 0;
+            border-radius: 7px;
+        }
+        QProgressBar {
+            background-color: rgba(8, 16, 24, 170);
+            border: 1px solid rgba(175, 255, 220, 48);
+            border-radius: 8px;
+            text-align: center;
+            color: #ffffff;
+        }
+        QProgressBar::chunk {
+            background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                stop:0 rgba(34, 178, 108, 225),
+                stop:1 rgba(58, 222, 142, 225));
+            border-radius: 7px;
+        }
+
+        /* Slim glass scrollbars */
+        QScrollBar:vertical {
+            background: rgba(8, 16, 24, 100);
+            width: 10px;
+            margin: 4px 2px 4px 2px;
+            border-radius: 5px;
+        }
+        QScrollBar::handle:vertical {
+            background: rgba(165, 255, 212, 95);
+            min-height: 28px;
+            border-radius: 5px;
+        }
+        QScrollBar::handle:vertical:hover {
+            background: rgba(110, 248, 180, 170);
+        }
+        QScrollBar:horizontal {
+            background: rgba(8, 16, 24, 100);
+            height: 10px;
+            margin: 2px 4px 2px 4px;
+            border-radius: 5px;
+        }
+        QScrollBar::handle:horizontal {
+            background: rgba(165, 255, 212, 95);
+            min-width: 28px;
+            border-radius: 5px;
+        }
+        QScrollBar::handle:horizontal:hover {
+            background: rgba(110, 248, 180, 170);
+        }
+        QScrollBar::add-line, QScrollBar::sub-line,
+        QScrollBar::add-page, QScrollBar::sub-page {
+            background: none;
+            width: 0px;
+            height: 0px;
+        }
+
+        /* Sub-window toolbars, menus, and tooltips */
+        QToolBar {
+            background-color: rgba(10, 19, 28, 150);
+            border: 1px solid rgba(175, 255, 220, 42);
+            border-radius: 12px;
+            padding: 4px;
+            spacing: 4px;
+        }
+        QStatusBar {
+            background-color: rgba(8, 15, 22, 175);
+            border-top: 1px solid rgba(175, 255, 220, 36);
+            color: #e8f5ee;
+        }
+        QMenu {
+            background-color: rgba(11, 20, 28, 244);
+            border: 1px solid rgba(175, 255, 220, 62);
+            border-radius: 10px;
+            padding: 6px;
+            color: #e8f5ee;
+        }
+        QMenu::item {
+            padding: 6px 24px 6px 12px;
+            border-radius: 6px;
+        }
+        QMenu::item:selected {
+            background-color: rgba(46, 204, 113, 88);
+            color: #ffffff;
+        }
+        QMenu::separator {
+            height: 1px;
+            background-color: rgba(185, 255, 225, 32);
+            margin: 4px 8px;
+        }
+        QToolTip {
+            background-color: rgba(11, 20, 28, 244);
+            border: 1px solid rgba(145, 255, 205, 110);
+            border-radius: 8px;
+            padding: 5px 8px;
+            color: #e8f5ee;
+        }
+    )");
+    return kQss;
+}
+
 struct GlassDockConfig {
     QMargins outerInsets;
     QMargins layoutMargins;
@@ -285,7 +693,9 @@ class AuraGlassBackdrop : public QObject {
     explicit AuraGlassBackdrop(QMainWindow* window)
         : QObject(window), m_window(window), m_sourceImage(QStringLiteral(":/background.png"))
     {
-        m_window->installEventFilter(this);
+        if (qApp) {
+            qApp->installEventFilter(this);
+        }
     }
 
     void registerDock(QWidget* widget, const GlassDockConfig& cfg)
@@ -295,7 +705,6 @@ class AuraGlassBackdrop : public QObject {
         }
         widget->setAutoFillBackground(false);
         m_docks.insert(widget, cfg);
-        widget->installEventFilter(this);
         applyLayoutMargins(widget, cfg);
     }
 
@@ -311,6 +720,11 @@ class AuraGlassBackdrop : public QObject {
                 if (m_window->centralWidget()) {
                     m_window->centralWidget()->update();
                 }
+                for (QWidget* topWin : QApplication::topLevelWidgets()) {
+                    if (isGlassSubWindow(topWin) && topWin->isVisible()) {
+                        topWin->update();
+                    }
+                }
             }
             return false;
         }
@@ -319,39 +733,109 @@ class AuraGlassBackdrop : public QObject {
         if (!widget) {
             return false;
         }
+
+        // 1. Floating docks & status bar inside MainWindow
         auto it = m_docks.constFind(widget);
-        if (it == m_docks.cend()) {
+        if (it != m_docks.cend()) {
+            const GlassDockConfig& cfg = it.value();
+            switch (event->type()) {
+                case QEvent::Polish:
+                case QEvent::StyleChange:
+                case QEvent::LayoutRequest:
+                case QEvent::Show:
+                    applyLayoutMargins(widget, cfg);
+                    break;
+                case QEvent::Paint: {
+                    ensureCache();
+                    const QRectF panelRect = QRectF(widget->rect())
+                                                 .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
+                                                           -cfg.outerInsets.bottom());
+                    if (panelRect.width() > 2.0 && panelRect.height() > 2.0) {
+                        QPainter painter(widget);
+                        const bool docked = !widget->isWindow();
+                        const QPoint offset = docked ? widget->mapTo(m_window, QPoint(0, 0)) : QPoint(0, 0);
+                        paintGlassDockPanel(&painter, m_blurredBg, offset, docked, panelRect, cfg.radius, cfg.isStatusBar);
+                    }
+                    break;
+                }
+                default:
+                    break;
+            }
             return false;
         }
-        const GlassDockConfig& cfg = it.value();
 
-        switch (event->type()) {
-            case QEvent::Polish:
-            case QEvent::StyleChange:
-            case QEvent::LayoutRequest:
-            case QEvent::Show:
-                applyLayoutMargins(widget, cfg);
-                break;
-            case QEvent::Paint: {
-                ensureCache();
-                const QRectF panelRect = QRectF(widget->rect())
-                                             .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
-                                                       -cfg.outerInsets.bottom());
-                if (panelRect.width() > 2.0 && panelRect.height() > 2.0) {
+        // 2. Popup dialogs & secondary windows (Settings, New Instance, Edit Instance, etc.)
+        if (isGlassSubWindow(widget)) {
+            switch (event->type()) {
+                case QEvent::Polish:
+                case QEvent::Show:
+                    applyGlassToSubWindow(widget);
+                    ensureCache();
+                    break;
+                case QEvent::Move:
+                case QEvent::Resize:
+                    widget->update();
+                    break;
+                case QEvent::Paint: {
+                    ensureCache();
                     QPainter painter(widget);
-                    const bool docked = !widget->isWindow();
-                    const QPoint offset = docked ? widget->mapTo(m_window, QPoint(0, 0)) : QPoint(0, 0);
-                    paintGlassDockPanel(&painter, m_blurredBg, offset, docked, panelRect, cfg.radius, cfg.isStatusBar);
+                    paintGlassDialogBackdrop(&painter, widget, m_window, m_blurredBg);
+                    break;
                 }
-                break;
+                default:
+                    break;
             }
-            default:
-                break;
+            return false;
         }
+
+        // 3. Keep lazily loaded QScrollArea viewports transparent inside glass dialogs
+        if (event->type() == QEvent::Show) {
+            if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
+                QWidget* topWin = scrollArea->window();
+                if (topWin && topWin->property("auraGlassApplied").toBool()) {
+                    if (scrollArea->viewport()) {
+                        scrollArea->viewport()->setAutoFillBackground(false);
+                    }
+                }
+            }
+        }
+
         return false;
     }
 
    private:
+    bool isGlassSubWindow(QWidget* w) const
+    {
+        if (!w || w == m_window || !w->isWindow()) {
+            return false;
+        }
+        if (qobject_cast<QFileDialog*>(w)) {
+            return false;
+        }
+        return qobject_cast<QDialog*>(w) != nullptr || qobject_cast<QMainWindow*>(w) != nullptr;
+    }
+
+    void applyGlassToSubWindow(QWidget* w) const
+    {
+        if (w->property("auraGlassApplied").toBool()) {
+            return;
+        }
+        w->setProperty("auraGlassApplied", true);
+        w->setAutoFillBackground(false);
+        w->setStyleSheet(dialogGlassStyleSheet());
+
+        if (auto* subMain = qobject_cast<QMainWindow*>(w)) {
+            if (subMain->centralWidget()) {
+                subMain->centralWidget()->setAutoFillBackground(false);
+            }
+        }
+        for (auto* scrollArea : w->findChildren<QScrollArea*>()) {
+            if (scrollArea->viewport()) {
+                scrollArea->viewport()->setAutoFillBackground(false);
+            }
+        }
+    }
+
     void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
     {
         if (!cfg.enforceLayoutMargins) {
@@ -940,7 +1424,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     )"));
     view->viewport()->setAutoFillBackground(false);
 
-    // Attach cached frosted glass backdrop & enforce safe inner margins for every floating dock
+    // Attach cached frosted glass backdrop for floating docks AND all popup dialogs/sub-windows
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
                                 { QMargins(12, 8, 12, 4), QMargins(22, 14, 22, 10), 16.0, false, true });
