@@ -48,6 +48,8 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QPointer>
+#include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVariant>
@@ -686,6 +688,7 @@ struct GlassDockConfig {
     qreal radius = 16.0;
     bool isStatusBar = false;
     bool enforceLayoutMargins = true;
+    int minContentHeight = 0;
 };
 
 class AuraGlassBackdrop : public QObject {
@@ -706,6 +709,17 @@ class AuraGlassBackdrop : public QObject {
         widget->setAutoFillBackground(false);
         m_docks.insert(widget, cfg);
         applyLayoutMargins(widget, cfg);
+        scheduleLayoutFix(widget);
+    }
+
+    void prepareMenu(QWidget* popup) const
+    {
+        if (!popup || popup->property("auraPopupFixed").toBool() || popup->isVisible()) {
+            return;
+        }
+        popup->setProperty("auraPopupFixed", true);
+        popup->setWindowFlags(popup->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+        popup->setAttribute(Qt::WA_TranslucentBackground, true);
     }
 
    protected:
@@ -715,6 +729,7 @@ class AuraGlassBackdrop : public QObject {
             if (event->type() == QEvent::Resize || event->type() == QEvent::Show) {
                 ensureCache();
                 for (auto it = m_docks.cbegin(); it != m_docks.cend(); ++it) {
+                    applyLayoutMargins(it.key(), it.value());
                     it.key()->update();
                 }
                 if (m_window->centralWidget()) {
@@ -734,6 +749,14 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
+        // 0. Strip opaque rectangular corners and Windows square drop shadow from rounded menus/combo popups
+        if (qobject_cast<QMenu*>(widget) != nullptr || widget->inherits("QComboBoxPrivateContainer")) {
+            if (event->type() == QEvent::Polish || event->type() == QEvent::PolishRequest) {
+                prepareMenu(widget);
+            }
+            return false;
+        }
+
         // 1. Floating docks & status bar inside MainWindow
         auto it = m_docks.constFind(widget);
         if (it != m_docks.cend()) {
@@ -741,8 +764,11 @@ class AuraGlassBackdrop : public QObject {
             switch (event->type()) {
                 case QEvent::Polish:
                 case QEvent::StyleChange:
-                case QEvent::LayoutRequest:
                 case QEvent::Show:
+                    applyLayoutMargins(widget, cfg);
+                    scheduleLayoutFix(widget);
+                    break;
+                case QEvent::LayoutRequest:
                     applyLayoutMargins(widget, cfg);
                     break;
                 case QEvent::Paint: {
@@ -836,6 +862,26 @@ class AuraGlassBackdrop : public QObject {
         }
     }
 
+    void scheduleLayoutFix(QWidget* widget)
+    {
+        if (!widget || widget->property("auraLayoutFixQueued").toBool()) {
+            return;
+        }
+        widget->setProperty("auraLayoutFixQueued", true);
+        QPointer<QWidget> guardedWidget(widget);
+        QTimer::singleShot(0, this, [this, guardedWidget]() {
+            if (!guardedWidget) {
+                return;
+            }
+            guardedWidget->setProperty("auraLayoutFixQueued", false);
+            auto it = m_docks.constFind(guardedWidget.data());
+            if (it != m_docks.cend()) {
+                applyLayoutMargins(guardedWidget.data(), it.value());
+                guardedWidget->update();
+            }
+        });
+    }
+
     void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
     {
         if (!cfg.enforceLayoutMargins) {
@@ -844,6 +890,29 @@ class AuraGlassBackdrop : public QObject {
         if (QLayout* layout = widget->layout()) {
             if (layout->contentsMargins() != cfg.layoutMargins) {
                 layout->setContentsMargins(cfg.layoutMargins);
+                layout->invalidate();
+            }
+        }
+        // QToolBarLayout does not add custom QLayout top/bottom margins to horizontal sizeHint;
+        // enforce exact height from visible buttons + margins so buttons stay centered inside the dock.
+        if (auto* toolbar = qobject_cast<QToolBar*>(widget)) {
+            if (toolbar->orientation() == Qt::Horizontal && !toolbar->isFloating()) {
+                int maxBtnH = cfg.minContentHeight;
+                for (QObject* child : toolbar->children()) {
+                    auto* btn = qobject_cast<QToolButton*>(child);
+                    if (!btn || btn->isHidden() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+                        continue;
+                    }
+                    const int h = btn->sizeHint().height();
+                    if (h > 0 && h <= 64) {
+                        maxBtnH = qMax(maxBtnH, h);
+                    }
+                }
+                const int targetH = maxBtnH + cfg.layoutMargins.top() + cfg.layoutMargins.bottom();
+                if (toolbar->minimumHeight() != targetH || toolbar->maximumHeight() != targetH) {
+                    toolbar->setFixedHeight(targetH);
+                    toolbar->updateGeometry();
+                }
             }
         }
     }
@@ -1164,7 +1233,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Built-in default Aura Farming floating frosted-glass dock UI
     ui->mainToolBar->setIconSize(QSize(20, 20));
     ui->instanceToolBar->setIconSize(QSize(18, 18));
-    ui->instanceToolBar->setMinimumWidth(226);
+    ui->instanceToolBar->setMinimumWidth(232);
     changeIconButton->setIconSize(QSize(64, 64));
 
     if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
@@ -1424,16 +1493,20 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     )"));
     view->viewport()->setAutoFillBackground(false);
 
-    // Attach cached frosted glass backdrop for floating docks AND all popup dialogs/sub-windows
+    // Attach cached frosted glass backdrop for floating docks, menus, and all popup dialogs/sub-windows
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
-                                { QMargins(12, 8, 12, 4), QMargins(22, 14, 22, 10), 16.0, false, true });
+                                { QMargins(12, 8, 12, 4), QMargins(20, 15, 20, 11), 16.0, false, true, 34 });
     glassBackdrop->registerDock(ui->instanceToolBar,
-                                { QMargins(6, 6, 12, 8), QMargins(16, 16, 22, 18), 18.0, false, true });
+                                { QMargins(6, 6, 12, 8), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
     glassBackdrop->registerDock(ui->newsToolBar,
-                                { QMargins(12, 4, 12, 6), QMargins(20, 8, 20, 10), 12.0, false, true });
+                                { QMargins(12, 4, 12, 6), QMargins(20, 9, 20, 11), 12.0, false, true, 26 });
     glassBackdrop->registerDock(statusBar(),
-                                { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false });
+                                { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
+
+    for (auto* menu : findChildren<QMenu*>()) {
+        glassBackdrop->prepareMenu(menu);
+    }
 }
 
 // macOS always has a native menu bar, so these fixes are not applicable
