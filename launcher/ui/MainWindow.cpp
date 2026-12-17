@@ -888,8 +888,15 @@ class AuraGlassBackdrop : public QObject {
             return;
         }
         if (QLayout* layout = widget->layout()) {
-            if (layout->contentsMargins() != cfg.layoutMargins) {
-                layout->setContentsMargins(cfg.layoutMargins);
+            QMargins margins = cfg.layoutMargins;
+            // QToolBarLayout positions items using left() as the vertical offset and top() as the horizontal one.
+            // Swap them, and adjust right/bottom so the total horizontal and vertical margins stay the same.
+            if (qobject_cast<QToolBar*>(widget)) {
+                const QMargins& m = cfg.layoutMargins;
+                margins = QMargins(m.top(), m.left(), m.left() + m.right() - m.top(), m.top() + m.bottom() - m.left());
+            }
+            if (layout->contentsMargins() != margins) {
+                layout->setContentsMargins(margins);
                 layout->invalidate();
             }
         }
