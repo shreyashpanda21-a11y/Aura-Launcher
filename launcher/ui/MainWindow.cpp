@@ -60,6 +60,7 @@
 #include <QButtonGroup>
 #include <QDialog>
 #include <QFileDialog>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
@@ -75,12 +76,14 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPalette>
 #include <QPixmap>
 #include <QProgressDialog>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QShortcut>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QToolBar>
 #include <QToolButton>
 #include <QWidget>
@@ -322,6 +325,36 @@ void paintGlassDialogBackdrop(QPainter* painter, QWidget* dialog, QMainWindow* m
     painter->restore();
 }
 
+void clearOpaqueWidgetBackground(QWidget* w)
+{
+    if (!w) {
+        return;
+    }
+    if (w->autoFillBackground()) {
+        w->setAutoFillBackground(false);
+    }
+    if (!w->property("auraTransparentPatched").toBool()) {
+        w->setProperty("auraTransparentPatched", true);
+        QPalette pal = w->palette();
+        pal.setColor(QPalette::Window, Qt::transparent);
+        pal.setColor(QPalette::Base, Qt::transparent);
+        w->setPalette(pal);
+    }
+}
+
+void makeScrollAreaTransparent(QScrollArea* scrollArea)
+{
+    if (!scrollArea) {
+        return;
+    }
+    if (scrollArea->frameShape() != QFrame::NoFrame) {
+        scrollArea->setFrameShape(QFrame::NoFrame);
+    }
+    clearOpaqueWidgetBackground(scrollArea);
+    clearOpaqueWidgetBackground(scrollArea->viewport());
+    clearOpaqueWidgetBackground(scrollArea->widget());
+}
+
 const QString& dialogGlassStyleSheet()
 {
     static const QString kQss = QStringLiteral(R"(
@@ -332,8 +365,13 @@ const QString& dialogGlassStyleSheet()
         QMainWindow > QWidget,
         QStackedWidget,
         QStackedWidget > QWidget,
+        QTabWidget > QStackedWidget,
+        QTabWidget > QStackedWidget > QWidget,
         QScrollArea,
+        QScrollArea > QWidget,
+        QScrollArea > QWidget > QWidget,
         QWidget#qt_scrollarea_viewport,
+        QWidget#scrollAreaWidgetContents,
         QSplitter {
             background: transparent;
             border: none;
@@ -351,12 +389,12 @@ const QString& dialogGlassStyleSheet()
             border: none;
         }
 
-        /* Frosted glass section cards */
+        /* Frosted glass section cards (matching Appearance page) */
         QGroupBox {
             background-color: rgba(10, 19, 28, 118);
             border: 1px solid rgba(175, 255, 220, 44);
             border-radius: 12px;
-            margin-top: 14px;
+            margin-top: 20px;
             padding: 12px 10px 10px 10px;
             color: #e8f5ee;
             font-weight: 600;
@@ -364,8 +402,9 @@ const QString& dialogGlassStyleSheet()
         QGroupBox::title {
             subcontrol-origin: margin;
             subcontrol-position: top left;
-            left: 12px;
-            padding: 0 6px;
+            left: 10px;
+            top: 2px;
+            padding: 0 4px;
             color: #baf7dc;
             background: transparent;
         }
@@ -502,11 +541,11 @@ const QString& dialogGlassStyleSheet()
             border: 1px solid rgba(205, 255, 232, 205);
         }
 
-        /* Glass tabs */
+        /* Glass tabs (light translucent pane so inner cards match Appearance brightness) */
         QTabWidget::pane {
-            background-color: rgba(10, 19, 28, 122);
-            border: 1px solid rgba(175, 255, 220, 44);
-            border-radius: 12px;
+            background-color: rgba(10, 19, 28, 30);
+            border: 1px solid rgba(175, 255, 220, 38);
+            border-radius: 14px;
             padding: 6px;
         }
         QTabBar::tab {
@@ -684,6 +723,7 @@ const QString& dialogGlassStyleSheet()
 
 struct GlassDockConfig {
     QMargins outerInsets;
+    QMargins innerPadding;
     QMargins layoutMargins;
     qreal radius = 16.0;
     bool isStatusBar = false;
@@ -764,18 +804,19 @@ class AuraGlassBackdrop : public QObject {
             switch (event->type()) {
                 case QEvent::Polish:
                 case QEvent::StyleChange:
+                case QEvent::FontChange:
+                case QEvent::ChildPolished:
                 case QEvent::Show:
                     applyLayoutMargins(widget, cfg);
                     scheduleLayoutFix(widget);
                     break;
                 case QEvent::LayoutRequest:
+                case QEvent::Resize:
                     applyLayoutMargins(widget, cfg);
                     break;
                 case QEvent::Paint: {
                     ensureCache();
-                    const QRectF panelRect = QRectF(widget->rect())
-                                                 .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
-                                                           -cfg.outerInsets.bottom());
+                    QRectF panelRect = computePanelRect(widget, cfg);
                     if (panelRect.width() > 2.0 && panelRect.height() > 2.0) {
                         QPainter painter(widget);
                         const bool docked = !widget->isWindow();
@@ -814,13 +855,25 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 3. Keep lazily loaded QScrollArea viewports transparent inside glass dialogs
-        if (event->type() == QEvent::Show) {
-            if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
-                QWidget* topWin = scrollArea->window();
-                if (topWin && topWin->property("auraGlassApplied").toBool()) {
-                    if (scrollArea->viewport()) {
-                        scrollArea->viewport()->setAutoFillBackground(false);
+        // 3. Keep QScrollArea viewports, inner scrollAreaWidgetContents, and QTabWidget pages transparent
+        if (event->type() == QEvent::Show || event->type() == QEvent::Polish || event->type() == QEvent::ChildAdded) {
+            QWidget* topWin = widget->window();
+            if (topWin && topWin->property("auraGlassApplied").toBool()) {
+                if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
+                    makeScrollAreaTransparent(scrollArea);
+                } else if (auto* tabWidget = qobject_cast<QTabWidget*>(widget)) {
+                    for (int i = 0; i < tabWidget->count(); ++i) {
+                        clearOpaqueWidgetBackground(tabWidget->widget(i));
+                    }
+                } else if (auto* parentScroll = qobject_cast<QScrollArea*>(widget->parentWidget())) {
+                    if (parentScroll->viewport() == widget) {
+                        makeScrollAreaTransparent(parentScroll);
+                    }
+                } else if (QWidget* parentWidget = widget->parentWidget()) {
+                    if (auto* grandScroll = qobject_cast<QScrollArea*>(parentWidget->parentWidget())) {
+                        if (grandScroll->viewport() == parentWidget && grandScroll->widget() == widget) {
+                            makeScrollAreaTransparent(grandScroll);
+                        }
                     }
                 }
             }
@@ -843,21 +896,24 @@ class AuraGlassBackdrop : public QObject {
 
     void applyGlassToSubWindow(QWidget* w) const
     {
-        if (w->property("auraGlassApplied").toBool()) {
-            return;
-        }
-        w->setProperty("auraGlassApplied", true);
-        w->setAutoFillBackground(false);
-        w->setStyleSheet(dialogGlassStyleSheet());
+        if (!w->property("auraGlassApplied").toBool()) {
+            w->setProperty("auraGlassApplied", true);
+            w->setAutoFillBackground(false);
+            w->setStyleSheet(dialogGlassStyleSheet());
 
-        if (auto* subMain = qobject_cast<QMainWindow*>(w)) {
-            if (subMain->centralWidget()) {
-                subMain->centralWidget()->setAutoFillBackground(false);
+            if (auto* subMain = qobject_cast<QMainWindow*>(w)) {
+                if (subMain->centralWidget()) {
+                    subMain->centralWidget()->setAutoFillBackground(false);
+                }
             }
         }
+
         for (auto* scrollArea : w->findChildren<QScrollArea*>()) {
-            if (scrollArea->viewport()) {
-                scrollArea->viewport()->setAutoFillBackground(false);
+            makeScrollAreaTransparent(scrollArea);
+        }
+        for (auto* tabWidget : w->findChildren<QTabWidget*>()) {
+            for (int i = 0; i < tabWidget->count(); ++i) {
+                clearOpaqueWidgetBackground(tabWidget->widget(i));
             }
         }
     }
@@ -882,26 +938,85 @@ class AuraGlassBackdrop : public QObject {
         });
     }
 
+    QRectF computePanelRect(QWidget* widget, const GlassDockConfig& cfg)
+    {
+        QRectF panelRect = QRectF(widget->rect())
+                               .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
+                                         -cfg.outerInsets.bottom());
+
+        auto* toolbar = qobject_cast<QToolBar*>(widget);
+        if (!toolbar || toolbar->orientation() != Qt::Horizontal || toolbar->isFloating()) {
+            return panelRect;
+        }
+
+        // Measure the real laid-out button row so the glass dock ALWAYS wraps every button
+        // with exact symmetric top/bottom padding and never clips or overlaps.
+        bool hasButtons = false;
+        int minTop = 0;
+        int maxBottom = 0;
+        int minLeft = 0;
+        int maxRight = 0;
+
+        for (QObject* child : toolbar->children()) {
+            auto* btn = qobject_cast<QToolButton*>(child);
+            if (!btn || !btn->isVisible() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+                continue;
+            }
+            const QRect g = btn->geometry();
+            if (g.width() <= 0 || g.height() <= 0) {
+                continue;
+            }
+            if (!hasButtons) {
+                minTop = g.top();
+                maxBottom = g.bottom();
+                minLeft = g.left();
+                maxRight = g.right();
+                hasButtons = true;
+            } else {
+                minTop = qMin(minTop, g.top());
+                maxBottom = qMax(maxBottom, g.bottom());
+                minLeft = qMin(minLeft, g.left());
+                maxRight = qMax(maxRight, g.right());
+            }
+        }
+
+        if (!hasButtons) {
+            return panelRect;
+        }
+
+        const int contentH = maxBottom - minTop + 1;
+        const int neededH = contentH + cfg.outerInsets.top() + cfg.innerPadding.top() + cfg.innerPadding.bottom()
+                            + cfg.outerInsets.bottom();
+        if (toolbar->height() < neededH) {
+            scheduleLayoutFix(toolbar);
+        }
+
+        const qreal desiredTop = qMax<qreal>(2.0, minTop - cfg.innerPadding.top());
+        const qreal desiredBottom = qMin<qreal>(widget->height() - 2.0, maxBottom + 1 + cfg.innerPadding.bottom());
+        const qreal desiredLeft = qMax<qreal>(2.0, qMin<qreal>(panelRect.left(), minLeft - cfg.innerPadding.left()));
+        const qreal desiredRight =
+            qMin<qreal>(widget->width() - 2.0, qMax<qreal>(panelRect.right(), maxRight + 1 + cfg.innerPadding.right()));
+
+        panelRect.setTop(desiredTop);
+        panelRect.setBottom(desiredBottom);
+        panelRect.setLeft(desiredLeft);
+        panelRect.setRight(desiredRight);
+        return panelRect;
+    }
+
     void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
     {
         if (!cfg.enforceLayoutMargins) {
             return;
         }
         if (QLayout* layout = widget->layout()) {
-            QMargins margins = cfg.layoutMargins;
-            // QToolBarLayout positions items using left() as the vertical offset and top() as the horizontal one.
-            // Swap them, and adjust right/bottom so the total horizontal and vertical margins stay the same.
-            if (qobject_cast<QToolBar*>(widget)) {
-                const QMargins& m = cfg.layoutMargins;
-                margins = QMargins(m.top(), m.left(), m.left() + m.right() - m.top(), m.top() + m.bottom() - m.left());
-            }
-            if (layout->contentsMargins() != margins) {
-                layout->setContentsMargins(margins);
+            if (layout->contentsMargins() != cfg.layoutMargins) {
+                layout->setContentsMargins(cfg.layoutMargins);
                 layout->invalidate();
             }
         }
-        // QToolBarLayout does not add custom QLayout top/bottom margins to horizontal sizeHint;
-        // enforce exact height from visible buttons + margins so buttons stay centered inside the dock.
+        // Horizontal QToolBar: lock buttons to their polished natural height (preventing QToolBarLayout
+        // from stretching or clipping them) and size the toolbar to exact content + inner + outer margins.
         if (auto* toolbar = qobject_cast<QToolBar*>(widget)) {
             if (toolbar->orientation() == Qt::Horizontal && !toolbar->isFloating()) {
                 int maxBtnH = cfg.minContentHeight;
@@ -910,12 +1025,18 @@ class AuraGlassBackdrop : public QObject {
                     if (!btn || btn->isHidden() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
                         continue;
                     }
-                    const int h = btn->sizeHint().height();
-                    if (h > 0 && h <= 64) {
+                    if (btn->sizePolicy().verticalPolicy() != QSizePolicy::Fixed) {
+                        btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(), QSizePolicy::Fixed);
+                    }
+                    btn->ensurePolished();
+                    const int h = qMax(btn->sizeHint().height(), btn->minimumSizeHint().height());
+                    if (h > 0 && h <= 80) {
                         maxBtnH = qMax(maxBtnH, h);
                     }
                 }
-                const int targetH = maxBtnH + cfg.layoutMargins.top() + cfg.layoutMargins.bottom();
+                const int totalTop = cfg.outerInsets.top() + cfg.innerPadding.top();
+                const int totalBottom = cfg.outerInsets.bottom() + cfg.innerPadding.bottom();
+                const int targetH = maxBtnH + totalTop + totalBottom;
                 if (toolbar->minimumHeight() != targetH || toolbar->maximumHeight() != targetH) {
                     toolbar->setFixedHeight(targetH);
                     toolbar->updateGeometry();
@@ -1080,7 +1201,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         m_newsChecker.reset(new NewsChecker(APPLICATION->network(), BuildConfig.NEWS_RSS_URL));
         newsLabel = new QToolButton();
         newsLabel->setIcon(QIcon::fromTheme("news"));
-        newsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        newsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         newsLabel->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         newsLabel->setFocusPolicy(Qt::NoFocus);
         ui->newsToolBar->insertWidget(ui->actionMoreNews, newsLabel);
@@ -1186,7 +1307,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     // Add "manage accounts" button, right align
     QWidget* spacer = new QWidget();
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     spacer->setStyleSheet(QStringLiteral("background: transparent;"));
     ui->mainToolBar->insertWidget(ui->actionAccountsButton, spacer);
 
@@ -1243,6 +1364,28 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     ui->instanceToolBar->setMinimumWidth(232);
     changeIconButton->setIconSize(QSize(64, 64));
 
+    // Insert transparent edge padding spacers into horizontal toolbars so left/right inner margins
+    // are immune to QToolBarLayout::updateMarginAndSpacing() resets (16px pad + 6px spacing = 22px = 12px outer + 10px inner).
+    auto addDockEdgeSpacers = [](QToolBar* bar, int spacerWidth) {
+        auto makePad = [bar, spacerWidth]() {
+            auto* pad = new QWidget(bar);
+            pad->setFixedSize(spacerWidth, 1);
+            pad->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            pad->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+            pad->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+            return pad;
+        };
+        const auto actions = bar->actions();
+        if (!actions.isEmpty()) {
+            bar->insertWidget(actions.first(), makePad());
+        } else {
+            bar->addWidget(makePad());
+        }
+        bar->addWidget(makePad());
+    };
+    addDockEdgeSpacers(ui->mainToolBar, 16);
+    addDockEdgeSpacers(ui->newsToolBar, 16);
+
     if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
         addBtn->setObjectName(QStringLiteral("addInstanceButton"));
     } else {
@@ -1282,6 +1425,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             padding: 0px;
         }
         QMainWindow > QToolBar#mainToolBar {
+            spacing: 6px;
+        }
+        QMainWindow > QToolBar#newsToolBar {
             spacing: 6px;
         }
         QMainWindow > QToolBar#instanceToolBar {
@@ -1500,16 +1646,16 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     )"));
     view->viewport()->setAutoFillBackground(false);
 
-    // Attach cached frosted glass backdrop for floating docks, menus, and all popup dialogs/sub-windows
+    // Attach cached frosted glass backdrop with synced outer float + inner glass margins
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
-                                { QMargins(12, 8, 12, 4), QMargins(20, 15, 20, 11), 16.0, false, true, 34 });
+                                { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 36 });
     glassBackdrop->registerDock(ui->instanceToolBar,
-                                { QMargins(6, 6, 12, 8), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
+                                { QMargins(6, 6, 12, 8), QMargins(10, 10, 10, 10), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
     glassBackdrop->registerDock(ui->newsToolBar,
-                                { QMargins(12, 4, 12, 6), QMargins(20, 9, 20, 11), 12.0, false, true, 26 });
+                                { QMargins(12, 4, 12, 6), QMargins(10, 6, 10, 6), QMargins(0, 10, 0, 12), 12.0, false, true, 26 });
     glassBackdrop->registerDock(statusBar(),
-                                { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
+                                { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
 
     for (auto* menu : findChildren<QMenu*>()) {
         glassBackdrop->prepareMenu(menu);
