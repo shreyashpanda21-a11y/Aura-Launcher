@@ -1092,7 +1092,7 @@ class AuraGlassBackdrop : public QObject {
                 ensureCache();
                 for (auto it = m_docks.cbegin(); it != m_docks.cend(); ++it) {
                     applyLayoutMargins(it.key(), it.value());
-                    syncDropletGeometry(it.key());
+                    scheduleLayoutFix(it.key());
                     it.key()->update();
                 }
                 if (m_window->centralWidget()) {
@@ -1140,16 +1140,18 @@ class AuraGlassBackdrop : public QObject {
                 case QEvent::StyleChange:
                 case QEvent::FontChange:
                 case QEvent::ChildPolished:
+                case QEvent::ActionAdded:
+                case QEvent::ActionChanged:
+                case QEvent::ActionRemoved:
                 case QEvent::Show:
                     enableHoverOnChildButtons(widget);
                     applyLayoutMargins(widget, cfg);
-                    syncDropletGeometry(widget);
                     scheduleLayoutFix(widget);
                     break;
                 case QEvent::LayoutRequest:
                 case QEvent::Resize:
                     applyLayoutMargins(widget, cfg);
-                    syncDropletGeometry(widget);
+                    scheduleLayoutFix(widget);
                     break;
                 case QEvent::Enter:
                 case QEvent::HoverEnter:
@@ -1190,9 +1192,20 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 1b. Fast O(1) hover tracking for child widgets inside registered docks (buttons, labels, spacers)
-        if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove
-            || et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::EnabledChange) {
+        // 1b. Fast O(1) hover tracking & horizontal toolbar alignment guard for child widgets inside registered docks
+        if (et == QEvent::Move || et == QEvent::Resize) {
+            if (!m_inHorizontalLayout) {
+                if (QWidget* parentDock = findRegisteredDock(widget)) {
+                    if (auto* tb = qobject_cast<QToolBar*>(parentDock)) {
+                        if (tb->orientation() == Qt::Horizontal && !tb->isFloating()
+                            && widget->objectName() != QLatin1String("qt_toolbar_ext_button")) {
+                            scheduleLayoutFix(parentDock);
+                        }
+                    }
+                }
+            }
+        } else if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove
+                   || et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::EnabledChange) {
             if (QWidget* parentDock = findRegisteredDock(widget)) {
                 if (et == QEvent::Leave || et == QEvent::HoverLeave) {
                     scheduleDockLeaveCheck(parentDock);
@@ -1701,76 +1714,212 @@ class AuraGlassBackdrop : public QObject {
             auto it = m_docks.constFind(guardedWidget.data());
             if (it != m_docks.cend()) {
                 applyLayoutMargins(guardedWidget.data(), it.value());
+                if (auto* tb = qobject_cast<QToolBar*>(guardedWidget.data())) {
+                    repositionHorizontalToolbarItems(tb, it.value());
+                }
                 syncDropletGeometry(guardedWidget.data());
                 guardedWidget->update();
             }
         });
     }
 
-    QRectF computePanelRect(QWidget* widget, const GlassDockConfig& cfg)
+    QRectF computePanelRect(QWidget* widget, const GlassDockConfig& cfg) const
     {
-        QRectF panelRect = QRectF(widget->rect())
-                               .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
-                                         -cfg.outerInsets.bottom());
+        return QRectF(widget->rect())
+            .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(), -cfg.outerInsets.bottom());
+    }
 
-        auto* toolbar = qobject_cast<QToolBar*>(widget);
-        if (!toolbar || toolbar->orientation() != Qt::Horizontal || toolbar->isFloating()) {
-            return panelRect;
+    int computeHorizontalContentHeight(QToolBar* toolbar, const GlassDockConfig& cfg) const
+    {
+        int maxBtnH = cfg.minContentHeight;
+        for (QAction* act : toolbar->actions()) {
+            if (!act || !act->isVisible() || act->isSeparator()) {
+                continue;
+            }
+            auto* btn = qobject_cast<QToolButton*>(toolbar->widgetForAction(act));
+            if (!btn || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+                continue;
+            }
+            if (btn->sizePolicy().verticalPolicy() != QSizePolicy::Fixed) {
+                btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(), QSizePolicy::Fixed);
+            }
+            btn->ensurePolished();
+            const int h = qMax(btn->sizeHint().height(), btn->minimumSizeHint().height());
+            if (h > 0 && h <= 80) {
+                maxBtnH = qMax(maxBtnH, h);
+            }
+        }
+        return maxBtnH;
+    }
+
+    // Qt's internal QToolBarLayout ignores QLayout::contentsMargins() on horizontal toolbars and
+    // top-aligns fixed-height buttons at y = 0. Reposition every visible action widget directly
+    // inside panelRect so top/bottom and left/right inner glass padding are pixel-exact.
+    void repositionHorizontalToolbarItems(QToolBar* toolbar, const GlassDockConfig& cfg)
+    {
+        if (!toolbar || toolbar->orientation() != Qt::Horizontal || toolbar->isFloating() || m_inHorizontalLayout) {
+            return;
+        }
+        if (toolbar->width() <= 0 || toolbar->height() <= 0) {
+            return;
         }
 
-        // Measure the real laid-out button row so the glass dock ALWAYS wraps every button
-        // with exact symmetric top/bottom padding and never clips or overlaps.
-        bool hasButtons = false;
-        int minTop = 0;
-        int maxBottom = 0;
-        int minLeft = 0;
-        int maxRight = 0;
+        const int panelTop = cfg.outerInsets.top();
+        const int panelBottom = toolbar->height() - cfg.outerInsets.bottom();
+        const int panelH = panelBottom - panelTop;
+        const int contentLeft = cfg.outerInsets.left() + cfg.innerPadding.left();
+        const int contentRight = toolbar->width() - cfg.outerInsets.right() - cfg.innerPadding.right();
+        const int availW = contentRight - contentLeft;
+        if (panelH <= 4 || availW <= 20) {
+            return;
+        }
 
-        for (QObject* child : toolbar->children()) {
-            auto* btn = qobject_cast<QToolButton*>(child);
-            if (!btn || !btn->isVisible() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+        const int maxBtnH = qMin(computeHorizontalContentHeight(toolbar, cfg),
+                                 qMax(16, panelH - cfg.innerPadding.top() - cfg.innerPadding.bottom()));
+        const int itemY = panelTop + (panelH - maxBtnH) / 2;
+        const int spacing = 6;
+
+        struct LayoutSlot {
+            QWidget* widget = nullptr;
+            bool isSeparator = false;
+            bool isSpacer = false;
+            int naturalW = 0;
+        };
+
+        QList<LayoutSlot> slotsList;
+        for (QAction* act : toolbar->actions()) {
+            if (!act || !act->isVisible()) {
                 continue;
             }
-            const QRect g = btn->geometry();
-            if (g.width() <= 0 || g.height() <= 0) {
+            QWidget* w = toolbar->widgetForAction(act);
+            if (!w || w->objectName() == QLatin1String("qt_toolbar_ext_button")) {
                 continue;
             }
-            if (!hasButtons) {
-                minTop = g.top();
-                maxBottom = g.bottom();
-                minLeft = g.left();
-                maxRight = g.right();
-                hasButtons = true;
+            LayoutSlot slot;
+            slot.widget = w;
+            if (act->isSeparator()) {
+                slot.isSeparator = true;
+                slot.naturalW = 9;
+            } else if (auto* btn = qobject_cast<QToolButton*>(w)) {
+                btn->ensurePolished();
+                slot.naturalW = qMax(btn->sizeHint().width(), btn->minimumSizeHint().width());
+            } else if (w->sizePolicy().horizontalPolicy() == QSizePolicy::Expanding) {
+                slot.isSpacer = true;
+                slot.naturalW = 0;
             } else {
-                minTop = qMin(minTop, g.top());
-                maxBottom = qMax(maxBottom, g.bottom());
-                minLeft = qMin(minLeft, g.left());
-                maxRight = qMax(maxRight, g.right());
+                w->ensurePolished();
+                slot.naturalW = qMax(w->sizeHint().width(), w->minimumSizeHint().width());
+            }
+            slotsList.append(slot);
+        }
+
+        if (slotsList.isEmpty()) {
+            return;
+        }
+
+        m_inHorizontalLayout = true;
+
+        // Special clean layout for newsToolBar: left-aligned headline pill + right-aligned "More News..." button
+        if (toolbar->objectName() == QLatin1String("newsToolBar")) {
+            QWidget* newsBtn = nullptr;
+            QWidget* moreBtn = nullptr;
+            int newsNatW = 0;
+            int moreNatW = 0;
+            for (const LayoutSlot& s : slotsList) {
+                if (s.widget->objectName() == QLatin1String("newsLabelButton")) {
+                    newsBtn = s.widget;
+                    newsNatW = s.naturalW;
+                } else if (!s.isSeparator && !s.isSpacer) {
+                    moreBtn = s.widget;
+                    moreNatW = s.naturalW;
+                }
+            }
+
+            if (auto* extBtn = toolbar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+                extBtn->hide();
+            }
+
+            if (moreBtn && moreBtn->isVisible()) {
+                const int mW = qMin(moreNatW, availW / 2);
+                const QRect moreRect(contentRight - mW, itemY, mW, maxBtnH);
+                if (moreBtn->geometry() != moreRect) {
+                    moreBtn->setGeometry(moreRect);
+                }
+                if (newsBtn) {
+                    const int maxNewsW = qMax(40, availW - mW - spacing);
+                    const int nW = qMin(newsNatW, maxNewsW);
+                    const QRect newsRect(contentLeft, itemY, nW, maxBtnH);
+                    if (newsBtn->geometry() != newsRect) {
+                        newsBtn->setGeometry(newsRect);
+                    }
+                }
+            } else if (newsBtn) {
+                const int nW = qMin(newsNatW, availW);
+                const QRect newsRect(contentLeft, itemY, nW, maxBtnH);
+                if (newsBtn->geometry() != newsRect) {
+                    newsBtn->setGeometry(newsRect);
+                }
+            }
+
+            m_inHorizontalLayout = false;
+            return;
+        }
+
+        int totalFixedW = 0;
+        int spacerCount = 0;
+        for (const LayoutSlot& s : slotsList) {
+            if (s.isSpacer) {
+                ++spacerCount;
+            } else {
+                totalFixedW += s.naturalW;
+            }
+        }
+        const int totalSpacing = spacing * qMax(0, slotsList.size() - 1);
+
+        if (totalFixedW + totalSpacing <= availW) {
+            if (auto* extBtn = toolbar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+                extBtn->hide();
+            }
+
+            const int remW = qMax(0, availW - totalFixedW - totalSpacing);
+            int x = contentLeft;
+            int spacerIdx = 0;
+            for (const LayoutSlot& s : slotsList) {
+                int w = s.naturalW;
+                if (s.isSpacer && spacerCount > 0) {
+                    w = remW / spacerCount + (spacerIdx == 0 ? (remW % spacerCount) : 0);
+                    ++spacerIdx;
+                }
+                const QRect targetRect(x, itemY, w, maxBtnH);
+                if (!s.widget->isVisible()) {
+                    s.widget->setVisible(true);
+                }
+                if (s.widget->geometry() != targetRect) {
+                    s.widget->setGeometry(targetRect);
+                }
+                x += w + spacing;
+            }
+        } else {
+            // Very narrow window: keep Qt's overflow handling horizontally, but still center vertically inside panelRect
+            for (QObject* child : toolbar->children()) {
+                auto* cw = qobject_cast<QWidget*>(child);
+                if (!cw || !cw->isVisible()) {
+                    continue;
+                }
+                QRect g = cw->geometry();
+                if (g.width() <= 0 || g.height() <= 0) {
+                    continue;
+                }
+                const int h = (cw->objectName() == QLatin1String("qt_toolbar_ext_button")) ? qMin(g.height(), maxBtnH) : maxBtnH;
+                const int y = panelTop + (panelH - h) / 2;
+                const QRect targetRect(g.left(), y, g.width(), h);
+                if (g != targetRect) {
+                    cw->setGeometry(targetRect);
+                }
             }
         }
 
-        if (!hasButtons) {
-            return panelRect;
-        }
-
-        const int contentH = maxBottom - minTop + 1;
-        const int neededH = contentH + cfg.outerInsets.top() + cfg.innerPadding.top() + cfg.innerPadding.bottom()
-                            + cfg.outerInsets.bottom();
-        if (toolbar->height() < neededH) {
-            scheduleLayoutFix(toolbar);
-        }
-
-        const qreal desiredTop = qMax<qreal>(2.0, minTop - cfg.innerPadding.top());
-        const qreal desiredBottom = qMin<qreal>(widget->height() - 2.0, maxBottom + 1 + cfg.innerPadding.bottom());
-        const qreal desiredLeft = qMax<qreal>(2.0, qMin<qreal>(panelRect.left(), minLeft - cfg.innerPadding.left()));
-        const qreal desiredRight =
-            qMin<qreal>(widget->width() - 2.0, qMax<qreal>(panelRect.right(), maxRight + 1 + cfg.innerPadding.right()));
-
-        panelRect.setTop(desiredTop);
-        panelRect.setBottom(desiredBottom);
-        panelRect.setLeft(desiredLeft);
-        panelRect.setRight(desiredRight);
-        return panelRect;
+        m_inHorizontalLayout = false;
     }
 
     void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
@@ -1784,25 +1933,10 @@ class AuraGlassBackdrop : public QObject {
                 layout->invalidate();
             }
         }
-        // Horizontal QToolBar: lock buttons to their polished natural height (preventing QToolBarLayout
-        // from stretching or clipping them) and size the toolbar to exact content + inner + outer margins.
+        // Horizontal QToolBar: size toolbar height to exact content + inner + outer margins.
         if (auto* toolbar = qobject_cast<QToolBar*>(widget)) {
             if (toolbar->orientation() == Qt::Horizontal && !toolbar->isFloating()) {
-                int maxBtnH = cfg.minContentHeight;
-                for (QObject* child : toolbar->children()) {
-                    auto* btn = qobject_cast<QToolButton*>(child);
-                    if (!btn || btn->isHidden() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
-                        continue;
-                    }
-                    if (btn->sizePolicy().verticalPolicy() != QSizePolicy::Fixed) {
-                        btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(), QSizePolicy::Fixed);
-                    }
-                    btn->ensurePolished();
-                    const int h = qMax(btn->sizeHint().height(), btn->minimumSizeHint().height());
-                    if (h > 0 && h <= 80) {
-                        maxBtnH = qMax(maxBtnH, h);
-                    }
-                }
+                const int maxBtnH = computeHorizontalContentHeight(toolbar, cfg);
                 const int totalTop = cfg.outerInsets.top() + cfg.innerPadding.top();
                 const int totalBottom = cfg.outerInsets.bottom() + cfg.innerPadding.bottom();
                 const int targetH = maxBtnH + totalTop + totalBottom;
@@ -1834,6 +1968,7 @@ class AuraGlassBackdrop : public QObject {
     QSize m_cachedSize;
     QHash<QWidget*, GlassDockConfig> m_docks;
     QHash<QWidget*, DockLiquidState*> m_liquidStates;
+    bool m_inHorizontalLayout = false;
 };
 }  // namespace
 
@@ -1971,6 +2106,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     {
         m_newsChecker.reset(new NewsChecker(APPLICATION->network(), BuildConfig.NEWS_RSS_URL));
         newsLabel = new QToolButton();
+        newsLabel->setObjectName(QStringLiteral("newsLabelButton"));
         newsLabel->setIcon(QIcon::fromTheme("news"));
         newsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         newsLabel->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -2139,27 +2275,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     ui->instanceToolBar->setMinimumWidth(232);
     changeIconButton->setIconSize(QSize(64, 64));
 
-    // Insert transparent edge padding spacers into horizontal toolbars so left/right inner margins
-    // are immune to QToolBarLayout::updateMarginAndSpacing() resets (16px pad + 6px spacing = 22px = 12px outer + 10px inner).
-    auto addDockEdgeSpacers = [](QToolBar* bar, int spacerWidth) {
-        auto makePad = [bar, spacerWidth]() {
-            auto* pad = new QWidget(bar);
-            pad->setFixedSize(spacerWidth, 1);
-            pad->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            pad->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-            pad->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
-            return pad;
-        };
-        const auto actions = bar->actions();
-        if (!actions.isEmpty()) {
-            bar->insertWidget(actions.first(), makePad());
-        } else {
-            bar->addWidget(makePad());
-        }
-        bar->addWidget(makePad());
-    };
-    addDockEdgeSpacers(ui->mainToolBar, 16);
-    addDockEdgeSpacers(ui->newsToolBar, 16);
+
 
     if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
         addBtn->setObjectName(QStringLiteral("addInstanceButton"));
@@ -2214,10 +2330,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             height: 0px;
         }
         QMainWindow > QToolBar::separator {
-            background-color: rgba(185, 255, 225, 42);
+            background-color: rgba(185, 255, 225, 44);
             width: 1px;
             height: 1px;
-            margin: 7px 4px;
+            margin: 6px 4px;
         }
         QMainWindow > QToolBar#instanceToolBar::separator {
             background-color: rgba(185, 255, 225, 36);
@@ -2445,11 +2561,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Attach cached frosted glass backdrop with synced outer float + inner glass margins
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
-                                { QMargins(12, 8, 12, 6), QMargins(10, 9, 10, 9), QMargins(0, 17, 0, 15), 16.0, false, true, 36 });
+                                { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 34 });
     glassBackdrop->registerDock(ui->instanceToolBar,
                                 { QMargins(6, 6, 12, 8), QMargins(10, 10, 10, 10), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
     glassBackdrop->registerDock(ui->newsToolBar,
-                                { QMargins(12, 5, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 13, 0, 14), 13.0, false, true, 30 });
+                                { QMargins(12, 4, 12, 6), QMargins(10, 6, 10, 6), QMargins(0, 10, 0, 12), 12.0, false, true, 28 });
     glassBackdrop->registerDock(statusBar(),
                                 { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
 
