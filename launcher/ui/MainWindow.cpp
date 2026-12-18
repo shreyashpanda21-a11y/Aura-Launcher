@@ -2163,13 +2163,18 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         connect(view, &InstanceView::groupStateChanged, APPLICATION->instances(), &InstanceList::on_GroupStateChanged);
         ui->horizontalLayout->addWidget(view);
     }
-    // The cat background
+    // Meow / cat button & overlay completely removed
     {
-        bool cat_enable = APPLICATION->settings()->get("TheCat").toBool();
-        ui->actionCAT->setChecked(cat_enable);
-        connect(ui->actionCAT, &QAction::toggled, this, &MainWindow::onCatToggled);
-        connect(APPLICATION, &Application::currentCatChanged, this, &MainWindow::onCatChanged);
-        setCatBackground(cat_enable);
+        const auto mainActions = ui->mainToolBar->actions();
+        const int catIdx = mainActions.indexOf(ui->actionCAT);
+        if (catIdx > 0 && mainActions.at(catIdx - 1)->isSeparator()) {
+            ui->mainToolBar->removeAction(mainActions.at(catIdx - 1));
+        }
+        ui->mainToolBar->removeAction(ui->actionCAT);
+        ui->viewMenu->removeAction(ui->actionCAT);
+        ui->actionCAT->setChecked(false);
+        ui->actionCAT->setVisible(false);
+        setCatBackground(false);
     }
 
     // Togglable status bar
@@ -2735,7 +2740,7 @@ void MainWindow::updateMainToolBar()
 {
     ui->menuBar->setVisible(APPLICATION->settings()->get("MenuBarInsteadOfToolBar").toBool());
     ui->mainToolBar->setVisible(ui->menuBar->isNativeMenuBar() || !APPLICATION->settings()->get("MenuBarInsteadOfToolBar").toBool());
-    ui->actionCAT->setVisible(APPLICATION->settings()->get("CatButtonVisible").toBool());
+    ui->actionCAT->setVisible(false);
 }
 
 void MainWindow::updateLaunchButton()
@@ -2984,15 +2989,15 @@ QString intListToString(const QList<int>& list)
     return slist.join(',');
 }
 
-void MainWindow::onCatToggled(bool state)
+void MainWindow::onCatToggled([[maybe_unused]] bool state)
 {
-    setCatBackground(state);
-    APPLICATION->settings()->set("TheCat", state);
+    setCatBackground(false);
+    APPLICATION->settings()->set("TheCat", false);
 }
 
-void MainWindow::setCatBackground(bool enabled)
+void MainWindow::setCatBackground([[maybe_unused]] bool enabled)
 {
-    view->setPaintCat(enabled);
+    view->setPaintCat(false);
     view->viewport()->repaint();
 }
 
@@ -3616,7 +3621,7 @@ void MainWindow::newsButtonClicked()
 
 void MainWindow::onCatChanged(int)
 {
-    setCatBackground(APPLICATION->settings()->get("TheCat").toBool());
+    setCatBackground(false);
 }
 
 void MainWindow::on_actionAbout_triggered()
