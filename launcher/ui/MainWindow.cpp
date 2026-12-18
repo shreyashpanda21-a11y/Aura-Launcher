@@ -1858,13 +1858,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         // qt designer will delete it when you save the file >:(
         changeIconButton = new LabeledToolButton(this);
         changeIconButton->setObjectName(QStringLiteral("changeIconButton"));
-        changeIconButton->setIcon(QIcon::fromTheme("news"));
+        changeIconButton->setIcon(APPLICATION->logo());
         changeIconButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         connect(changeIconButton, &QToolButton::clicked, this, &MainWindow::on_actionChangeInstIcon_triggered);
         ui->instanceToolBar->insertWidgetBefore(ui->actionLaunchInstance, changeIconButton);
 
         renameButton = new LabeledToolButton(this);
         renameButton->setObjectName(QStringLiteral("renameButton"));
+        renameButton->setText(tr("No Instance"));
         renameButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         connect(renameButton, &QToolButton::clicked, this, &MainWindow::on_actionRenameInstance_triggered);
         ui->instanceToolBar->insertWidgetBefore(ui->actionLaunchInstance, renameButton);
@@ -2028,8 +2029,6 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     }
     // The cat background
     {
-        // set the cat action priority here so you can still see the action in qt designer
-        ui->actionCAT->setPriority(QAction::LowPriority);
         bool cat_enable = APPLICATION->settings()->get("TheCat").toBool();
         ui->actionCAT->setChecked(cat_enable);
         connect(ui->actionCAT, &QAction::toggled, this, &MainWindow::onCatToggled);
@@ -2072,6 +2071,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     m_statusLeft = new QLabel(tr("No instance selected"), this);
     m_statusCenter = new QLabel(tr("Total playtime: 0s"), this);
+    m_statusLeft->setContentsMargins(10, 0, 8, 0);
+    m_statusCenter->setContentsMargins(8, 0, 10, 0);
     statusBar()->addPermanentWidget(m_statusLeft, 1);
     statusBar()->addPermanentWidget(m_statusCenter, 0);
 
@@ -2122,6 +2123,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(ui->actionUndoTrashInstance, &QAction::triggered, this, &MainWindow::undoTrashInstance);
 
     setSelectedInstanceById(APPLICATION->settings()->get("SelectedInstance").toString());
+    if (!m_selectedInstance) {
+        renameButton->setText(tr("No Instance"));
+        changeIconButton->setIcon(APPLICATION->logo());
+    }
 
     // removing this looks stupid
     view->setFocus();
@@ -2209,10 +2214,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             height: 0px;
         }
         QMainWindow > QToolBar::separator {
-            background-color: rgba(185, 255, 225, 44);
+            background-color: rgba(185, 255, 225, 42);
             width: 1px;
             height: 1px;
-            margin: 6px 6px;
+            margin: 7px 4px;
+        }
+        QMainWindow > QToolBar#instanceToolBar::separator {
+            background-color: rgba(185, 255, 225, 36);
+            height: 1px;
+            margin: 6px 14px;
         }
 
         /* Top floating dock buttons (transparent on hover so the gliding Liquid Glass droplet shines through) */
@@ -2284,6 +2294,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button:hover {
             background-color: rgba(255, 255, 255, 28);
         }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button:disabled {
+            background: transparent;
+            border-left: 1px solid rgba(185, 255, 225, 16);
+            color: rgba(230, 244, 236, 72);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-indicator:disabled {
+            color: rgba(230, 244, 236, 72);
+        }
         QMainWindow > QToolBar#instanceToolBar QToolButton:hover {
             background-color: rgba(255, 255, 255, 5);
             border: 1px solid transparent;
@@ -2342,14 +2360,18 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             border-bottom-right-radius: 11px;
             width: 22px;
         }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton::menu-button:disabled {
+            border-left: 1px solid rgba(255, 255, 255, 24);
+            color: rgba(230, 244, 236, 95);
+        }
 
         /* Bottom floating news pill & frosted status bar */
         QMainWindow > QToolBar#newsToolBar QToolButton {
             background: transparent;
             border: none;
             border-radius: 8px;
-            padding: 4px 8px;
-            color: rgba(232, 245, 238, 210);
+            padding: 5px 10px;
+            color: rgba(232, 245, 238, 215);
             font-size: 12px;
         }
         QMainWindow > QToolBar#newsToolBar QToolButton:hover {
@@ -2423,11 +2445,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Attach cached frosted glass backdrop with synced outer float + inner glass margins
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
-                                { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 36 });
+                                { QMargins(12, 8, 12, 6), QMargins(10, 9, 10, 9), QMargins(0, 17, 0, 15), 16.0, false, true, 36 });
     glassBackdrop->registerDock(ui->instanceToolBar,
                                 { QMargins(6, 6, 12, 8), QMargins(10, 10, 10, 10), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
     glassBackdrop->registerDock(ui->newsToolBar,
-                                { QMargins(12, 4, 12, 6), QMargins(10, 6, 10, 6), QMargins(0, 10, 0, 12), 12.0, false, true, 26 });
+                                { QMargins(12, 5, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 13, 0, 14), 13.0, false, true, 30 });
     glassBackdrop->registerDock(statusBar(),
                                 { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
 
@@ -2464,6 +2486,9 @@ void MainWindow::retranslateUi()
         ui->actionAccountsButton->setText(profileLabel);
     }
 
+    if (!m_selectedInstance) {
+        renameButton->setText(tr("No Instance"));
+    }
     changeIconButton->setToolTip(ui->actionChangeInstIcon->toolTip());
     renameButton->setToolTip(ui->actionRenameInstance->toolTip());
 
@@ -3717,8 +3742,9 @@ void MainWindow::selectionBad()
     ui->instanceToolBar->setEnabled(false);
     setInstanceActionsEnabled(false);
     updateLaunchButton();
-    renameButton->setText(tr("Rename Instance"));
-    updateInstanceToolIcon("grass");
+    renameButton->setText(tr("No Instance"));
+    m_currentInstIcon.clear();
+    changeIconButton->setIcon(APPLICATION->logo());
 
     // ...and then see if we can enable the previously selected instance
     setSelectedInstanceById(APPLICATION->settings()->get("SelectedInstance").toString());
