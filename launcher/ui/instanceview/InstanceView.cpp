@@ -40,6 +40,7 @@
 #include <QCache>
 #include <QCursor>
 #include <QDrag>
+#include <QEvent>
 #include <QFont>
 #include <QLinearGradient>
 #include <QListView>
@@ -48,6 +49,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPersistentModelIndex>
+#include <QRadialGradient>
+#include <QRegion>
 #include <QScrollBar>
 #include <QtMath>
 
@@ -76,6 +79,11 @@ InstanceView::InstanceView(QWidget* parent) : QAbstractItemView(parent)
     setAcceptDrops(true);
     setAutoScroll(true);
     viewport()->setAttribute(Qt::WA_Hover, true);
+
+    m_hoverAnimTimer = new QTimer(this);
+    m_hoverAnimTimer->setInterval(16);
+    connect(m_hoverAnimTimer, &QTimer::timeout, this, &InstanceView::tickHoverAnimation);
+
     setPaintCat(APPLICATION->settings()->get("TheCat").toBool());
     connect(verticalScrollBar(), &QScrollBar::valueChanged, viewport(), QOverload<>::of(&QWidget::update));
     connect(horizontalScrollBar(), &QScrollBar::valueChanged, viewport(), QOverload<>::of(&QWidget::update));
@@ -83,11 +91,289 @@ InstanceView::InstanceView(QWidget* parent) : QAbstractItemView(parent)
 
 InstanceView::~InstanceView()
 {
+    if (m_hoverAnimTimer) {
+        m_hoverAnimTimer->stop();
+    }
     qDeleteAll(m_groups);
     m_groups.clear();
     if (m_cat) {
         m_cat->deleteLater();
     }
+}
+
+qreal InstanceView::cardHoverProgress(const QModelIndex& index) const
+{
+    if (!index.isValid()) {
+        return 0.0;
+    }
+    return m_cardHoverAlpha.value(QPersistentModelIndex(index), 0.0);
+}
+
+QPointF InstanceView::cardHoverCursorPos(const QModelIndex& index) const
+{
+    if (!index.isValid()) {
+        return m_hoverCursorPos;
+    }
+    const QPersistentModelIndex key(index);
+    auto it = m_cardCursorPos.constFind(key);
+    if (it != m_cardCursorPos.cend()) {
+        return it.value();
+    }
+    return m_hoverCursorPos;
+}
+
+void InstanceView::startHoverAnimation()
+{
+    if (!m_hoverAnimTimer) {
+        return;
+    }
+    if (!m_hoverAnimTimer->isActive()) {
+        m_hoverFrameClock.restart();
+        m_hoverAnimTimer->start();
+    }
+}
+
+void InstanceView::pruneInvalidHoverEntries()
+{
+    if (!m_hoveredIndex.isValid()) {
+        m_hoveredIndex = QPersistentModelIndex();
+    }
+    auto it = m_cardHoverAlpha.begin();
+    while (it != m_cardHoverAlpha.end()) {
+        if (!it.key().isValid()) {
+            m_cardCursorPos.remove(it.key());
+            it = m_cardHoverAlpha.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void InstanceView::clearCardHoverState(bool immediate)
+{
+    m_hoveredIndex = QPersistentModelIndex();
+    m_welcomeHovered = false;
+
+    if (immediate) {
+        if (m_hoverAnimTimer) {
+            m_hoverAnimTimer->stop();
+        }
+        QRegion dirty;
+        if (model()) {
+            for (auto it = m_cardHoverAlpha.cbegin(); it != m_cardHoverAlpha.cend(); ++it) {
+                if (it.key().isValid()) {
+                    const QRect r = visualRect(it.key());
+                    if (!r.isEmpty()) {
+                        dirty += r.adjusted(-4, -4, 4, 4);
+                    }
+                }
+            }
+        }
+        if (m_welcomeHoverAlpha > 0.005 && !m_lastWelcomeRect.isEmpty()) {
+            dirty += m_lastWelcomeRect.adjusted(-6, -6, 6, 6);
+        }
+        m_cardHoverAlpha.clear();
+        m_cardCursorPos.clear();
+        m_welcomeHoverAlpha = 0.0;
+        if (!dirty.isEmpty() && viewport() && viewport()->isVisible()) {
+            const QRegion clipped = dirty.intersected(viewport()->rect());
+            if (!clipped.isEmpty()) {
+                viewport()->update(clipped);
+            }
+        }
+        return;
+    }
+
+    if (!m_cardHoverAlpha.isEmpty() || m_welcomeHoverAlpha > 0.005) {
+        startHoverAnimation();
+    }
+}
+
+void InstanceView::updateCardHoverState(const QPoint& viewportPos)
+{
+    if (!model() || !viewport() || !viewport()->isVisible() || QApplication::activePopupWidget() != nullptr) {
+        clearCardHoverState(false);
+        return;
+    }
+
+    if (!viewport()->rect().contains(viewportPos)) {
+        clearCardHoverState(false);
+        return;
+    }
+
+    const QPointF cursorF(viewportPos);
+
+    // Empty-state "Welcome!" Liquid Glass card hover tracking
+    if (model()->rowCount() == 0) {
+        m_hoveredIndex = QPersistentModelIndex();
+        const bool insideWelcome = !m_lastWelcomeRect.isEmpty() && m_lastWelcomeRect.contains(viewportPos);
+        if (insideWelcome) {
+            const bool moved = !m_welcomeHovered || (cursorF - m_lastWelcomeCursorPos).manhattanLength() >= 2.0;
+            m_hoverCursorPos = cursorF;
+            if (!m_welcomeHovered) {
+                m_welcomeHovered = true;
+                startHoverAnimation();
+            }
+            if (moved) {
+                m_lastWelcomeCursorPos = cursorF;
+                viewport()->update(m_lastWelcomeRect.adjusted(-6, -6, 6, 6).intersected(viewport()->rect()));
+            }
+        } else if (m_welcomeHovered) {
+            m_welcomeHovered = false;
+            startHoverAnimation();
+        }
+        return;
+    }
+
+    m_welcomeHovered = false;
+    const QModelIndex idx = indexAt(viewportPos);
+    if (idx.isValid() && (idx.flags() & Qt::ItemIsEnabled)) {
+        const QPersistentModelIndex pIdx(idx);
+        const bool cardChanged = (m_hoveredIndex != pIdx);
+        if (cardChanged) {
+            m_hoveredIndex = pIdx;
+            if (!m_cardHoverAlpha.contains(pIdx)) {
+                m_cardHoverAlpha.insert(pIdx, 0.0);
+            }
+            m_cardCursorPos.insert(pIdx, cursorF);
+            m_hoverCursorPos = cursorF;
+            startHoverAnimation();
+            const QRect r = visualRect(idx);
+            if (!r.isEmpty()) {
+                viewport()->update(r.adjusted(-4, -4, 4, 4).intersected(viewport()->rect()));
+            }
+        } else {
+            const QPointF prevPos = m_cardCursorPos.value(pIdx, cursorF);
+            if ((cursorF - prevPos).manhattanLength() >= 2.0) {
+                m_cardCursorPos.insert(pIdx, cursorF);
+                m_hoverCursorPos = cursorF;
+                const QRect r = visualRect(idx);
+                if (!r.isEmpty()) {
+                    viewport()->update(r.adjusted(-4, -4, 4, 4).intersected(viewport()->rect()));
+                }
+            }
+        }
+    } else if (m_hoveredIndex.isValid()) {
+        m_hoveredIndex = QPersistentModelIndex();
+        startHoverAnimation();
+    }
+}
+
+void InstanceView::tickHoverAnimation()
+{
+    if (!viewport() || !viewport()->isVisible()) {
+        clearCardHoverState(true);
+        return;
+    }
+
+    const qreal dt = m_hoverFrameClock.isValid() ? qBound<qreal>(0.004, m_hoverFrameClock.restart() / 1000.0, 0.050) : 0.016;
+    constexpr qreal kFadeInSec = 0.135;
+    constexpr qreal kFadeOutSec = 0.190;
+
+    QRegion dirtyRegion;
+    bool anyActive = false;
+
+    // 1. Empty-state Welcome card hover fade
+    const qreal welcomeTarget = (model() && model()->rowCount() == 0 && m_welcomeHovered) ? 1.0 : 0.0;
+    const qreal prevWelcome = m_welcomeHoverAlpha;
+    if (welcomeTarget > m_welcomeHoverAlpha) {
+        m_welcomeHoverAlpha = qMin<qreal>(1.0, m_welcomeHoverAlpha + dt / kFadeInSec);
+    } else if (welcomeTarget < m_welcomeHoverAlpha) {
+        m_welcomeHoverAlpha = qMax<qreal>(0.0, m_welcomeHoverAlpha - dt / kFadeOutSec);
+    }
+    if (qAbs(m_welcomeHoverAlpha - prevWelcome) > 0.0005 && !m_lastWelcomeRect.isEmpty()) {
+        dirtyRegion += m_lastWelcomeRect.adjusted(-6, -6, 6, 6);
+    }
+    if (qAbs(m_welcomeHoverAlpha - welcomeTarget) > 0.001) {
+        anyActive = true;
+    } else {
+        m_welcomeHoverAlpha = welcomeTarget;
+    }
+
+    // 2. Per-card liquid hover fade (strictly localized dirty rects)
+    if (!model() || model()->rowCount() == 0) {
+        m_cardHoverAlpha.clear();
+        m_cardCursorPos.clear();
+        m_hoveredIndex = QPersistentModelIndex();
+    } else {
+        auto it = m_cardHoverAlpha.begin();
+        while (it != m_cardHoverAlpha.end()) {
+            const QPersistentModelIndex key = it.key();
+            if (!key.isValid() || isIndexHidden(key)) {
+                m_cardCursorPos.remove(key);
+                it = m_cardHoverAlpha.erase(it);
+                continue;
+            }
+            const bool isHovered = (key == m_hoveredIndex);
+            const qreal target = isHovered ? 1.0 : 0.0;
+            const qreal prevVal = it.value();
+            qreal nextVal = prevVal;
+            if (isHovered) {
+                nextVal = qMin<qreal>(1.0, prevVal + dt / kFadeInSec);
+            } else {
+                nextVal = qMax<qreal>(0.0, prevVal - dt / kFadeOutSec);
+            }
+
+            if (qAbs(nextVal - prevVal) > 0.0005) {
+                const QRect r = visualRect(key);
+                if (!r.isEmpty()) {
+                    dirtyRegion += r.adjusted(-4, -4, 4, 4);
+                }
+            }
+
+            if (!isHovered && nextVal <= 0.001) {
+                m_cardCursorPos.remove(key);
+                it = m_cardHoverAlpha.erase(it);
+            } else {
+                it.value() = nextVal;
+                if (qAbs(nextVal - target) > 0.001) {
+                    anyActive = true;
+                }
+                ++it;
+            }
+        }
+    }
+
+    if (!dirtyRegion.isEmpty()) {
+        const QRegion clipped = dirtyRegion.intersected(viewport()->rect());
+        if (!clipped.isEmpty()) {
+            viewport()->update(clipped);
+        }
+    }
+
+    if (!anyActive && m_hoverAnimTimer) {
+        m_hoverAnimTimer->stop();
+    }
+}
+
+bool InstanceView::viewportEvent(QEvent* event)
+{
+    if (event) {
+        switch (event->type()) {
+            case QEvent::HoverEnter:
+            case QEvent::HoverMove:
+                updateCardHoverState(viewport()->mapFromGlobal(QCursor::pos()));
+                break;
+            case QEvent::HoverLeave:
+            case QEvent::Leave:
+                clearCardHoverState(false);
+                break;
+            case QEvent::Hide:
+                clearCardHoverState(true);
+                break;
+            default:
+                break;
+        }
+    }
+    return QAbstractItemView::viewportEvent(event);
+}
+
+void InstanceView::changeEvent(QEvent* event)
+{
+    if (event && event->type() == QEvent::ActivationChange && !isActiveWindow()) {
+        clearCardHoverState(false);
+    }
+    QAbstractItemView::changeEvent(event);
 }
 
 void InstanceView::setModel(QAbstractItemModel* model)
@@ -115,11 +401,13 @@ void InstanceView::rowsAboutToBeRemoved([[maybe_unused]] const QModelIndex& pare
 
 void InstanceView::modelReset()
 {
+    clearCardHoverState(true);
     scheduleDelayedItemsLayout();
 }
 
 void InstanceView::rowsRemoved()
 {
+    pruneInvalidHoverEntries();
     scheduleDelayedItemsLayout();
 }
 
@@ -455,7 +743,7 @@ void InstanceView::setPaintCat(bool visible)
     }
 }
 
-void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
+void InstanceView::paintEvent(QPaintEvent* event)
 {
     executeDelayedItemsLayout();
 
@@ -463,6 +751,7 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         return;
     }
 
+    const QRect dirtyPaintRect = event ? event->rect() : viewport()->rect();
     QPainter painter(this->viewport());
 
     if (m_cat) {
@@ -492,17 +781,20 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         textRect.moveCenter(bounds.center());
 
         auto wrapRect = textRect.adjusted(-28, -20, 28, 20);
+        m_lastWelcomeRect = wrapRect;
 
-        if (!event->rect().intersects(wrapRect)) {
+        if (!dirtyPaintRect.intersects(wrapRect.adjusted(-6, -6, 6, 6))) {
             painter.restore();
             return;
         }
 
         const QRectF glassRect(wrapRect);
+        const qreal h = qBound<qreal>(0.0, m_welcomeHoverAlpha, 1.0);
+        const qreal eh = 1.0 - (1.0 - h) * (1.0 - h);
 
-        // Subtle emerald outer glow
+        // Subtle emerald outer glow (intensifies smoothly on hover)
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(46, 204, 113, 68), 3.0));
+        painter.setPen(QPen(QColor(46, 204, 113, qRound(68 + 34 * eh)), 3.0));
         painter.drawRoundedRect(glassRect, 17.0, 17.0);
 
         // Clip and blit cached frosted blur behind Welcome card
@@ -522,27 +814,58 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
             }
         }
 
-        // Frosted dark glass tint + top sheen
+        // Liquid dark-glass tint + curved upper meniscus sheen + bottom aurora bounce
         QLinearGradient bg(glassRect.topLeft(), glassRect.bottomLeft());
-        bg.setColorAt(0.0, QColor(14, 26, 36, 150));
-        bg.setColorAt(1.0, QColor(9, 16, 23, 185));
+        bg.setColorAt(0.0, QColor(18, 34, 46, 144));
+        bg.setColorAt(0.5, QColor(11, 21, 30, 164));
+        bg.setColorAt(1.0, QColor(8, 16, 24, 186));
         painter.fillRect(glassRect, bg);
 
-        QLinearGradient sheen(glassRect.topLeft(), QPointF(glassRect.left(), glassRect.top() + 48.0));
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 30));
+        const qreal sheenH = qMin(glassRect.height() * 0.45, 56.0);
+        QLinearGradient sheen(glassRect.topLeft(), QPointF(glassRect.left(), glassRect.top() + sheenH));
+        sheen.setColorAt(0.0, QColor(255, 255, 255, qRound(38 + 16 * eh)));
+        sheen.setColorAt(0.45, QColor(220, 255, 242, qRound(12 + 8 * eh)));
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
-        painter.fillRect(glassRect, sheen);
+        painter.fillRect(QRectF(glassRect.left(), glassRect.top(), glassRect.width(), sheenH), sheen);
+
+        const qreal bounceH = 20.0;
+        QLinearGradient bounce(QPointF(glassRect.left(), glassRect.bottom() - bounceH), glassRect.bottomLeft());
+        bounce.setColorAt(0.0, QColor(110, 248, 180, 0));
+        bounce.setColorAt(1.0, QColor(110, 248, 180, qRound(18 + 16 * eh)));
+        painter.fillRect(QRectF(glassRect.left(), glassRect.bottom() - bounceH, glassRect.width(), bounceH), bounce);
+
+        // Live interactive caustic light gliding inside the Welcome glass card
+        if (eh > 0.01) {
+            QRadialGradient caustic(m_hoverCursorPos, 130.0);
+            caustic.setColorAt(0.0, QColor(235, 255, 248, qRound(52 * eh)));
+            caustic.setColorAt(0.42, QColor(120, 250, 195, qRound(22 * eh)));
+            caustic.setColorAt(1.0, QColor(120, 250, 195, 0));
+            painter.fillRect(glassRect, caustic);
+        }
         painter.restore();
 
-        // Crisp emerald rim + inner highlight
+        // Dual-pass directional specular rim + cursor-reactive rim light catch
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(QColor(110, 248, 180, 155), 1.5));
+        QLinearGradient outerRim(glassRect.topLeft(), glassRect.bottomRight());
+        outerRim.setColorAt(0.0, QColor(225, 255, 244, qRound(185 + 45 * eh)));
+        outerRim.setColorAt(0.5, QColor(110, 248, 180, qRound(140 + 40 * eh)));
+        outerRim.setColorAt(1.0, QColor(185, 255, 224, qRound(155 + 35 * eh)));
+        painter.setPen(QPen(QBrush(outerRim), 1.5));
         painter.drawRoundedRect(glassRect, 16.0, 16.0);
 
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1.0));
-        painter.drawRoundedRect(glassRect.adjusted(1.5, 1.5, -1.5, -1.5), 15.0, 15.0);
+        painter.setPen(QPen(QColor(255, 255, 255, qRound(42 + 18 * eh)), 1.0));
+        painter.drawRoundedRect(glassRect.adjusted(1.5, 1.5, -1.5, -1.5), 14.5, 14.5);
 
-        painter.setPen(QColor(232, 245, 238));
+        if (eh > 0.01) {
+            QRadialGradient rimCatch(m_hoverCursorPos, 120.0);
+            rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(225 * eh)));
+            rimCatch.setColorAt(0.48, QColor(155, 255, 218, qRound(115 * eh)));
+            rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+            painter.setPen(QPen(QBrush(rimCatch), 1.65));
+            painter.drawRoundedRect(glassRect, 16.0, 16.0);
+        }
+
+        painter.setPen(QColor(236, 248, 242));
         painter.drawText(textRect, Qt::AlignHCenter | Qt::TextWordWrap, emptyString);
 
         painter.restore();
@@ -560,21 +883,25 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         option.rect.setHeight(height);
         option.rect.setLeft(m_leftMargin);
         option.rect.setRight(wpWidth - m_rightMargin);
-        category->drawHeader(&painter, option);
+        if (option.rect.intersects(dirtyPaintRect)) {
+            category->drawHeader(&painter, option);
+        }
         option.rect = backup;
     }
 
     const QStyle::State baseState = option.state;
-    const bool viewportHovered = viewport()->underMouse();
-    const QPoint mousePos = viewportHovered ? viewport()->mapFromGlobal(QCursor::pos()) : QPoint(-1, -1);
 
     for (int i = 0; i < model()->rowCount(); ++i) {
         const QModelIndex index = model()->index(i, 0);
         if (isIndexHidden(index)) {
             continue;
         }
-        Qt::ItemFlags flags = index.flags();
         option.rect = visualRect(index);
+        if (!option.rect.intersects(dirtyPaintRect)) {
+            continue;
+        }
+
+        Qt::ItemFlags flags = index.flags();
         option.features |= QStyleOptionViewItem::WrapText;
         option.state = baseState;
 
@@ -591,7 +918,7 @@ void InstanceView::paintEvent([[maybe_unused]] QPaintEvent* event)
         if (!(flags & Qt::ItemIsEnabled)) {
             option.state &= ~QStyle::State_Enabled;
         }
-        if (viewportHovered && option.rect.contains(mousePos)) {
+        if (index == m_hoveredIndex || cardHoverProgress(index) > 0.01) {
             option.state |= QStyle::State_MouseOver;
         } else {
             option.state &= ~QStyle::State_MouseOver;
@@ -690,6 +1017,7 @@ void InstanceView::dropEvent(QDropEvent* event)
 
 void InstanceView::startDrag(Qt::DropActions supportedActions)
 {
+    clearCardHoverState(true);
     executeDelayedItemsLayout();
 
     QModelIndexList indexes = selectionModel()->selectedIndexes();
@@ -1001,6 +1329,9 @@ void InstanceView::scrollContentsBy(int dx, int dy)
 {
     scrollDirtyRegion(dx, dy);
     viewport()->scroll(dx, dy);
+    if (viewport()->underMouse()) {
+        updateCardHoverState(viewport()->mapFromGlobal(QCursor::pos()));
+    }
 }
 
 void InstanceView::scrollTo(const QModelIndex& index, ScrollHint hint)

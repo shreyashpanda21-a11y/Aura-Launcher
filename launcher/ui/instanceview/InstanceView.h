@@ -36,9 +36,14 @@
 #pragma once
 
 #include <QCache>
+#include <QElapsedTimer>
+#include <QHash>
 #include <QLineEdit>
 #include <QListView>
+#include <QPersistentModelIndex>
+#include <QPointF>
 #include <QScrollBar>
+#include <QTimer>
 #include <functional>
 #include "VisualGroup.h"
 #include "ui/themes/CatPainter.h"
@@ -80,6 +85,10 @@ class InstanceView : public QAbstractItemView {
     int spacing() const { return m_spacing; };
     void setPaintCat(bool visible);
 
+    // Smooth per-card Liquid Glass hover animation state queried by ListViewDelegate
+    qreal cardHoverProgress(const QModelIndex& index) const;
+    QPointF cardHoverCursorPos(const QModelIndex& index) const;
+
    public slots:
     virtual void updateGeometries() override;
 
@@ -101,6 +110,8 @@ class InstanceView : public QAbstractItemView {
     void mouseMoveEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
+    bool viewportEvent(QEvent* event) override;
+    void changeEvent(QEvent* event) override;
     void paintEvent(QPaintEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
 
@@ -134,10 +145,22 @@ class InstanceView : public QAbstractItemView {
     // point where the currently active mouse action started in geometry coordinates
     QPoint m_pressedPosition;
     QPersistentModelIndex m_pressedIndex;
-    bool m_pressedAlreadySelected;
-    VisualGroup* m_pressedCategory;
-    QItemSelectionModel::SelectionFlag m_ctrlDragSelectionFlag;
+    bool m_pressedAlreadySelected = false;
+    VisualGroup* m_pressedCategory = nullptr;
+    QItemSelectionModel::SelectionFlag m_ctrlDragSelectionFlag = QItemSelectionModel::NoUpdate;
     QPoint m_lastDragPosition;
+
+    // Event-driven Liquid Glass hover animation (zero idle timers)
+    QPersistentModelIndex m_hoveredIndex;
+    QHash<QPersistentModelIndex, qreal> m_cardHoverAlpha;
+    QHash<QPersistentModelIndex, QPointF> m_cardCursorPos;
+    QPointF m_hoverCursorPos;
+    QPointF m_lastWelcomeCursorPos;
+    qreal m_welcomeHoverAlpha = 0.0;
+    bool m_welcomeHovered = false;
+    QRect m_lastWelcomeRect;
+    QTimer* m_hoverAnimTimer = nullptr;
+    QElapsedTimer m_hoverFrameClock;
 
     VisualGroup* category(const QModelIndex& index) const;
     VisualGroup* category(const QString& cat) const;
@@ -158,4 +181,10 @@ class InstanceView : public QAbstractItemView {
     std::pair<VisualGroup*, VisualGroup::HitResults> rowDropPos(const QPoint& pos);
 
     QPoint offset() const;
+
+    void updateCardHoverState(const QPoint& viewportPos);
+    void clearCardHoverState(bool immediate = false);
+    void pruneInvalidHoverEntries();
+    void startHoverAnimation();
+    void tickHoverAnimation();
 };
