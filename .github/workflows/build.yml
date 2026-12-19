@@ -38,7 +38,7 @@ on:
       build-type:
         description: Type of build (Debug or Release)
         type: string
-        default: Debug
+        default: Release
       environment:
         description: Deployment environment to run under
         type: string
@@ -47,7 +47,7 @@ on:
       build-type:
         description: Type of build (Debug or Release)
         type: string
-        default: Debug
+        default: Release
 
 permissions: {}
 
@@ -118,7 +118,7 @@ jobs:
     env:
       ARTIFACT_NAME: ${{ matrix.artifact-name }}-Qt6
       BUILD_PLATFORM: official
-      BUILD_TYPE: ${{ inputs.build-type || 'Debug' }}
+      BUILD_TYPE: ${{ inputs.build-type || 'Release' }}
       CMAKE_PRESET: ${{ matrix.cmake-preset }}
 
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx-deployment-target }}
@@ -211,3 +211,114 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Bundle Elyhorizon (Minecraft Rust Edition)
+        if: ${{ runner.os == 'Windows' && matrix.artifact-name == 'Windows-MSVC' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundleDir = Join-Path $PWD "aura-portable-bundle"
+          if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
+          New-Item -ItemType Directory -Path $bundleDir | Out-Null
+
+          # 1. Locate packaged portable Aura Launcher files produced by Package (Windows)
+          $copiedLauncher = $false
+          foreach ($candidate in @("install-portable", "install", "build/install")) {
+            if (Test-Path $candidate) {
+              $exeFound = Get-ChildItem -Path $candidate -Filter "*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($exeFound) {
+                Write-Host "Using packaged directory: $candidate"
+                Copy-Item -Path (Join-Path $candidate "*") -Destination $bundleDir -Recurse -Force
+                $copiedLauncher = $true
+                break
+              }
+            }
+          }
+
+          if (-not $copiedLauncher) {
+            $portableZip = Get-ChildItem -Path $PWD -Recurse -Filter "*Portable*.zip" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($portableZip) {
+              Write-Host "Extracting packaged portable zip: $($portableZip.FullName)"
+              Expand-Archive -Path $portableZip.FullName -DestinationPath $bundleDir -Force
+              $copiedLauncher = $true
+            }
+          }
+
+          if (-not $copiedLauncher) {
+            throw "Could not locate packaged Aura Launcher portable directory or zip after Package (Windows)."
+          }
+
+          # 2. Fetch latest non-draft Elyhorizon Windows x64 portable zip from kkerneldev/Elyhorizon
+          $headers = @{
+            "User-Agent" = "AuraLauncher-CI"
+            "Accept"     = "application/vnd.github+json"
+          }
+          if ($env:GH_TOKEN) {
+            $headers["Authorization"] = "Bearer $env:GH_TOKEN"
+          }
+
+          Write-Host "Querying kkerneldev/Elyhorizon releases..."
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15" -Headers $headers
+          $selectedRelease = $null
+          $selectedAsset = $null
+
+          foreach ($rel in $releases) {
+            if ($rel.draft) { continue }
+            $asset = $rel.assets | Where-Object {
+              $_.name -match '(?i)windows-x64\.zip$' -and $_.name -notmatch '(?i)setup'
+            } | Select-Object -First 1
+            if ($asset) {
+              $selectedRelease = $rel
+              $selectedAsset = $asset
+              break
+            }
+          }
+
+          if (-not $selectedAsset) {
+            throw "No windows-x64.zip asset found in kkerneldev/Elyhorizon releases."
+          }
+
+          Write-Host "Downloading Elyhorizon $($selectedRelease.tag_name) ($($selectedAsset.name))..."
+          $dlZip = Join-Path $PWD "elyhorizon-download.zip"
+          $tmpDir = Join-Path $PWD "elyhorizon-extract"
+          if (Test-Path $dlZip) { Remove-Item -Force $dlZip }
+          if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+
+          Invoke-WebRequest -Uri $selectedAsset.browser_download_url -OutFile $dlZip -Headers @{ "User-Agent" = "AuraLauncher-CI" }
+          Expand-Archive -Path $dlZip -DestinationPath $tmpDir -Force
+
+          $launcherExe = Get-ChildItem -Path $tmpDir -Recurse -Filter "horizon-launcher.exe" -File | Select-Object -First 1
+          $clientExe   = Get-ChildItem -Path $tmpDir -Recurse -Filter "horizon-client.exe" -File | Select-Object -First 1
+          if (-not $launcherExe -or -not $clientExe) {
+            throw "Downloaded Elyhorizon archive did not contain both horizon-launcher.exe and horizon-client.exe."
+          }
+
+          # 3. Copy Elyhorizon sidecar executables + license notices beside Aura Launcher executable
+          $elyTarget = Join-Path $bundleDir "elyhorizon"
+          New-Item -ItemType Directory -Path $elyTarget -Force | Out-Null
+          Copy-Item -Path $launcherExe.FullName -Destination (Join-Path $elyTarget "horizon-launcher.exe") -Force
+          Copy-Item -Path $clientExe.FullName   -Destination (Join-Path $elyTarget "horizon-client.exe") -Force
+
+          $srcRoot = $launcherExe.DirectoryName
+          foreach ($doc in @("LICENSE", "THIRD_PARTY_NOTICES.md", "README.txt", "elyby-account.md")) {
+            $docPath = Join-Path $srcRoot $doc
+            if (Test-Path $docPath) {
+              Copy-Item -Path $docPath -Destination (Join-Path $elyTarget $doc) -Force
+            }
+          }
+
+          # Record bundled release tag for continuous in-app update checks
+          [System.IO.File]::WriteAllText((Join-Path $elyTarget "version.txt"), "$($selectedRelease.tag_name)`n", (New-Object System.Text.UTF8Encoding($false)))
+
+          Remove-Item -Force $dlZip
+          Remove-Item -Recurse -Force $tmpDir
+          Write-Host "Successfully bundled Elyhorizon $($selectedRelease.tag_name) into $elyTarget"
+
+      - name: Upload Aura Launcher Portable (Java + Rust Edition)
+        if: ${{ runner.os == 'Windows' && matrix.artifact-name == 'Windows-MSVC' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: AuraLauncher-${{ matrix.artifact-name }}-Portable-${{ steps.short-version.outputs.version }}-${{ steps.setup-dependencies.outputs.build-type }}
+          path: aura-portable-bundle/**
+          if-no-files-found: error

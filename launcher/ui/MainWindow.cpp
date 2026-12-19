@@ -108,7 +108,21 @@
 #include <QTreeView>
 #include <QWidget>
 #include <QWidgetAction>
+#include <QDialogButtonBox>
+#include <QDirIterator>
+#include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QVBoxLayout>
 #include <cmath>
+#include <functional>
 #include <memory>
 
 #include <BaseInstance.h>
@@ -3211,6 +3225,1113 @@ class AuraGlassBackdrop : public QObject {
     QWidget* m_postPaintTarget = nullptr;
     bool m_inHorizontalLayout = false;
 };
+
+// ============================================================================
+// Minecraft Rust Edition (Elyhorizon) Source-Level Integration
+// ============================================================================
+
+QString auraInstancesBaseDir()
+{
+    QString dir = APPLICATION->settings()->get(QStringLiteral("InstanceDir")).toString().trimmed();
+    if (dir.isEmpty()) {
+        dir = QStringLiteral("instances");
+    }
+    if (!QDir::isAbsolutePath(dir)) {
+        dir = QDir(APPLICATION->dataRoot()).filePath(dir);
+    }
+    return QDir::cleanPath(dir);
+}
+
+QString horizonMarkerPath(const BaseInstance* inst)
+{
+    if (!inst) {
+        return {};
+    }
+    return QDir(inst->instanceRoot()).filePath(QStringLiteral("horizon_instance.json"));
+}
+
+bool isHorizonInstance(const BaseInstance* inst)
+{
+    return inst != nullptr && QFileInfo::exists(horizonMarkerPath(inst));
+}
+
+QString horizonInstanceName(const BaseInstance* inst)
+{
+    if (!inst) {
+        return {};
+    }
+    QFile f(horizonMarkerPath(inst));
+    if (f.open(QIODevice::ReadOnly)) {
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        const QString name = doc.object().value(QStringLiteral("horizonInstance")).toString().trimmed();
+        if (!name.isEmpty()) {
+            return name;
+        }
+    }
+    return inst->name();
+}
+
+QString sanitizeInstanceFolderName(const QString& rawName)
+{
+    QString s = rawName.trimmed();
+    static const QString kBadChars = QStringLiteral("<>:\"/\\|?*");
+    for (const QChar ch : kBadChars) {
+        s.replace(ch, QLatin1Char('_'));
+    }
+    while (s.endsWith(QLatin1Char('.')) || s.endsWith(QLatin1Char(' '))) {
+        s.chop(1);
+    }
+    if (s.isEmpty()) {
+        s = QStringLiteral("Minecraft Rust Edition");
+    }
+    return s;
+}
+
+bool writeUtf8File(const QString& filePath, const QString& text)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    const QByteArray bytes = text.toUtf8();
+    return f.write(bytes) == bytes.size();
+}
+
+bool createStarterInstanceOnDisk(const QString& instancesDir,
+                                 const QString& folderName,
+                                 const QString& displayName,
+                                 const QString& iconKey,
+                                 const QString& notes,
+                                 bool isRustEdition,
+                                 const QString& horizonName)
+{
+    const QString instPath = QDir(instancesDir).filePath(folderName);
+    QDir dir(instPath);
+    if (!dir.mkpath(QStringLiteral(".minecraft"))) {
+        return false;
+    }
+
+    const QString cfgPath = dir.filePath(QStringLiteral("instance.cfg"));
+    if (!QFileInfo::exists(cfgPath)) {
+        const QString cfg = QStringLiteral(
+                                "[General]\n"
+                                "ConfigVersion=1.2\n"
+                                "InstanceType=OneSix\n"
+                                "iconKey=%1\n"
+                                "name=%2\n"
+                                "notes=%3\n")
+                                .arg(iconKey, displayName, notes);
+        if (!writeUtf8File(cfgPath, cfg)) {
+            return false;
+        }
+    }
+
+    const QString packPath = dir.filePath(QStringLiteral("mmc-pack.json"));
+    if (!QFileInfo::exists(packPath)) {
+        QJsonObject mcComp;
+        mcComp.insert(QStringLiteral("important"), true);
+        mcComp.insert(QStringLiteral("uid"), QStringLiteral("net.minecraft"));
+        mcComp.insert(QStringLiteral("version"), QStringLiteral("26.3"));
+
+        QJsonArray comps;
+        comps.append(mcComp);
+
+        QJsonObject packObj;
+        packObj.insert(QStringLiteral("components"), comps);
+        packObj.insert(QStringLiteral("formatVersion"), 1);
+
+        if (!writeUtf8File(packPath, QString::fromUtf8(QJsonDocument(packObj).toJson(QJsonDocument::Indented)))) {
+            return false;
+        }
+    }
+
+    if (isRustEdition) {
+        const QString markerPath = dir.filePath(QStringLiteral("horizon_instance.json"));
+        if (!QFileInfo::exists(markerPath)) {
+            QJsonObject markerObj;
+            markerObj.insert(QStringLiteral("engine"), QStringLiteral("elyhorizon"));
+            markerObj.insert(QStringLiteral("horizonInstance"), horizonName.isEmpty() ? displayName : horizonName);
+            if (!writeUtf8File(markerPath, QString::fromUtf8(QJsonDocument(markerObj).toJson(QJsonDocument::Indented)))) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+bool isDirectoryWritable(const QString& dirPath)
+{
+    QDir dir(dirPath);
+    if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
+        return false;
+    }
+    const QString probePath = dir.filePath(QStringLiteral(".aura-write-test.tmp"));
+    QFile probe(probePath);
+    if (!probe.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    probe.close();
+    probe.remove();
+    return true;
+}
+
+class ElyhorizonManager;
+
+QHash<const MainWindow*, ElyhorizonManager*>& horizonManagerRegistry()
+{
+    static QHash<const MainWindow*, ElyhorizonManager*> s_registry;
+    return s_registry;
+}
+
+ElyhorizonManager* findHorizonManager(const MainWindow* window)
+{
+    return window ? horizonManagerRegistry().value(window, nullptr) : nullptr;
+}
+
+class ElyhorizonManager : public QObject {
+   public:
+    ElyhorizonManager(MainWindow* window,
+                      std::function<void()> onStateChanged,
+                      std::function<void(const QString&)> onSelectInstance,
+                      std::function<void(const QString&)> onUpdateBadge)
+        : QObject(window),
+          m_window(window),
+          m_onStateChanged(std::move(onStateChanged)),
+          m_onSelectInstance(std::move(onSelectInstance)),
+          m_onUpdateBadge(std::move(onUpdateBadge))
+    {
+        setObjectName(QStringLiteral("auraElyhorizonManager"));
+        horizonManagerRegistry().insert(window, this);
+        m_dirSetting = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("ElyhorizonDir"));
+        m_seededSetting = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraStarterInstancesSeeded"));
+    }
+
+    ~ElyhorizonManager() override
+    {
+        if (horizonManagerRegistry().value(m_window, nullptr) == this) {
+            horizonManagerRegistry().remove(m_window);
+        }
+        for (auto it = m_runningProcesses.begin(); it != m_runningProcesses.end(); ++it) {
+            if (it.value()) {
+                it.value()->disconnect(this);
+            }
+        }
+        m_runningProcesses.clear();
+    }
+
+    QString findLauncherExe() const
+    {
+        QStringList candidateDirs;
+        const QString customDir = m_dirSetting ? m_dirSetting->get().toString().trimmed() : QString();
+        if (!customDir.isEmpty()) {
+            candidateDirs << customDir;
+        }
+        candidateDirs << QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("elyhorizon"));
+        if (!APPLICATION->root().isEmpty()) {
+            candidateDirs << QDir(APPLICATION->root()).filePath(QStringLiteral("elyhorizon"));
+        }
+        if (!APPLICATION->dataRoot().isEmpty()) {
+            candidateDirs << QDir(APPLICATION->dataRoot()).filePath(QStringLiteral("elyhorizon"));
+        }
+
+        const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+        if (!localAppData.isEmpty()) {
+            candidateDirs << QDir(localAppData).filePath(QStringLiteral("Programs/Elyhorizon"));
+        }
+        const QString genericData = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+        if (!genericData.isEmpty()) {
+            candidateDirs << QDir(genericData).filePath(QStringLiteral("Programs/Elyhorizon"));
+        }
+
+        for (const QString& dir : candidateDirs) {
+            const QString exe = QDir(dir).filePath(QStringLiteral("horizon-launcher.exe"));
+            if (QFileInfo::exists(exe)) {
+                return QDir::cleanPath(exe);
+            }
+        }
+        return {};
+    }
+
+    QString preferredInstallDir() const
+    {
+        const QString customDir = m_dirSetting ? m_dirSetting->get().toString().trimmed() : QString();
+        if (!customDir.isEmpty() && isDirectoryWritable(customDir)) {
+            return QDir::cleanPath(customDir);
+        }
+
+        const QString existingExe = findLauncherExe();
+        if (!existingExe.isEmpty()) {
+            const QString existingDir = QFileInfo(existingExe).absolutePath();
+            if (isDirectoryWritable(existingDir)) {
+                return existingDir;
+            }
+        }
+
+        const QString appSidecar = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("elyhorizon"));
+        if (isDirectoryWritable(appSidecar)) {
+            return QDir::cleanPath(appSidecar);
+        }
+
+        const QString dataSidecar = QDir(APPLICATION->dataRoot()).filePath(QStringLiteral("elyhorizon"));
+        QDir().mkpath(dataSidecar);
+        return QDir::cleanPath(dataSidecar);
+    }
+
+    QString installedVersionTag() const
+    {
+        const QString exe = findLauncherExe();
+        if (exe.isEmpty()) {
+            return {};
+        }
+        const QString verPath = QDir(QFileInfo(exe).absolutePath()).filePath(QStringLiteral("version.txt"));
+        QFile f(verPath);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QString tag = QString::fromUtf8(f.readAll()).trimmed();
+            if (!tag.isEmpty()) {
+                return tag;
+            }
+        }
+        return QStringLiteral("installed");
+    }
+
+    bool isRunning(const QString& instId) const
+    {
+        auto it = m_runningProcesses.constFind(instId);
+        return it != m_runningProcesses.cend() && it.value() && it.value()->state() != QProcess::NotRunning;
+    }
+
+    bool hasAnyRunning() const
+    {
+        for (auto it = m_runningProcesses.cbegin(); it != m_runningProcesses.cend(); ++it) {
+            if (it.value() && it.value()->state() != QProcess::NotRunning) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    QString statusBarText(const BaseInstance* inst) const
+    {
+        if (!inst) {
+            return QObject::tr("Minecraft Rust Edition (Elyhorizon)");
+        }
+        const QString tag = installedVersionTag();
+        QString label = tag.isEmpty() || tag == QLatin1String("installed")
+                            ? QObject::tr("Minecraft Rust Edition (Elyhorizon)")
+                            : QObject::tr("Minecraft Rust Edition (Elyhorizon %1)").arg(tag);
+        if (isRunning(inst->id())) {
+            label += QObject::tr(" — Running");
+        }
+        return label;
+    }
+
+    void seedStarterInstancesIfNeeded()
+    {
+        if (!m_seededSetting || m_seededSetting->get().toBool()) {
+            return;
+        }
+        if (APPLICATION->instances()->count() > 0) {
+            m_seededSetting->set(true);
+            return;
+        }
+
+        const QString baseDir = auraInstancesBaseDir();
+        QDir().mkpath(baseDir);
+
+        const QString javaId = QStringLiteral("Minecraft Java Edition");
+        const QString rustId = QStringLiteral("Minecraft Rust Edition");
+
+        const bool okJava = createStarterInstanceOnDisk(
+            baseDir, javaId, javaId, QStringLiteral("grass"),
+            QObject::tr("Minecraft: Java Edition 26.3 — launches via Aura Launcher."), false, {});
+        const bool okRust = createStarterInstanceOnDisk(
+            baseDir, rustId, rustId, QStringLiteral("flame"),
+            QObject::tr("Minecraft Rust Edition (Horizon Engine by Elyhorizon) — launches natively in Rust with automatic updates."),
+            true, rustId);
+
+        if (okJava || okRust) {
+            m_seededSetting->set(true);
+            APPLICATION->instances()->loadList();
+            if (okJava) {
+                APPLICATION->instances()->setInstanceGroup(javaId, QStringLiteral("Java Edition"));
+            }
+            if (okRust) {
+                APPLICATION->instances()->setInstanceGroup(rustId, QStringLiteral("Rust Edition"));
+            }
+            if (m_onSelectInstance) {
+                m_onSelectInstance(okRust ? rustId : javaId);
+            }
+        }
+    }
+
+    void createNewRustInstanceInteractive()
+    {
+        bool ok = false;
+        QString name = QInputDialog::getText(m_window, QObject::tr("New Rust Edition Instance"),
+                                             QObject::tr("Enter a name for the new Minecraft Rust Edition (Elyhorizon) instance:"),
+                                             QLineEdit::Normal, QStringLiteral("Minecraft Rust Edition"), &ok);
+        name = name.simplified();
+        if (!ok || name.isEmpty()) {
+            return;
+        }
+
+        const QString baseDir = auraInstancesBaseDir();
+        QDir().mkpath(baseDir);
+
+        QString folderName = sanitizeInstanceFolderName(name);
+        if (QDir(baseDir).exists(folderName)) {
+            int suffix = 2;
+            while (QDir(baseDir).exists(QStringLiteral("%1 (%2)").arg(folderName).arg(suffix))) {
+                ++suffix;
+            }
+            folderName = QStringLiteral("%1 (%2)").arg(folderName).arg(suffix);
+        }
+
+        const bool created = createStarterInstanceOnDisk(
+            baseDir, folderName, name, QStringLiteral("flame"),
+            QObject::tr("Minecraft Rust Edition (Horizon Engine by Elyhorizon)."), true, name);
+        if (!created) {
+            QMessageBox::warning(m_window, QObject::tr("Error"),
+                                 QObject::tr("Could not create Rust Edition instance folder in:\n%1").arg(baseDir));
+            return;
+        }
+
+        APPLICATION->instances()->loadList();
+        APPLICATION->instances()->setInstanceGroup(folderName, QStringLiteral("Rust Edition"));
+        if (m_onSelectInstance) {
+            m_onSelectInstance(folderName);
+        }
+
+        // Pre-register the isolated instance inside Elyhorizon asynchronously (non-blocking)
+        const QString exe = findLauncherExe();
+        if (!exe.isEmpty()) {
+            auto* createProc = new QProcess(this);
+            createProc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+            connect(createProc, &QProcess::finished, createProc, &QObject::deleteLater);
+            connect(createProc, &QProcess::errorOccurred, createProc, &QObject::deleteLater);
+            createProc->start(exe, { QStringLiteral("instance"), QStringLiteral("create"), name });
+        }
+    }
+
+    void launchInstance(BaseInstance* inst)
+    {
+        if (!inst) {
+            return;
+        }
+        const QString instId = inst->id();
+        if (isRunning(instId)) {
+            QMessageBox::information(m_window, QObject::tr("Already Running"),
+                                     QObject::tr("\"%1\" is already running.").arg(inst->name()));
+            return;
+        }
+
+        const QString exe = findLauncherExe();
+        if (exe.isEmpty()) {
+            QMessageBox box(m_window);
+            box.setIcon(QMessageBox::Information);
+            box.setWindowTitle(QObject::tr("Elyhorizon Not Found"));
+            box.setText(QObject::tr("Minecraft Rust Edition (Elyhorizon) was not found on this PC."));
+            box.setInformativeText(
+                QObject::tr("Aura Launcher can download the latest Elyhorizon release automatically, or you can point to an existing folder."));
+            QPushButton* dlBtn = box.addButton(QObject::tr("Download Elyhorizon"), QMessageBox::AcceptRole);
+            QPushButton* browseBtn = box.addButton(QObject::tr("Browse Folder..."), QMessageBox::ActionRole);
+            box.addButton(QMessageBox::Cancel);
+            box.exec();
+            if (box.clickedButton() == dlBtn) {
+                checkForUpdates(false, true);
+            } else if (box.clickedButton() == browseBtn) {
+                browseElyhorizonDir();
+            }
+            return;
+        }
+
+        const QString hName = horizonInstanceName(inst);
+        const QString workDir = QFileInfo(exe).absolutePath();
+        const QString displayName = inst->name();
+
+        // Ensure the named Horizon instance exists (non-blocking) before starting play
+        auto* ensureProc = new QProcess(this);
+        ensureProc->setWorkingDirectory(workDir);
+        auto startPlay = [this, exe, workDir, instId, hName, displayName]() {
+            if (isRunning(instId)) {
+                return;
+            }
+            auto* gameProc = new QProcess(this);
+            gameProc->setWorkingDirectory(workDir);
+            gameProc->setProcessChannelMode(QProcess::MergedChannels);
+
+            auto outputBuf = std::make_shared<QByteArray>();
+            auto startClock = std::make_shared<QElapsedTimer>();
+            startClock->start();
+
+            connect(gameProc, &QProcess::readyRead, this, [gameProc, outputBuf]() {
+                outputBuf->append(gameProc->readAll());
+                if (outputBuf->size() > 8192) {
+                    *outputBuf = outputBuf->right(8192);
+                }
+            });
+
+            connect(gameProc, &QProcess::errorOccurred, this,
+                    [this, gameProc, instId, displayName](QProcess::ProcessError err) {
+                        if (err == QProcess::FailedToStart) {
+                            m_runningProcesses.remove(instId);
+                            if (m_onStateChanged) {
+                                m_onStateChanged();
+                            }
+                            QMessageBox::critical(m_window, QObject::tr("Launch Failed"),
+                                                  QObject::tr("Failed to start Elyhorizon for \"%1\":\n%2")
+                                                      .arg(displayName, gameProc->errorString()));
+                            gameProc->deleteLater();
+                        }
+                    });
+
+            connect(gameProc, &QProcess::finished, this,
+                    [this, gameProc, instId, displayName, outputBuf, startClock](int exitCode, QProcess::ExitStatus exitStatus) {
+                        const bool userKilled = gameProc->property("auraUserKilled").toBool();
+                        outputBuf->append(gameProc->readAll());
+                        m_runningProcesses.remove(instId);
+                        if (m_onStateChanged) {
+                            m_onStateChanged();
+                        }
+                        gameProc->deleteLater();
+
+                        if (userKilled) {
+                            return;
+                        }
+                        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
+                            const QString outStr = QString::fromUtf8(*outputBuf).trimmed();
+                            const QString low = outStr.toLower();
+
+                            if (low.contains(QLatin1String("prepare")) || low.contains(QLatin1String("26.3"))
+                                || low.contains(QLatin1String("minecraft")) || low.contains(QLatin1String("jar"))) {
+                                QMessageBox box(m_window);
+                                box.setIcon(QMessageBox::Warning);
+                                box.setWindowTitle(QObject::tr("Rust Edition Assets Needed"));
+                                box.setText(QObject::tr("Minecraft 26.3 assets need to be prepared before launching Rust Edition."));
+                                box.setInformativeText(
+                                    QObject::tr("Click \"Prepare Assets Now\" to build Rust Edition textures and sounds from your Minecraft 26.3 installation, or open Elyhorizon directly."));
+                                if (!outStr.isEmpty()) {
+                                    box.setDetailedText(outStr);
+                                }
+                                QPushButton* prepBtn = box.addButton(QObject::tr("Prepare Assets Now"), QMessageBox::AcceptRole);
+                                QPushButton* openBtn = box.addButton(QObject::tr("Open Elyhorizon"), QMessageBox::ActionRole);
+                                box.addButton(QMessageBox::Close);
+                                box.exec();
+                                if (box.clickedButton() == prepBtn) {
+                                    prepareAssetsInteractive(nullptr);
+                                } else if (box.clickedButton() == openBtn) {
+                                    openElyhorizonUi();
+                                }
+                                return;
+                            }
+
+                            if (low.contains(QLatin1String("account")) || low.contains(QLatin1String("sign in"))
+                                || low.contains(QLatin1String("sign-in")) || low.contains(QLatin1String("login"))) {
+                                QMessageBox box(m_window);
+                                box.setIcon(QMessageBox::Information);
+                                box.setWindowTitle(QObject::tr("Account Sign-In Required"));
+                                box.setText(QObject::tr("Elyhorizon requires an Ely.by or Microsoft account sign-in."));
+                                box.setInformativeText(QObject::tr("Open Elyhorizon once to sign in, then launch directly from Aura Launcher."));
+                                if (!outStr.isEmpty()) {
+                                    box.setDetailedText(outStr);
+                                }
+                                QPushButton* openBtn = box.addButton(QObject::tr("Open Elyhorizon"), QMessageBox::AcceptRole);
+                                box.addButton(QMessageBox::Close);
+                                box.exec();
+                                if (box.clickedButton() == openBtn) {
+                                    openElyhorizonUi();
+                                }
+                                return;
+                            }
+
+                            if (startClock->elapsed() < 15000) {
+                                QMessageBox box(m_window);
+                                box.setIcon(QMessageBox::Warning);
+                                box.setWindowTitle(QObject::tr("Rust Edition Exited"));
+                                box.setText(QObject::tr("\"%1\" exited with code %2.").arg(displayName).arg(exitCode));
+                                if (!outStr.isEmpty()) {
+                                    box.setDetailedText(outStr);
+                                }
+                                QPushButton* openBtn = box.addButton(QObject::tr("Open Elyhorizon"), QMessageBox::ActionRole);
+                                box.addButton(QMessageBox::Close);
+                                box.exec();
+                                if (box.clickedButton() == openBtn) {
+                                    openElyhorizonUi();
+                                }
+                            }
+                        }
+                    });
+
+            m_runningProcesses.insert(instId, gameProc);
+            if (m_onStateChanged) {
+                m_onStateChanged();
+            }
+
+            QStringList args;
+            args << QStringLiteral("play") << QStringLiteral("--instance") << hName;
+            gameProc->start(exe, args);
+        };
+
+        auto launchTriggered = std::make_shared<bool>(false);
+        connect(ensureProc, &QProcess::finished, this, [ensureProc, launchTriggered, startPlay](int, QProcess::ExitStatus) {
+            ensureProc->deleteLater();
+            if (!*launchTriggered) {
+                *launchTriggered = true;
+                startPlay();
+            }
+        });
+        connect(ensureProc, &QProcess::errorOccurred, this, [ensureProc, launchTriggered, startPlay](QProcess::ProcessError) {
+            ensureProc->deleteLater();
+            if (!*launchTriggered) {
+                *launchTriggered = true;
+                startPlay();
+            }
+        });
+        ensureProc->start(exe, { QStringLiteral("instance"), QStringLiteral("create"), hName });
+    }
+
+    void killInstance(BaseInstance* inst)
+    {
+        if (!inst) {
+            return;
+        }
+        auto it = m_runningProcesses.find(inst->id());
+        if (it == m_runningProcesses.end() || !it.value()) {
+            return;
+        }
+        QPointer<QProcess> proc = it.value();
+        proc->setProperty("auraUserKilled", true);
+        proc->terminate();
+        QTimer::singleShot(1500, this, [proc]() {
+            if (proc && proc->state() != QProcess::NotRunning) {
+                proc->kill();
+            }
+        });
+    }
+
+    void openElyhorizonUi()
+    {
+        const QString exe = findLauncherExe();
+        if (exe.isEmpty()) {
+            QMessageBox box(m_window);
+            box.setIcon(QMessageBox::Information);
+            box.setWindowTitle(QObject::tr("Elyhorizon Not Found"));
+            box.setText(QObject::tr("Elyhorizon is not installed yet."));
+            QPushButton* dlBtn = box.addButton(QObject::tr("Download Elyhorizon"), QMessageBox::AcceptRole);
+            QPushButton* browseBtn = box.addButton(QObject::tr("Browse Folder..."), QMessageBox::ActionRole);
+            box.addButton(QMessageBox::Cancel);
+            box.exec();
+            if (box.clickedButton() == dlBtn) {
+                checkForUpdates(false, true);
+            } else if (box.clickedButton() == browseBtn) {
+                browseElyhorizonDir();
+            }
+            return;
+        }
+        QProcess::startDetached(exe, {}, QFileInfo(exe).absolutePath());
+    }
+
+    void browseElyhorizonDir()
+    {
+        QString startDir = QFileInfo(findLauncherExe()).absolutePath();
+        if (startDir.isEmpty()) {
+            const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+            startDir = localAppData.isEmpty() ? QCoreApplication::applicationDirPath()
+                                              : QDir(localAppData).filePath(QStringLiteral("Programs"));
+        }
+        const QString chosen =
+            QFileDialog::getExistingDirectory(m_window, QObject::tr("Select Elyhorizon Folder (containing horizon-launcher.exe)"), startDir);
+        if (chosen.isEmpty()) {
+            return;
+        }
+        if (!QFileInfo::exists(QDir(chosen).filePath(QStringLiteral("horizon-launcher.exe")))) {
+            QMessageBox::warning(
+                m_window, QObject::tr("Invalid Elyhorizon Folder"),
+                QObject::tr("horizon-launcher.exe was not found in:\n%1\n\nPlease pick the folder that contains both horizon-launcher.exe and horizon-client.exe.")
+                    .arg(chosen));
+            return;
+        }
+        if (m_dirSetting) {
+            m_dirSetting->set(QDir::cleanPath(chosen));
+        }
+        if (m_onStateChanged) {
+            m_onStateChanged();
+        }
+    }
+
+    QString autoDetectMinecraft263Dir(BaseInstance* preferredJavaInst) const
+    {
+        auto has263 = [](const QString& mcDir) -> bool {
+            if (mcDir.isEmpty() || !QDir(mcDir).exists()) {
+                return false;
+            }
+            return QFileInfo::exists(QDir(mcDir).filePath(QStringLiteral("versions/26.3/26.3.jar")));
+        };
+
+        auto checkInst = [&](const BaseInstance* inst) -> QString {
+            if (!inst || isHorizonInstance(inst)) {
+                return {};
+            }
+            const QDir root(inst->instanceRoot());
+            const QString dotMc = root.filePath(QStringLiteral(".minecraft"));
+            if (has263(dotMc)) {
+                return dotMc;
+            }
+            const QString mc = root.filePath(QStringLiteral("minecraft"));
+            if (has263(mc)) {
+                return mc;
+            }
+            return {};
+        };
+
+        if (QString hit = checkInst(preferredJavaInst); !hit.isEmpty()) {
+            return hit;
+        }
+        for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+            if (QString hit = checkInst(APPLICATION->instances()->at(i)); !hit.isEmpty()) {
+                return hit;
+            }
+        }
+        const QString appData = qEnvironmentVariable("APPDATA");
+        if (!appData.isEmpty()) {
+            const QString vanillaMc = QDir(appData).filePath(QStringLiteral(".minecraft"));
+            if (has263(vanillaMc)) {
+                return vanillaMc;
+            }
+        }
+        return {};
+    }
+
+    void prepareAssetsInteractive(BaseInstance* preferredJavaInst)
+    {
+        const QString exe = findLauncherExe();
+        if (exe.isEmpty()) {
+            QMessageBox::information(m_window, QObject::tr("Elyhorizon Not Found"),
+                                     QObject::tr("Download or locate Elyhorizon first via Rust Edition → Check for Rust Edition Updates."));
+            return;
+        }
+
+        QString mcDir = autoDetectMinecraft263Dir(preferredJavaInst);
+        if (mcDir.isEmpty()) {
+            const QString startDir =
+                !qEnvironmentVariable("APPDATA").isEmpty() ? qEnvironmentVariable("APPDATA") : auraInstancesBaseDir();
+            mcDir = QFileDialog::getExistingDirectory(
+                m_window,
+                QObject::tr("Select a .minecraft folder containing Minecraft 26.3 (or launch Minecraft Java Edition once first)"),
+                startDir);
+            if (mcDir.isEmpty()) {
+                return;
+            }
+        }
+
+        auto* dlg = new QDialog(m_window);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setWindowTitle(QObject::tr("Preparing Minecraft Rust Edition Assets"));
+        dlg->resize(620, 380);
+
+        auto* layout = new QVBoxLayout(dlg);
+        auto* statusLbl = new QLabel(QObject::tr("Preparing Rust Edition assets from:\n%1").arg(QDir::toNativeSeparators(mcDir)), dlg);
+        statusLbl->setWordWrap(true);
+        layout->addWidget(statusLbl);
+
+        auto* logView = new QPlainTextEdit(dlg);
+        logView->setReadOnly(true);
+        layout->addWidget(logView, 1);
+
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dlg);
+        layout->addWidget(buttons);
+
+        auto* proc = new QProcess(dlg);
+        proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        connect(proc, &QProcess::readyRead, dlg, [proc, logView]() {
+            const QString chunk = QString::fromUtf8(proc->readAll());
+            if (!chunk.isEmpty()) {
+                logView->appendPlainText(chunk.trimmed());
+            }
+        });
+
+        connect(proc, &QProcess::finished, dlg, [statusLbl, buttons](int exitCode, QProcess::ExitStatus status) {
+            buttons->clear();
+            buttons->addButton(QDialogButtonBox::Close);
+            if (status == QProcess::NormalExit && exitCode == 0) {
+                statusLbl->setText(QObject::tr("Preparation complete! You can now launch Minecraft Rust Edition directly."));
+            } else {
+                statusLbl->setText(QObject::tr("Asset preparation finished with exit code %1. Check the log below.").arg(exitCode));
+            }
+        });
+
+        connect(buttons, &QDialogButtonBox::rejected, dlg, [dlg, proc]() {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->terminate();
+                proc->waitForFinished(1000);
+                if (proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                }
+            }
+            dlg->close();
+        });
+
+        proc->start(exe, { QStringLiteral("prepare"), QStringLiteral("--minecraft"), mcDir });
+        dlg->show();
+    }
+
+    void checkForUpdates(bool silent, bool autoInstallIfMissing = false)
+    {
+        if (m_updateInFlight) {
+            if (!silent) {
+                QMessageBox::information(m_window, QObject::tr("Update in Progress"),
+                                         QObject::tr("An Elyhorizon update check or download is already running."));
+            }
+            return;
+        }
+        m_updateInFlight = true;
+
+        QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setRawHeader("Accept", "application/vnd.github+json");
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+        QNetworkReply* reply = APPLICATION->network()->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, silent, autoInstallIfMissing]() {
+            const QByteArray payload = reply->readAll();
+            const QNetworkReply::NetworkError netErr = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            if (netErr != QNetworkReply::NoError) {
+                m_updateInFlight = false;
+                if (!silent) {
+                    QMessageBox::warning(m_window, QObject::tr("Update Check Failed"),
+                                         QObject::tr("Could not reach kkerneldev/Elyhorizon on GitHub:\n%1").arg(errStr));
+                }
+                return;
+            }
+
+            const QJsonDocument doc = QJsonDocument::fromJson(payload);
+            if (!doc.isArray()) {
+                m_updateInFlight = false;
+                if (!silent) {
+                    QMessageBox::warning(m_window, QObject::tr("Update Check Failed"),
+                                         QObject::tr("Unexpected response from GitHub releases API."));
+                }
+                return;
+            }
+
+            QString remoteTag;
+            QString downloadUrl;
+            QString assetName;
+            qint64 assetSize = 0;
+
+            for (const QJsonValue& val : doc.array()) {
+                const QJsonObject rel = val.toObject();
+                if (rel.value(QStringLiteral("draft")).toBool()) {
+                    continue;
+                }
+                const QJsonArray assets = rel.value(QStringLiteral("assets")).toArray();
+                for (const QJsonValue& aVal : assets) {
+                    const QJsonObject asset = aVal.toObject();
+                    const QString name = asset.value(QStringLiteral("name")).toString();
+                    const QString lower = name.toLower();
+                    if (lower.endsWith(QLatin1String("windows-x64.zip")) && !lower.contains(QLatin1String("setup"))) {
+                        remoteTag = rel.value(QStringLiteral("tag_name")).toString().trimmed();
+                        downloadUrl = asset.value(QStringLiteral("browser_download_url")).toString().trimmed();
+                        assetName = name;
+                        assetSize = static_cast<qint64>(asset.value(QStringLiteral("size")).toDouble(0.0));
+                        break;
+                    }
+                }
+                if (!downloadUrl.isEmpty()) {
+                    break;
+                }
+            }
+
+            if (downloadUrl.isEmpty() || remoteTag.isEmpty()) {
+                m_updateInFlight = false;
+                if (!silent) {
+                    QMessageBox::warning(m_window, QObject::tr("No Windows Release Found"),
+                                         QObject::tr("No portable Windows x64 zip was found in kkerneldev/Elyhorizon releases."));
+                }
+                return;
+            }
+
+            const QString existingExe = findLauncherExe();
+            const bool hasClientExe = !existingExe.isEmpty()
+                                      && QFileInfo::exists(QDir(QFileInfo(existingExe).absolutePath())
+                                                               .filePath(QStringLiteral("horizon-client.exe")));
+            const QString localTag = installedVersionTag();
+            const bool needsInstall = existingExe.isEmpty() || !hasClientExe;
+            const bool isNewer = needsInstall || (localTag != remoteTag);
+
+            if (!isNewer) {
+                m_updateInFlight = false;
+                if (m_onUpdateBadge) {
+                    m_onUpdateBadge({});
+                }
+                if (!silent) {
+                    QMessageBox::information(
+                        m_window, QObject::tr("Up to Date"),
+                        QObject::tr("Minecraft Rust Edition (Elyhorizon) is already up to date (%1).").arg(remoteTag));
+                }
+                return;
+            }
+
+            if (silent) {
+                m_updateInFlight = false;
+                if (!needsInstall && m_onUpdateBadge) {
+                    m_onUpdateBadge(remoteTag);
+                }
+                return;
+            }
+
+            if (!autoInstallIfMissing) {
+                const QString sizeStr =
+                    assetSize > 0 ? QStringLiteral(" (%1 MB)").arg(assetSize / (1024.0 * 1024.0), 0, 'f', 1) : QString();
+                const QString prompt =
+                    needsInstall
+                        ? QObject::tr("Download and install Minecraft Rust Edition (Elyhorizon %1%2)?\n\n"
+                                      "Files will be placed in:\n%3")
+                              .arg(remoteTag, sizeStr, QDir::toNativeSeparators(preferredInstallDir()))
+                        : QObject::tr("A new Minecraft Rust Edition (Elyhorizon) update is available!\n\n"
+                                      "Installed: %1\nLatest: %2%3\n\n"
+                                      "Download and update in place now? Your worlds, mods, and accounts will be kept.")
+                              .arg(localTag.isEmpty() ? QObject::tr("unknown") : localTag, remoteTag, sizeStr);
+
+                if (QMessageBox::question(m_window, QObject::tr("Elyhorizon Update"), prompt, QMessageBox::Yes | QMessageBox::No,
+                                          QMessageBox::Yes)
+                    != QMessageBox::Yes) {
+                    m_updateInFlight = false;
+                    return;
+                }
+            }
+
+            downloadAndInstallUpdate(remoteTag, QUrl(downloadUrl), assetSize);
+        });
+    }
+
+   private:
+    void downloadAndInstallUpdate(const QString& remoteTag, const QUrl& url, qint64 expectedSize)
+    {
+        if (hasAnyRunning()) {
+            m_updateInFlight = false;
+            QMessageBox::warning(m_window, QObject::tr("Rust Edition Running"),
+                                 QObject::tr("Please close Minecraft Rust Edition before updating Elyhorizon."));
+            return;
+        }
+
+        const QString targetDir = preferredInstallDir();
+        if (!QDir().mkpath(targetDir)) {
+            m_updateInFlight = false;
+            QMessageBox::critical(m_window, QObject::tr("Update Failed"),
+                                  QObject::tr("Cannot create Elyhorizon folder:\n%1").arg(QDir::toNativeSeparators(targetDir)));
+            return;
+        }
+
+        const QString zipPath = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-update.zip"));
+        QFile::remove(zipPath);
+
+        auto outFile = std::make_shared<QFile>(zipPath);
+        if (!outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            m_updateInFlight = false;
+            QMessageBox::critical(m_window, QObject::tr("Update Failed"),
+                                  QObject::tr("Cannot write temporary update file:\n%1").arg(QDir::toNativeSeparators(zipPath)));
+            return;
+        }
+
+        auto* dlg = new QProgressDialog(QObject::tr("Downloading Elyhorizon %1...").arg(remoteTag), QObject::tr("Cancel"), 0, 100,
+                                        m_window);
+        dlg->setWindowTitle(QObject::tr("Updating Minecraft Rust Edition"));
+        dlg->setWindowModality(Qt::WindowModal);
+        dlg->setMinimumDuration(0);
+        dlg->setAutoClose(false);
+        dlg->setAutoReset(false);
+        dlg->setValue(0);
+        dlg->show();
+
+        QNetworkRequest req(url);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+
+        QNetworkReply* reply = APPLICATION->network()->get(req);
+        auto writeFailed = std::make_shared<bool>(false);
+
+        connect(dlg, &QProgressDialog::canceled, reply, &QNetworkReply::abort);
+
+        // Stream directly to disk so RAM usage stays minimal on 4GB systems
+        connect(reply, &QNetworkReply::readyRead, this, [reply, outFile, writeFailed]() {
+            if (*writeFailed) {
+                return;
+            }
+            const QByteArray chunk = reply->readAll();
+            if (!chunk.isEmpty() && outFile->write(chunk) != chunk.size()) {
+                *writeFailed = true;
+                reply->abort();
+            }
+        });
+
+        connect(reply, &QNetworkReply::downloadProgress, dlg, [dlg, remoteTag, expectedSize](qint64 received, qint64 total) {
+            const qint64 denom = total > 0 ? total : expectedSize;
+            if (denom > 0) {
+                const int pct = qBound(0, static_cast<int>((received * 100) / denom), 100);
+                dlg->setValue(pct);
+                dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1... (%2 / %3 MB)")
+                                      .arg(remoteTag)
+                                      .arg(received / (1024.0 * 1024.0), 0, 'f', 1)
+                                      .arg(denom / (1024.0 * 1024.0), 0, 'f', 1));
+            } else {
+                dlg->setMaximum(0);
+                dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1... (%2 MB)")
+                                      .arg(remoteTag)
+                                      .arg(received / (1024.0 * 1024.0), 0, 'f', 1));
+            }
+        });
+
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, outFile, dlg, remoteTag, targetDir, zipPath, writeFailed]() {
+                    const QByteArray tail = reply->readAll();
+                    if (!*writeFailed && !tail.isEmpty() && outFile->write(tail) != tail.size()) {
+                        *writeFailed = true;
+                    }
+                    outFile->flush();
+                    outFile->close();
+
+                    const QNetworkReply::NetworkError netErr = reply->error();
+                    const QString errStr = reply->errorString();
+                    reply->deleteLater();
+
+                    if (netErr != QNetworkReply::NoError || *writeFailed) {
+                        QFile::remove(zipPath);
+                        dlg->close();
+                        dlg->deleteLater();
+                        m_updateInFlight = false;
+                        if (netErr != QNetworkReply::OperationCanceledError) {
+                            QMessageBox::warning(m_window, QObject::tr("Download Failed"),
+                                                 QObject::tr("Failed to download Elyhorizon update:\n%1").arg(errStr));
+                        }
+                        return;
+                    }
+
+                    dlg->setCancelButton(nullptr);
+                    dlg->setRange(0, 0);
+                    dlg->setLabelText(QObject::tr("Extracting Elyhorizon %1...").arg(remoteTag));
+                    QCoreApplication::processEvents();
+
+                    const QString stagingDir = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-staging"));
+                    QDir(stagingDir).removeRecursively();
+                    QDir().mkpath(stagingDir);
+
+                    const auto extracted = MMCZip::extractDir(zipPath, stagingDir);
+                    QFile::remove(zipPath);
+
+                    if (!extracted.has_value()) {
+                        QDir(stagingDir).removeRecursively();
+                        dlg->close();
+                        dlg->deleteLater();
+                        m_updateInFlight = false;
+                        QMessageBox::critical(m_window, QObject::tr("Extraction Failed"),
+                                              QObject::tr("Could not extract the downloaded Elyhorizon archive."));
+                        return;
+                    }
+
+                    QString srcLauncher;
+                    QString srcClient;
+                    QDirIterator it(stagingDir, QDir::Files, QDirIterator::Subdirectories);
+                    while (it.hasNext()) {
+                        const QString p = it.next();
+                        const QString fn = QFileInfo(p).fileName().toLower();
+                        if (fn == QLatin1String("horizon-launcher.exe")) {
+                            srcLauncher = p;
+                        } else if (fn == QLatin1String("horizon-client.exe")) {
+                            srcClient = p;
+                        }
+                    }
+
+                    if (srcLauncher.isEmpty() || srcClient.isEmpty()) {
+                        QDir(stagingDir).removeRecursively();
+                        dlg->close();
+                        dlg->deleteLater();
+                        m_updateInFlight = false;
+                        QMessageBox::critical(
+                            m_window, QObject::tr("Invalid Archive"),
+                            QObject::tr("Downloaded archive did not contain both horizon-launcher.exe and horizon-client.exe."));
+                        return;
+                    }
+
+                    auto replaceFile = [](const QString& srcPath, const QString& dstPath) -> bool {
+                        if (QFileInfo::exists(dstPath) && !QFile::remove(dstPath)) {
+                            return false;
+                        }
+                        if (QFile::rename(srcPath, dstPath)) {
+                            return true;
+                        }
+                        return QFile::copy(srcPath, dstPath);
+                    };
+
+                    const QString dstLauncher = QDir(targetDir).filePath(QStringLiteral("horizon-launcher.exe"));
+                    const QString dstClient = QDir(targetDir).filePath(QStringLiteral("horizon-client.exe"));
+
+                    if (!replaceFile(srcLauncher, dstLauncher) || !replaceFile(srcClient, dstClient)) {
+                        QDir(stagingDir).removeRecursively();
+                        dlg->close();
+                        dlg->deleteLater();
+                        m_updateInFlight = false;
+                        QMessageBox::critical(
+                            m_window, QObject::tr("Update Blocked"),
+                            QObject::tr("Could not overwrite Elyhorizon executables in:\n%1\n\nClose Elyhorizon if it is open and try again.")
+                                .arg(QDir::toNativeSeparators(targetDir)));
+                        return;
+                    }
+
+                    const QString srcRoot = QFileInfo(srcLauncher).absolutePath();
+                    for (const QString& doc : { QStringLiteral("LICENSE"), QStringLiteral("THIRD_PARTY_NOTICES.md"),
+                                                QStringLiteral("README.txt"), QStringLiteral("elyby-account.md") }) {
+                        const QString s = QDir(srcRoot).filePath(doc);
+                        if (QFileInfo::exists(s)) {
+                            replaceFile(s, QDir(targetDir).filePath(doc));
+                        }
+                    }
+
+                    writeUtf8File(QDir(targetDir).filePath(QStringLiteral("version.txt")), remoteTag + QLatin1Char('\n'));
+                    QDir(stagingDir).removeRecursively();
+
+                    // Register the updated Ely.by client build with Elyhorizon asynchronously
+                    auto* importProc = new QProcess(this);
+                    importProc->setWorkingDirectory(targetDir);
+                    connect(importProc, &QProcess::finished, importProc, &QObject::deleteLater);
+                    connect(importProc, &QProcess::errorOccurred, importProc, &QObject::deleteLater);
+                    importProc->start(dstLauncher,
+                                      { QStringLiteral("import-build"), dstClient, QStringLiteral("--trust-unsigned") });
+
+                    dlg->close();
+                    dlg->deleteLater();
+                    m_updateInFlight = false;
+
+                    if (m_onUpdateBadge) {
+                        m_onUpdateBadge({});
+                    }
+                    if (m_onStateChanged) {
+                        m_onStateChanged();
+                    }
+
+                    QMessageBox::information(
+                        m_window, QObject::tr("Elyhorizon Updated"),
+                        QObject::tr("Minecraft Rust Edition (Elyhorizon) has been updated to %1.\n\nLocation: %2")
+                            .arg(remoteTag, QDir::toNativeSeparators(targetDir)));
+                });
+    }
+
+    MainWindow* m_window = nullptr;
+    std::function<void()> m_onStateChanged;
+    std::function<void(const QString&)> m_onSelectInstance;
+    std::function<void(const QString&)> m_onUpdateBadge;
+    std::shared_ptr<Setting> m_dirSetting;
+    std::shared_ptr<Setting> m_seededSetting;
+    QHash<QString, QPointer<QProcess>> m_runningProcesses;
+    bool m_updateInFlight = false;
+};
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -3815,6 +4936,68 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     glassBackdrop->registerDock(statusBar(),
                                 { QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), QMargins(0, 0, 0, 0), 0.0, true, false, 0 });
 
+    // Minecraft Rust Edition (Elyhorizon) manager & top-dock menu button
+    QAction* rustMenuAction = new QAction(QIcon::fromTheme(QStringLiteral("flame")), tr("Rust Edition"), this);
+    rustMenuAction->setToolTip(tr("Minecraft Rust Edition (Horizon Engine by Elyhorizon)"));
+
+    auto* rustMenu = new QMenu(this);
+    QAction* actNewRust = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("new")), tr("New Rust Edition Instance..."));
+    QAction* actPrepRust = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Prepare Rust Assets (from 26.3)..."));
+    rustMenu->addSeparator();
+    QAction* actUpdateRust =
+        rustMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")), tr("Check for Rust Edition Updates..."));
+    QAction* actOpenElyhorizon = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Open Elyhorizon Launcher"));
+    QAction* actSetElyDir = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("viewfolder")), tr("Set Elyhorizon Folder..."));
+    rustMenuAction->setMenu(rustMenu);
+
+    // Insert right before the expanding spacer so it sits beside "Update" with identical glass spacing
+    QAction* insertBeforeAct = ui->actionAccountsButton;
+    const auto topActions = ui->mainToolBar->actions();
+    const int accIdx = topActions.indexOf(ui->actionAccountsButton);
+    if (accIdx > 0) {
+        QWidget* prevW = ui->mainToolBar->widgetForAction(topActions.at(accIdx - 1));
+        if (prevW && prevW->sizePolicy().horizontalPolicy() == QSizePolicy::Expanding) {
+            insertBeforeAct = topActions.at(accIdx - 1);
+        }
+    }
+    ui->mainToolBar->insertAction(insertBeforeAct, rustMenuAction);
+    if (auto* rustBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(rustMenuAction))) {
+        rustBtn->setObjectName(QStringLiteral("rustEditionButton"));
+        rustBtn->setPopupMode(QToolButton::InstantPopup);
+        rustBtn->setAttribute(Qt::WA_Hover, true);
+    }
+
+    auto* horizonMgr = new ElyhorizonManager(
+        this,
+        [this]() { refreshCurrentInstance(); },
+        [this](const QString& id) {
+            proxymodel->invalidate();
+            proxymodel->sort(0);
+            setSelectedInstanceById(id);
+        },
+        [rustMenuAction, actUpdateRust](const QString& newTag) {
+            if (newTag.isEmpty()) {
+                rustMenuAction->setText(tr("Rust Edition"));
+                actUpdateRust->setText(tr("Check for Rust Edition Updates..."));
+            } else {
+                rustMenuAction->setText(tr("Rust Edition •"));
+                actUpdateRust->setText(tr("Download Rust Edition Update (%1)...").arg(newTag));
+            }
+        });
+
+    connect(actNewRust, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->createNewRustInstanceInteractive(); });
+    connect(actPrepRust, &QAction::triggered, horizonMgr,
+            [this, horizonMgr]() { horizonMgr->prepareAssetsInteractive(m_selectedInstance); });
+    connect(actUpdateRust, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->checkForUpdates(false, false); });
+    connect(actOpenElyhorizon, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->openElyhorizonUi(); });
+    connect(actSetElyDir, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->browseElyhorizonDir(); });
+
+    // On first fresh launch (empty instances/), automatically seed both Java Edition & Rust Edition cards
+    QTimer::singleShot(0, horizonMgr, [horizonMgr]() { horizonMgr->seedStarterInstancesIfNeeded(); });
+
+    // Non-blocking background check for newer kkerneldev/Elyhorizon releases after startup settles
+    QTimer::singleShot(4000, horizonMgr, [horizonMgr]() { horizonMgr->checkForUpdates(true, false); });
+
     for (auto* menu : findChildren<QMenu*>()) {
         glassBackdrop->prepareMenu(menu);
     }
@@ -3835,7 +5018,13 @@ void MainWindow::keyReleaseEvent(QKeyEvent* event)
 void MainWindow::retranslateUi()
 {
     if (m_selectedInstance) {
-        m_statusLeft->setText(m_selectedInstance->getStatusbarDescription());
+        if (isHorizonInstance(m_selectedInstance)) {
+            auto* mgr = findHorizonManager(this);
+            m_statusLeft->setText(mgr ? mgr->statusBarText(m_selectedInstance)
+                                      : tr("Minecraft Rust Edition (Elyhorizon)"));
+        } else {
+            m_statusLeft->setText(m_selectedInstance->getStatusbarDescription());
+        }
     } else {
         m_statusLeft->setText(tr("No instance selected"));
     }
@@ -3991,8 +5180,28 @@ void MainWindow::updateLaunchButton()
         launchMenu->clear();
     else
         launchMenu = new QMenu(this);
-    if (m_selectedInstance)
-        m_selectedInstance->populateLaunchMenu(launchMenu);
+    if (m_selectedInstance) {
+        if (isHorizonInstance(m_selectedInstance)) {
+            QAction* actPlayRust = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition"));
+            QAction* actPrepRust = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Prepare Rust Assets (26.3)..."));
+            launchMenu->addSeparator();
+            QAction* actOpenEly = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("flame")), tr("Open Elyhorizon Launcher"));
+
+            connect(actPlayRust, &QAction::triggered, this, &MainWindow::on_actionLaunchInstance_triggered);
+            connect(actPrepRust, &QAction::triggered, this, [this]() {
+                if (auto* mgr = findHorizonManager(this)) {
+                    mgr->prepareAssetsInteractive(nullptr);
+                }
+            });
+            connect(actOpenEly, &QAction::triggered, this, [this]() {
+                if (auto* mgr = findHorizonManager(this)) {
+                    mgr->openElyhorizonUi();
+                }
+            });
+        } else {
+            m_selectedInstance->populateLaunchMenu(launchMenu);
+        }
+    }
     ui->actionLaunchInstance->setMenu(launchMenu);
 }
 
@@ -4877,7 +6086,9 @@ void MainWindow::on_actionDeleteInstance_triggered()
         return;
     }
 
-    if (m_selectedInstance->isRunning()) {
+    const bool rustRunning =
+        isHorizonInstance(m_selectedInstance) && findHorizonManager(this) && findHorizonManager(this)->isRunning(m_selectedInstance->id());
+    if (m_selectedInstance->isRunning() || rustRunning) {
         CustomMessageBox::selectable(this, tr("Cannot Delete Running Instance"),
                                      tr("The selected instance is currently running and cannot be deleted. Please stop the instance before "
                                         "attempting to delete it."),
@@ -4998,19 +6209,46 @@ void MainWindow::instanceActivated(QModelIndex index)
 
 void MainWindow::on_actionLaunchInstance_triggered()
 {
-    if (m_selectedInstance && !m_selectedInstance->isRunning()) {
+    if (!m_selectedInstance) {
+        return;
+    }
+    if (isHorizonInstance(m_selectedInstance)) {
+        if (auto* mgr = findHorizonManager(this); mgr && !mgr->isRunning(m_selectedInstance->id())) {
+            mgr->launchInstance(m_selectedInstance);
+        }
+        return;
+    }
+    if (!m_selectedInstance->isRunning()) {
         APPLICATION->launch(m_selectedInstance);
     }
 }
 
 void MainWindow::activateInstance(BaseInstance* instance)
 {
+    if (!instance) {
+        return;
+    }
+    if (isHorizonInstance(instance)) {
+        if (auto* mgr = findHorizonManager(this)) {
+            mgr->launchInstance(instance);
+        }
+        return;
+    }
     APPLICATION->launch(instance);
 }
 
 void MainWindow::on_actionKillInstance_triggered()
 {
-    if (m_selectedInstance && m_selectedInstance->isRunning()) {
+    if (!m_selectedInstance) {
+        return;
+    }
+    if (isHorizonInstance(m_selectedInstance)) {
+        if (auto* mgr = findHorizonManager(this); mgr && mgr->isRunning(m_selectedInstance->id())) {
+            mgr->killInstance(m_selectedInstance);
+        }
+        return;
+    }
+    if (m_selectedInstance->isRunning()) {
         APPLICATION->kill(m_selectedInstance);
     }
 }
@@ -5058,12 +6296,22 @@ void MainWindow::instanceChanged(const QModelIndex& current, [[maybe_unused]] co
     if (m_selectedInstance) {
         ui->instanceToolBar->setEnabled(true);
         setInstanceActionsEnabled(true);
-        ui->actionLaunchInstance->setEnabled(m_selectedInstance->canLaunch());
-
-        ui->actionKillInstance->setEnabled(m_selectedInstance->isRunning());
-        ui->actionExportInstance->setEnabled(m_selectedInstance->canExport());
-        renameButton->setText(m_selectedInstance->name());
-        m_statusLeft->setText(m_selectedInstance->getStatusbarDescription());
+        if (isHorizonInstance(m_selectedInstance)) {
+            auto* mgr = findHorizonManager(this);
+            const bool rustRunning = mgr && mgr->isRunning(m_selectedInstance->id());
+            ui->actionLaunchInstance->setEnabled(!rustRunning);
+            ui->actionKillInstance->setEnabled(rustRunning);
+            ui->actionExportInstance->setEnabled(m_selectedInstance->canExport());
+            renameButton->setText(m_selectedInstance->name());
+            m_statusLeft->setText(mgr ? mgr->statusBarText(m_selectedInstance)
+                                      : tr("Minecraft Rust Edition (Elyhorizon)"));
+        } else {
+            ui->actionLaunchInstance->setEnabled(m_selectedInstance->canLaunch());
+            ui->actionKillInstance->setEnabled(m_selectedInstance->isRunning());
+            ui->actionExportInstance->setEnabled(m_selectedInstance->canExport());
+            renameButton->setText(m_selectedInstance->name());
+            m_statusLeft->setText(m_selectedInstance->getStatusbarDescription());
+        }
         updateStatusCenter();
         updateInstanceToolIcon(m_selectedInstance->iconKey());
 
