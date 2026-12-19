@@ -43,7 +43,7 @@ Config::Config()
     // Name and copyright
     LAUNCHER_NAME = "@Launcher_Name@";
     LAUNCHER_APP_BINARY_NAME = "@Launcher_APP_BINARY_NAME@";
-    LAUNCHER_DISPLAYNAME = "@Launcher_DisplayName@";
+    LAUNCHER_DISPLAYNAME = "Aura Launcher";
     LAUNCHER_COPYRIGHT = "@Launcher_Copyright@";
     LAUNCHER_DOMAIN = "@Launcher_Domain@";
     LAUNCHER_CONFIGFILE = "@Launcher_ConfigFile@";
@@ -134,13 +134,7 @@ QString Config::versionString() const
 
 QString Config::printableVersionString() const
 {
-    QString vstr = versionString();
-
-    // If the build is not a main release, append the channel
-    if (VERSION_CHANNEL != "stable" && GIT_TAG != vstr) {
-        vstr += "-" + VERSION_CHANNEL;
-    }
-    return vstr;
+    return versionString();
 }
 
 QString Config::compilerID() const
