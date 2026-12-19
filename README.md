@@ -1,4 +1,4 @@
-# Aura Farming Launcher
+# Aura Launcher
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Build Status](https://github.com/shreyashpanda21-a11y/Launcher/actions/workflows/build.yml/badge.svg?branch=develop)](https://github.com/shreyashpanda21-a11y/Launcher/actions/workflows/build.yml)
