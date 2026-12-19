@@ -45,9 +45,11 @@
 #include "MainWindow.h"
 #include "ui_MainWindow.h"
 
-#include "LiquidGlass.h"
-
+#include <QCoreApplication>
 #include <QDir>
+#include <QEasingCurve>
+#include <QElapsedTimer>
+#include <QEvent>
 #include <QFileInfo>
 #include <QHash>
 #include <QPointer>
@@ -55,17 +57,20 @@
 #include <QUrl>
 #include <QUrlQuery>
 #include <QVariant>
+#include <QVariantAnimation>
 
-#include <QAbstractButton>
 #include <QAbstractItemView>
+#include <QAbstractScrollArea>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QComboBox>
+#include <QCursor>
 #include <QDialog>
-#include <QEnterEvent>
 #include <QFileDialog>
 #include <QFrame>
+#include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
@@ -74,6 +79,7 @@
 #include <QLabel>
 #include <QLayout>
 #include <QLinearGradient>
+#include <QListView>
 #include <QMainWindow>
 #include <QMargins>
 #include <QMenu>
@@ -85,16 +91,24 @@
 #include <QPixmap>
 #include <QProgressDialog>
 #include <QPushButton>
+#include <QRadialGradient>
+#include <QRegion>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QStatusBar>
+#include <QStyle>
+#include <QStyleOptionGroupBox>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTableView>
 #include <QToolBar>
 #include <QToolButton>
+#include <QTreeView>
 #include <QWidget>
 #include <QWidgetAction>
+#include <cmath>
 #include <memory>
 
 #include <BaseInstance.h>
@@ -159,6 +173,11 @@
 #include "MMCTime.h"
 
 namespace {
+constexpr qreal kLiquidPi = 3.14159265358979323846;
+constexpr qreal kDockCausticRadius = 118.0;
+constexpr qreal kStatusCausticRadius = 96.0;
+constexpr qreal kMenuCausticRadius = 96.0;
+
 QString profileInUseFilter(const QString& profile, bool used)
 {
     if (used) {
@@ -168,16 +187,16 @@ QString profileInUseFilter(const QString& profile, bool used)
     }
 }
 
-// Ultra-fast O(1)-per-pixel sliding-window 3-pass box blur computed ONCE on startup at tiny 240x150 resolution (<0.3ms).
-// Resize events only upscale this tiny pre-blurred image, eliminating resize lag on low-end CPUs / Intel HD 4400.
-QImage makeSmallFrostedBlur(const QImage& src)
+// Fast cached frosted-glass blur: downscales once to 1/8 size, runs 2-pass box blur,
+// then smoothly upscales. Only runs on window startup/resize (< 1ms on low-end CPUs).
+QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
 {
-    if (src.isNull()) {
+    if (src.isNull() || targetSize.width() <= 0 || targetSize.height() <= 0) {
         return {};
     }
 
-    const int smallW = qBound(32, src.width() / 8, 240);
-    const int smallH = qBound(32, src.height() / 8, 150);
+    const int smallW = qMax(16, targetSize.width() / 8);
+    const int smallH = qMax(16, targetSize.height() / 8);
     QImage img = src.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
                      .convertToFormat(QImage::Format_ARGB32);
 
@@ -185,48 +204,225 @@ QImage makeSmallFrostedBlur(const QImage& src)
     constexpr int kernel = radius * 2 + 1;
     QImage tmp(smallW, smallH, QImage::Format_ARGB32);
 
-    for (int pass = 0; pass < 3; ++pass) {
-        // Horizontal sliding-window pass
+    for (int pass = 0; pass < 2; ++pass) {
+        // Horizontal pass
         for (int y = 0; y < smallH; ++y) {
             const QRgb* inLine = reinterpret_cast<const QRgb*>(img.constScanLine(y));
             QRgb* outLine = reinterpret_cast<QRgb*>(tmp.scanLine(y));
-            int r = 0, g = 0, b = 0;
-            for (int k = -radius; k <= radius; ++k) {
-                const QRgb px = inLine[qBound(0, k, smallW - 1)];
-                r += qRed(px);
-                g += qGreen(px);
-                b += qBlue(px);
-            }
             for (int x = 0; x < smallW; ++x) {
+                int r = 0, g = 0, b = 0;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sx = qBound(0, x + k, smallW - 1);
+                    const QRgb px = inLine[sx];
+                    r += qRed(px);
+                    g += qGreen(px);
+                    b += qBlue(px);
+                }
                 outLine[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
-                const QRgb removePx = inLine[qBound(0, x - radius, smallW - 1)];
-                const QRgb addPx = inLine[qBound(0, x + radius + 1, smallW - 1)];
-                r += qRed(addPx) - qRed(removePx);
-                g += qGreen(addPx) - qGreen(removePx);
-                b += qBlue(addPx) - qBlue(removePx);
             }
         }
-        // Vertical sliding-window pass
-        for (int x = 0; x < smallW; ++x) {
-            int r = 0, g = 0, b = 0;
-            for (int k = -radius; k <= radius; ++k) {
-                const QRgb px = reinterpret_cast<const QRgb*>(tmp.constScanLine(qBound(0, k, smallH - 1)))[x];
-                r += qRed(px);
-                g += qGreen(px);
-                b += qBlue(px);
-            }
-            for (int y = 0; y < smallH; ++y) {
-                reinterpret_cast<QRgb*>(img.scanLine(y))[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
-                const QRgb removePx = reinterpret_cast<const QRgb*>(tmp.constScanLine(qBound(0, y - radius, smallH - 1)))[x];
-                const QRgb addPx = reinterpret_cast<const QRgb*>(tmp.constScanLine(qBound(0, y + radius + 1, smallH - 1)))[x];
-                r += qRed(addPx) - qRed(removePx);
-                g += qGreen(addPx) - qGreen(removePx);
-                b += qBlue(addPx) - qBlue(removePx);
+        // Vertical pass
+        for (int y = 0; y < smallH; ++y) {
+            QRgb* outLine = reinterpret_cast<QRgb*>(img.scanLine(y));
+            for (int x = 0; x < smallW; ++x) {
+                int r = 0, g = 0, b = 0;
+                for (int k = -radius; k <= radius; ++k) {
+                    const int sy = qBound(0, y + k, smallH - 1);
+                    const QRgb px = reinterpret_cast<const QRgb*>(tmp.constScanLine(sy))[x];
+                    r += qRed(px);
+                    g += qGreen(px);
+                    b += qBlue(px);
+                }
+                outLine[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
             }
         }
     }
 
-    return img;
+    return img.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+}
+
+QColor blendColor(const QColor& a, const QColor& b, qreal t)
+{
+    const qreal k = qBound<qreal>(0.0, t, 1.0);
+    return QColor(qRound(a.red() + (b.red() - a.red()) * k),
+                  qRound(a.green() + (b.green() - a.green()) * k),
+                  qRound(a.blue() + (b.blue() - a.blue()) * k),
+                  qRound(a.alpha() + (b.alpha() - a.alpha()) * k));
+}
+
+bool isAccentToolButton(const QToolButton* btn)
+{
+    if (!btn) {
+        return false;
+    }
+    const QString name = btn->objectName();
+    return name == QLatin1String("addInstanceButton") || name == QLatin1String("launchButton");
+}
+
+qreal dropletRadiusForButton(const QWidget* dock, const QToolButton* btn)
+{
+    if (!btn) {
+        return 10.0;
+    }
+    const QString name = btn->objectName();
+    if (name == QLatin1String("changeIconButton")) {
+        return 14.0;
+    }
+    if (name == QLatin1String("launchButton")) {
+        return 11.0;
+    }
+    if (dock && dock->objectName() == QLatin1String("newsToolBar")) {
+        return 8.0;
+    }
+    return 10.0;
+}
+
+QRectF interpolateLiquidRect(const QRectF& startRect,
+                             const QRectF& targetRect,
+                             qreal progress,
+                             const QRectF& safeBounds,
+                             bool verticalAxis,
+                             qreal overshoot)
+{
+    if (targetRect.isEmpty()) {
+        return {};
+    }
+    if (progress >= 0.999 || startRect.isEmpty()) {
+        return targetRect;
+    }
+
+    const qreal t = qBound<qreal>(0.0, progress, 1.0);
+    QEasingCurve posCurve(QEasingCurve::OutBack);
+    posCurve.setOvershoot(overshoot);
+    static const QEasingCurve sizeCurve(QEasingCurve::OutCubic);
+
+    const qreal tp = posCurve.valueForProgress(t);
+    const qreal ts = sizeCurve.valueForProgress(t);
+
+    const QPointF c0 = startRect.center();
+    const QPointF c1 = targetRect.center();
+    const qreal cx = c0.x() + (c1.x() - c0.x()) * tp;
+    const qreal cy = c0.y() + (c1.y() - c0.y()) * tp;
+
+    qreal w = startRect.width() + (targetRect.width() - startRect.width()) * ts;
+    qreal h = startRect.height() + (targetRect.height() - startRect.height()) * ts;
+
+    const qreal dist = verticalAxis ? qAbs(c1.y() - c0.y()) : qAbs(c1.x() - c0.x());
+    const qreal stretch = std::sin(t * kLiquidPi) * qMin<qreal>(6.0, dist * 0.065);
+    if (verticalAxis) {
+        h += stretch;
+        w = qMax<qreal>(12.0, w - stretch * 0.14);
+    } else {
+        w += stretch;
+        h = qMax<qreal>(12.0, h - stretch * 0.14);
+    }
+
+    QRectF r(cx - w * 0.5, cy - h * 0.5, w, h);
+    if (safeBounds.isValid()) {
+        if (r.left() < safeBounds.left()) {
+            r.setLeft(safeBounds.left());
+        }
+        if (r.right() > safeBounds.right()) {
+            r.setRight(safeBounds.right());
+        }
+        if (r.top() < safeBounds.top()) {
+            r.setTop(safeBounds.top());
+        }
+        if (r.bottom() > safeBounds.bottom()) {
+            r.setBottom(safeBounds.bottom());
+        }
+    }
+    if (r.width() < 4.0 || r.height() < 4.0) {
+        return targetRect;
+    }
+    return r;
+}
+
+struct DockLiquidPaintParams {
+    QPointF cursorPos;
+    qreal hoverAlpha = 0.0;
+    QRectF dropletRect;
+    qreal dropletRadius = 10.0;
+    qreal dropletAlpha = 0.0;
+    qreal accentMix = 0.0;
+};
+
+void paintLiquidGlassDroplet(QPainter* painter,
+                             const QRectF& panelRect,
+                             const DockLiquidPaintParams& fx)
+{
+    if (fx.dropletAlpha <= 0.01 || fx.dropletRect.width() < 4.0 || fx.dropletRect.height() < 4.0) {
+        return;
+    }
+
+    const qreal alpha = qBound<qreal>(0.0, fx.dropletAlpha, 1.0);
+    const qreal accent = qBound<qreal>(0.0, fx.accentMix, 1.0);
+
+    // Gently expand around emerald primary buttons for a luminous refractive halo,
+    // strictly clamped inside the dock panel bounds so nothing ever clips.
+    QRectF drawRect = fx.dropletRect;
+    if (accent > 0.01) {
+        const qreal pad = 2.0 * accent;
+        drawRect = drawRect.adjusted(-pad, -pad, pad, pad);
+        const QRectF safeBounds = panelRect.adjusted(1.5, 1.5, -1.5, -1.5);
+        if (safeBounds.isValid()) {
+            drawRect = drawRect.intersected(safeBounds);
+        }
+    }
+    if (drawRect.width() < 4.0 || drawRect.height() < 4.0) {
+        return;
+    }
+
+    const qreal r = qMin(fx.dropletRadius + 1.0 * accent, qMin(drawRect.width(), drawRect.height()) * 0.5);
+
+    painter->save();
+    QPainterPath dropPath;
+    dropPath.addRoundedRect(drawRect, r, r);
+    painter->setClipPath(dropPath, Qt::IntersectClip);
+
+    // 1. Liquid glass body gradient (cross-fades smoothly between crystal frost and emerald halo)
+    QLinearGradient fillGrad(drawRect.topLeft(), drawRect.bottomLeft());
+    const QColor topCol = blendColor(QColor(255, 255, 255, qRound(52 * alpha)),
+                                     QColor(115, 255, 185, qRound(76 * alpha)), accent);
+    const QColor midCol = blendColor(QColor(185, 255, 228, qRound(22 * alpha)),
+                                     QColor(46, 208, 128, qRound(56 * alpha)), accent);
+    const QColor botCol = blendColor(QColor(110, 248, 185, qRound(34 * alpha)),
+                                     QColor(32, 178, 108, qRound(68 * alpha)), accent);
+    fillGrad.setColorAt(0.0, topCol);
+    fillGrad.setColorAt(0.48, midCol);
+    fillGrad.setColorAt(1.0, botCol);
+    painter->fillRect(drawRect, fillGrad);
+
+    // 2. Cursor-tracked internal specular lens glint inside the droplet
+    const qreal glintRadius = qMax<qreal>(36.0, qMax(drawRect.width(), drawRect.height()) * 0.72);
+    QRadialGradient lensGlint(fx.cursorPos, glintRadius);
+    lensGlint.setColorAt(0.0, QColor(255, 255, 255, qRound(66 * alpha)));
+    lensGlint.setColorAt(0.55, QColor(175, 255, 224, qRound(22 * alpha)));
+    lensGlint.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(drawRect, lensGlint);
+
+    // 3. Upper curved glass meniscus sheen
+    const qreal sheenH = qMin(drawRect.height() * 0.48, 20.0);
+    QLinearGradient topSheen(drawRect.topLeft(), QPointF(drawRect.left(), drawRect.top() + sheenH));
+    topSheen.setColorAt(0.0, QColor(255, 255, 255, qRound(62 * alpha)));
+    topSheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(QRectF(drawRect.left(), drawRect.top(), drawRect.width(), sheenH), topSheen);
+
+    painter->restore();
+
+    // 4. Crisp directional specular liquid rim around the droplet
+    painter->save();
+    QLinearGradient rimGrad(drawRect.topLeft(), drawRect.bottomRight());
+    rimGrad.setColorAt(0.0, blendColor(QColor(255, 255, 255, qRound(195 * alpha)),
+                                       QColor(235, 255, 244, qRound(215 * alpha)), accent));
+    rimGrad.setColorAt(0.5, blendColor(QColor(150, 255, 212, qRound(110 * alpha)),
+                                       QColor(110, 248, 180, qRound(165 * alpha)), accent));
+    rimGrad.setColorAt(1.0, blendColor(QColor(215, 255, 238, qRound(148 * alpha)),
+                                       QColor(185, 255, 222, qRound(185 * alpha)), accent));
+    painter->setBrush(Qt::NoBrush);
+    painter->setPen(QPen(QBrush(rimGrad), 1.1));
+    painter->drawRoundedRect(drawRect.adjusted(0.5, 0.5, -0.5, -0.5), r, r);
+    painter->restore();
 }
 
 void paintGlassDockPanel(QPainter* painter,
@@ -235,7 +431,8 @@ void paintGlassDockPanel(QPainter* painter,
                          bool canSampleBg,
                          const QRectF& panelRect,
                          qreal radius,
-                         bool isStatusBar)
+                         bool isStatusBar,
+                         const DockLiquidPaintParams& fx)
 {
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
@@ -254,65 +451,123 @@ void paintGlassDockPanel(QPainter* painter,
         painter->drawPixmap(panelRect, blurredBg, srcRect);
     }
 
-    // 2. Dark frosted liquid glass tint
+    // 2. Liquid frosted dark-glass tint gradient
     QLinearGradient tint(panelRect.topLeft(), panelRect.bottomLeft());
     if (isStatusBar) {
-        tint.setColorAt(0.0, QColor(8, 15, 22, 168));
-        tint.setColorAt(1.0, QColor(6, 11, 18, 195));
+        tint.setColorAt(0.0, QColor(10, 19, 28, 162));
+        tint.setColorAt(1.0, QColor(6, 12, 19, 192));
     } else {
-        tint.setColorAt(0.0, QColor(14, 24, 34, 134));
-        tint.setColorAt(0.55, QColor(10, 18, 26, 154));
-        tint.setColorAt(1.0, QColor(7, 13, 20, 174));
+        tint.setColorAt(0.0, QColor(18, 32, 44, 128));
+        tint.setColorAt(0.48, QColor(10, 19, 28, 152));
+        tint.setColorAt(1.0, QColor(8, 16, 24, 174));
     }
     painter->fillRect(panelRect, tint);
 
-    // 3. Soft liquid glass top specular sheen
+    // 3. Soft curved upper glass meniscus sheen + subtle bottom aurora bounce
     if (!isStatusBar) {
-        const qreal sheenH = qMin(panelRect.height() * 0.42, 54.0);
+        const qreal sheenH = qMin(panelRect.height() * 0.42, 52.0);
         QLinearGradient sheen(panelRect.topLeft(), QPointF(panelRect.left(), panelRect.top() + sheenH));
-        sheen.setColorAt(0.0, QColor(255, 255, 255, 32));
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 38));
+        sheen.setColorAt(0.45, QColor(220, 255, 242, 12));
         sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
-        painter->fillRect(panelRect, sheen);
+        painter->fillRect(QRectF(panelRect.left(), panelRect.top(), panelRect.width(), sheenH), sheen);
+
+        const qreal bounceH = qMin<qreal>(14.0, panelRect.height() * 0.25);
+        QLinearGradient bounce(QPointF(panelRect.left(), panelRect.bottom() - bounceH), panelRect.bottomLeft());
+        bounce.setColorAt(0.0, QColor(110, 248, 180, 0));
+        bounce.setColorAt(1.0, QColor(110, 248, 180, 18));
+        painter->fillRect(QRectF(panelRect.left(), panelRect.bottom() - bounceH, panelRect.width(), bounceH), bounce);
+    }
+
+    // 4. Interactive cursor caustic light gliding across the frosted glass surface
+    const qreal causticRadius = isStatusBar ? kStatusCausticRadius : kDockCausticRadius;
+    if (fx.hoverAlpha > 0.01) {
+        const qreal ha = qBound<qreal>(0.0, fx.hoverAlpha, 1.0);
+        QRadialGradient caustic(fx.cursorPos, causticRadius);
+        caustic.setColorAt(0.0, QColor(225, 255, 244, qRound((isStatusBar ? 34 : 44) * ha)));
+        caustic.setColorAt(0.38, QColor(115, 248, 190, qRound((isStatusBar ? 14 : 20) * ha)));
+        caustic.setColorAt(1.0, QColor(115, 248, 190, 0));
+        painter->fillRect(panelRect, caustic);
+    }
+
+    // 5. Gliding Liquid Glass Droplet behind the hovered button (clipped cleanly inside panelRect)
+    if (!isStatusBar && fx.dropletAlpha > 0.01) {
+        paintLiquidGlassDroplet(painter, panelRect, fx);
     }
 
     painter->setClipping(false);
 
-    // 4. Diagonal refractive glass rim border
+    // 6. Dual-pass directional liquid glass rim + cursor-reactive edge light catch
     if (isStatusBar) {
-        painter->setPen(QPen(QColor(175, 255, 220, 44), 1.0));
+        painter->setPen(QPen(QColor(175, 255, 220, 48), 1.0));
         painter->drawLine(panelRect.topLeft(), panelRect.topRight());
+        if (fx.hoverAlpha > 0.01) {
+            const qreal ha = qBound<qreal>(0.0, fx.hoverAlpha, 1.0);
+            QRadialGradient edgeGlow(fx.cursorPos, causticRadius);
+            edgeGlow.setColorAt(0.0, QColor(255, 255, 255, qRound(190 * ha)));
+            edgeGlow.setColorAt(0.5, QColor(150, 255, 215, qRound(88 * ha)));
+            edgeGlow.setColorAt(1.0, QColor(255, 255, 255, 0));
+            painter->setPen(QPen(QBrush(edgeGlow), 1.25));
+            painter->drawLine(panelRect.topLeft(), panelRect.topRight());
+        }
     } else {
         painter->setBrush(Qt::NoBrush);
-        QLinearGradient rim(panelRect.topLeft(), panelRect.bottomRight());
-        rim.setColorAt(0.0, QColor(255, 255, 255, 138));
-        rim.setColorAt(0.38, QColor(180, 255, 225, 48));
-        rim.setColorAt(1.0, QColor(140, 215, 255, 112));
-        painter->setPen(QPen(rim, 1.2));
+
+        // Outer directional refractive rim (bright top-left light catch -> emerald mid -> soft bounce)
+        QLinearGradient outerRim(panelRect.topLeft(), panelRect.bottomRight());
+        outerRim.setColorAt(0.0, QColor(235, 255, 248, 132));
+        outerRim.setColorAt(0.45, QColor(150, 255, 212, 54));
+        outerRim.setColorAt(1.0, QColor(200, 255, 232, 86));
+        painter->setPen(QPen(QBrush(outerRim), 1.15));
         painter->drawRoundedRect(panelRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
 
-        painter->setPen(QPen(QColor(255, 255, 255, 26), 1.0));
-        painter->drawRoundedRect(panelRect.adjusted(1.5, 1.5, -1.5, -1.5), qMax(1.0, radius - 1.0), qMax(1.0, radius - 1.0));
+        // Inner specular glass bevel line
+        QLinearGradient innerRim(panelRect.topLeft(), panelRect.bottomLeft());
+        innerRim.setColorAt(0.0, QColor(255, 255, 255, 52));
+        innerRim.setColorAt(0.5, QColor(255, 255, 255, 14));
+        innerRim.setColorAt(1.0, QColor(185, 255, 225, 20));
+        painter->setPen(QPen(QBrush(innerRim), 1.0));
+        painter->drawRoundedRect(panelRect.adjusted(1.5, 1.5, -1.5, -1.5),
+                                 qMax(1.0, radius - 1.0), qMax(1.0, radius - 1.0));
+
+        // Cursor-reactive refractive rim light catch
+        if (fx.hoverAlpha > 0.01) {
+            const qreal ha = qBound<qreal>(0.0, fx.hoverAlpha, 1.0);
+            QRadialGradient rimCatch(fx.cursorPos, causticRadius * 0.96);
+            rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(215 * ha)));
+            rimCatch.setColorAt(0.45, QColor(155, 255, 218, qRound(105 * ha)));
+            rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+            painter->setPen(QPen(QBrush(rimCatch), 1.35));
+            painter->drawRoundedRect(panelRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+        }
     }
 
     painter->restore();
 }
 
-void paintGlassMenuBackdrop(QPainter* painter, QMenu* menu, QMainWindow* mainWin, const QPixmap& blurredBg)
+void paintGlassMenuPanel(QPainter* painter,
+                         QMenu* menu,
+                         QMainWindow* mainWin,
+                         const QPixmap& blurredBg,
+                         const QPointF& cursorPos,
+                         qreal hoverAlpha,
+                         const QRectF& dropletRect,
+                         qreal dropletAlpha)
 {
-    const QRectF panelRect = QRectF(menu->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+    const QRectF panelRect = QRectF(menu->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
     if (panelRect.width() <= 4.0 || panelRect.height() <= 4.0) {
         return;
     }
 
-    constexpr qreal radius = 12.0;
+    constexpr qreal kMenuRadius = 12.0;
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, true);
 
     QPainterPath clipPath;
-    clipPath.addRoundedRect(panelRect, radius, radius);
+    clipPath.addRoundedRect(panelRect, kMenuRadius, kMenuRadius);
     painter->setClipPath(clipPath);
 
-    // 1. Aligned cached frosted wallpaper behind menu (zero realtime blur)
+    // 1. Pre-blurred aurora backdrop pixel-aligned over MainWindow when overlapping
     if (!blurredBg.isNull() && mainWin && mainWin->isVisible() && blurredBg.size() == mainWin->size()) {
         const QPoint offset = menu->mapToGlobal(QPoint(0, 0)) - mainWin->mapToGlobal(QPoint(0, 0));
         const QRect winInMenu = mainWin->rect().translated(-offset);
@@ -322,31 +577,243 @@ void paintGlassMenuBackdrop(QPainter* painter, QMenu* menu, QMainWindow* mainWin
         }
     }
 
-    // 2. Deep dark frosted glass tint for crisp menu readability
+    // 2. Deep liquid-glass tint tuned for crisp dropdown text contrast
     QLinearGradient tint(panelRect.topLeft(), panelRect.bottomLeft());
-    tint.setColorAt(0.0, QColor(12, 22, 31, 222));
-    tint.setColorAt(0.6, QColor(9, 17, 25, 232));
-    tint.setColorAt(1.0, QColor(7, 13, 20, 240));
+    tint.setColorAt(0.0, QColor(15, 28, 39, 216));
+    tint.setColorAt(0.5, QColor(10, 19, 28, 228));
+    tint.setColorAt(1.0, QColor(8, 15, 23, 238));
     painter->fillRect(panelRect, tint);
 
-    // 3. Soft glass top sheen
-    const qreal sheenH = qMin(panelRect.height() * 0.35, 36.0);
+    // 3. Soft curved upper meniscus highlight + subtle lower aurora bounce
+    const qreal sheenH = qMin(panelRect.height() * 0.36, 46.0);
     QLinearGradient sheen(panelRect.topLeft(), QPointF(panelRect.left(), panelRect.top() + sheenH));
-    sheen.setColorAt(0.0, QColor(255, 255, 255, 26));
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 36));
+    sheen.setColorAt(0.45, QColor(220, 255, 242, 10));
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
     painter->fillRect(QRectF(panelRect.left(), panelRect.top(), panelRect.width(), sheenH), sheen);
 
+    const qreal bounceH = qMin<qreal>(16.0, panelRect.height() * 0.18);
+    QLinearGradient bounce(QPointF(panelRect.left(), panelRect.bottom() - bounceH), panelRect.bottomLeft());
+    bounce.setColorAt(0.0, QColor(110, 248, 180, 0));
+    bounce.setColorAt(1.0, QColor(110, 248, 180, 18));
+    painter->fillRect(QRectF(panelRect.left(), panelRect.bottom() - bounceH, panelRect.width(), bounceH), bounce);
+
+    // 4. Cursor caustic light gliding across the menu glass
+    const qreal ha = qBound<qreal>(0.0, hoverAlpha, 1.0);
+    if (ha > 0.01) {
+        QRadialGradient caustic(cursorPos, kMenuCausticRadius);
+        caustic.setColorAt(0.0, QColor(225, 255, 244, qRound(42 * ha)));
+        caustic.setColorAt(0.42, QColor(115, 248, 190, qRound(18 * ha)));
+        caustic.setColorAt(1.0, QColor(115, 248, 190, 0));
+        painter->fillRect(panelRect, caustic);
+    }
+
+    // 5. Gliding Liquid Glass Droplet behind the hovered / active menu action
+    const qreal da = qBound<qreal>(0.0, dropletAlpha, 1.0);
+    if (da > 0.01 && dropletRect.width() > 4.0 && dropletRect.height() > 4.0) {
+        const QRectF safeBounds = panelRect.adjusted(2.5, 2.5, -2.5, -2.5);
+        const QRectF drawRect = safeBounds.isValid() ? dropletRect.intersected(safeBounds) : dropletRect;
+        if (drawRect.width() > 4.0 && drawRect.height() > 4.0) {
+            const qreal dr = qMin<qreal>(7.5, qMin(drawRect.width(), drawRect.height()) * 0.5);
+
+            painter->save();
+            QPainterPath dropPath;
+            dropPath.addRoundedRect(drawRect, dr, dr);
+            painter->setClipPath(dropPath, Qt::IntersectClip);
+
+            QLinearGradient fillGrad(drawRect.topLeft(), drawRect.bottomRight());
+            fillGrad.setColorAt(0.0, QColor(46, 206, 126, qRound(142 * da)));
+            fillGrad.setColorAt(0.55, QColor(32, 178, 110, qRound(108 * da)));
+            fillGrad.setColorAt(1.0, QColor(24, 148, 96, qRound(94 * da)));
+            painter->fillRect(drawRect, fillGrad);
+
+            const qreal glintR = qMax<qreal>(44.0, drawRect.width() * 0.52);
+            QRadialGradient glint(cursorPos, glintR);
+            glint.setColorAt(0.0, QColor(255, 255, 255, qRound(64 * da)));
+            glint.setColorAt(0.5, QColor(175, 255, 224, qRound(22 * da)));
+            glint.setColorAt(1.0, QColor(255, 255, 255, 0));
+            painter->fillRect(drawRect, glint);
+
+            const qreal topH = qMin(drawRect.height() * 0.45, 14.0);
+            QLinearGradient topSheen(drawRect.topLeft(), QPointF(drawRect.left(), drawRect.top() + topH));
+            topSheen.setColorAt(0.0, QColor(255, 255, 255, qRound(56 * da)));
+            topSheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+            painter->fillRect(QRectF(drawRect.left(), drawRect.top(), drawRect.width(), topH), topSheen);
+            painter->restore();
+
+            painter->save();
+            QLinearGradient rimGrad(drawRect.topLeft(), drawRect.bottomRight());
+            rimGrad.setColorAt(0.0, QColor(235, 255, 246, qRound(190 * da)));
+            rimGrad.setColorAt(0.5, QColor(120, 250, 188, qRound(145 * da)));
+            rimGrad.setColorAt(1.0, QColor(195, 255, 228, qRound(155 * da)));
+            painter->setBrush(Qt::NoBrush);
+            painter->setPen(QPen(QBrush(rimGrad), 1.05));
+            painter->drawRoundedRect(drawRect.adjusted(0.5, 0.5, -0.5, -0.5), dr, dr);
+            painter->restore();
+        }
+    }
+
     painter->setClipping(false);
 
-    // 4. Diagonal refractive glass rim
-    QLinearGradient rim(panelRect.topLeft(), panelRect.bottomRight());
-    rim.setColorAt(0.0, QColor(255, 255, 255, 132));
-    rim.setColorAt(0.42, QColor(175, 255, 220, 62));
-    rim.setColorAt(1.0, QColor(140, 215, 255, 108));
+    // 6. Dual-pass directional liquid glass rim + cursor-reactive rim catch
     painter->setBrush(Qt::NoBrush);
-    painter->setPen(QPen(rim, 1.15));
-    painter->drawRoundedRect(panelRect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius);
+    QLinearGradient outerRim(panelRect.topLeft(), panelRect.bottomRight());
+    outerRim.setColorAt(0.0, QColor(235, 255, 248, 136));
+    outerRim.setColorAt(0.45, QColor(150, 255, 212, 62));
+    outerRim.setColorAt(1.0, QColor(200, 255, 232, 92));
+    painter->setPen(QPen(QBrush(outerRim), 1.15));
+    painter->drawRoundedRect(panelRect, kMenuRadius, kMenuRadius);
 
+    QLinearGradient innerRim(panelRect.topLeft(), panelRect.bottomLeft());
+    innerRim.setColorAt(0.0, QColor(255, 255, 255, 48));
+    innerRim.setColorAt(0.5, QColor(255, 255, 255, 12));
+    innerRim.setColorAt(1.0, QColor(185, 255, 225, 20));
+    painter->setPen(QPen(QBrush(innerRim), 1.0));
+    painter->drawRoundedRect(panelRect.adjusted(1.0, 1.0, -1.0, -1.0), kMenuRadius - 1.0, kMenuRadius - 1.0);
+
+    if (ha > 0.01) {
+        QRadialGradient rimCatch(cursorPos, kMenuCausticRadius * 0.95);
+        rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(215 * ha)));
+        rimCatch.setColorAt(0.48, QColor(155, 255, 218, qRound(105 * ha)));
+        rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+        painter->setPen(QPen(QBrush(rimCatch), 1.35));
+        painter->drawRoundedRect(panelRect, kMenuRadius, kMenuRadius);
+    }
+
+    painter->restore();
+}
+
+void paintLiquidLensOverlay(QPainter* painter,
+                            const QRectF& rect,
+                            qreal radius,
+                            const QPointF& cursorPos,
+                            qreal alpha,
+                            bool emeraldAccent,
+                            bool subtleSurface)
+{
+    const qreal a = qBound<qreal>(0.0, alpha, 1.0);
+    if (a <= 0.01 || rect.width() < 4.0 || rect.height() < 4.0) {
+        return;
+    }
+
+    const qreal ea = 1.0 - (1.0 - a) * (1.0 - a);  // Smooth OutQuad
+    const qreal r = qMin(radius, qMin(rect.width(), rect.height()) * 0.5);
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    QPainterPath clipPath;
+    clipPath.addRoundedRect(rect, r, r);
+    painter->setClipPath(clipPath);
+
+    // 1. Translucent cursor-tracked specular caustic lens glow
+    const qreal glintRadius = qBound<qreal>(34.0, qMax(rect.width(), rect.height()) * 0.68, 128.0);
+    QRadialGradient caustic(cursorPos, glintRadius);
+    if (subtleSurface) {
+        caustic.setColorAt(0.0, QColor(235, 255, 248, qRound(38 * ea)));
+        caustic.setColorAt(0.48, QColor(125, 252, 196, qRound(16 * ea)));
+        caustic.setColorAt(1.0, QColor(125, 252, 196, 0));
+    } else if (emeraldAccent) {
+        caustic.setColorAt(0.0, QColor(255, 255, 255, qRound(66 * ea)));
+        caustic.setColorAt(0.45, QColor(175, 255, 224, qRound(26 * ea)));
+        caustic.setColorAt(1.0, QColor(175, 255, 224, 0));
+    } else {
+        caustic.setColorAt(0.0, QColor(240, 255, 249, qRound(54 * ea)));
+        caustic.setColorAt(0.46, QColor(130, 252, 198, qRound(22 * ea)));
+        caustic.setColorAt(1.0, QColor(130, 252, 198, 0));
+    }
+    painter->fillRect(rect, caustic);
+
+    // 2. Curved upper liquid glass meniscus shimmer
+    const qreal sheenH = qMin(rect.height() * 0.46, 18.0);
+    QLinearGradient sheen(rect.topLeft(), QPointF(rect.left(), rect.top() + sheenH));
+    sheen.setColorAt(0.0, QColor(255, 255, 255, qRound((subtleSurface ? 32 : 46) * ea)));
+    sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(QRectF(rect.left(), rect.top(), rect.width(), sheenH), sheen);
+
+    painter->setClipping(false);
+
+    // 3. Soft directional rim + bright cursor-reactive specular edge light catch
+    painter->setBrush(Qt::NoBrush);
+    const QRectF rimRect = rect.adjusted(0.5, 0.5, -0.5, -0.5);
+    QLinearGradient baseRim(rimRect.topLeft(), rimRect.bottomRight());
+    if (emeraldAccent) {
+        baseRim.setColorAt(0.0, QColor(245, 255, 250, qRound(165 * ea)));
+        baseRim.setColorAt(0.5, QColor(130, 252, 196, qRound(105 * ea)));
+        baseRim.setColorAt(1.0, QColor(215, 255, 238, qRound(135 * ea)));
+    } else {
+        baseRim.setColorAt(0.0, QColor(235, 255, 248, qRound((subtleSurface ? 118 : 152) * ea)));
+        baseRim.setColorAt(0.5, QColor(140, 255, 208, qRound((subtleSurface ? 68 : 94) * ea)));
+        baseRim.setColorAt(1.0, QColor(205, 255, 235, qRound((subtleSurface ? 92 : 122) * ea)));
+    }
+    painter->setPen(QPen(QBrush(baseRim), 1.05));
+    painter->drawRoundedRect(rimRect, r, r);
+
+    QRadialGradient rimCatch(cursorPos, glintRadius * 0.92);
+    rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(225 * ea)));
+    rimCatch.setColorAt(0.46, QColor(160, 255, 220, qRound(115 * ea)));
+    rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->setPen(QPen(QBrush(rimCatch), 1.35));
+    painter->drawRoundedRect(rimRect, r, r);
+
+    painter->restore();
+}
+
+QRectF groupBoxFrameRect(QGroupBox* gb)
+{
+    if (!gb) {
+        return {};
+    }
+    QStyleOptionGroupBox opt;
+    opt.initFrom(gb);
+    opt.text = gb->title();
+    opt.lineWidth = 1;
+    opt.midLineWidth = 0;
+    opt.subControls = QStyle::SC_GroupBoxFrame;
+    if (!gb->title().isEmpty()) {
+        opt.subControls |= QStyle::SC_GroupBoxLabel;
+    }
+    if (gb->isCheckable()) {
+        opt.subControls |= QStyle::SC_GroupBoxCheckBox;
+    }
+    QRect frame = gb->style() ? gb->style()->subControlRect(QStyle::CC_GroupBox, &opt, QStyle::SC_GroupBoxFrame, gb)
+                              : gb->rect().adjusted(0, 10, 0, 0);
+    if (!frame.isValid() || frame.width() < 8 || frame.height() < 8) {
+        frame = gb->rect().adjusted(0, 10, 0, 0);
+    }
+    return QRectF(frame).adjusted(0.5, 0.5, -0.5, -0.5);
+}
+
+QRegion groupBoxBorderRegion(QGroupBox* gb)
+{
+    const QRect frame = groupBoxFrameRect(gb).toAlignedRect().adjusted(-2, -2, 2, 2);
+    if (frame.width() <= 10 || frame.height() <= 10) {
+        return QRegion(frame);
+    }
+    return QRegion(frame) - QRegion(frame.adjusted(5, 5, -5, -5));
+}
+
+void paintGroupBoxRimCatch(QPainter* painter, QGroupBox* gb, const QPointF& cursorPos, qreal alpha)
+{
+    const qreal a = qBound<qreal>(0.0, alpha, 1.0);
+    if (a <= 0.01) {
+        return;
+    }
+    const QRectF frameRect = groupBoxFrameRect(gb);
+    if (frameRect.width() < 8.0 || frameRect.height() < 8.0) {
+        return;
+    }
+    const qreal ea = 1.0 - (1.0 - a) * (1.0 - a);
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+    painter->setBrush(Qt::NoBrush);
+
+    QRadialGradient rimCatch(cursorPos, 128.0);
+    rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(185 * ea)));
+    rimCatch.setColorAt(0.45, QColor(145, 255, 212, qRound(92 * ea)));
+    rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->setPen(QPen(QBrush(rimCatch), 1.3));
+    painter->drawRoundedRect(frameRect, 13.0, 13.0);
     painter->restore();
 }
 
@@ -359,48 +826,49 @@ void paintGlassDialogBackdrop(QPainter* painter, QWidget* dialog, QMainWindow* m
 
     painter->save();
 
-    // 1. Pre-blurred aurora backdrop (single-pass blit when fully inside MainWindow to halve HD 4400 fill rate)
+    // 1. Pre-blurred aurora backdrop (fallback full-rect, then pixel-aligned slice over MainWindow)
     if (!blurredBg.isNull()) {
+        painter->drawPixmap(rect, blurredBg, blurredBg.rect());
         if (mainWin && mainWin->isVisible() && blurredBg.size() == mainWin->size()) {
             const QPoint offset = dialog->mapToGlobal(QPoint(0, 0)) - mainWin->mapToGlobal(QPoint(0, 0));
             const QRect winInDialog = mainWin->rect().translated(-offset);
             const QRect localOverlap = rect.intersected(winInDialog);
-            if (localOverlap == rect) {
-                painter->drawPixmap(rect, blurredBg, rect.translated(offset));
-            } else {
-                painter->drawPixmap(rect, blurredBg, blurredBg.rect());
-                if (!localOverlap.isEmpty()) {
-                    painter->drawPixmap(localOverlap, blurredBg, localOverlap.translated(offset));
-                }
+            if (!localOverlap.isEmpty()) {
+                painter->drawPixmap(localOverlap, blurredBg, localOverlap.translated(offset));
             }
-        } else {
-            painter->drawPixmap(rect, blurredBg, blurredBg.rect());
         }
     } else {
         painter->fillRect(rect, QColor(10, 18, 26));
     }
 
-    // 2. Frosted dark glass tint tuned for crisp text readability inside dialogs
+    // 2. Frosted dark liquid-glass tint tuned for crisp text readability inside dialogs
     QLinearGradient tint(rect.topLeft(), rect.bottomLeft());
-    tint.setColorAt(0.0, QColor(12, 22, 32, 166));
-    tint.setColorAt(0.55, QColor(9, 17, 25, 182));
-    tint.setColorAt(1.0, QColor(7, 13, 20, 196));
+    tint.setColorAt(0.0, QColor(15, 27, 38, 162));
+    tint.setColorAt(0.52, QColor(9, 17, 25, 182));
+    tint.setColorAt(1.0, QColor(7, 14, 21, 198));
     painter->fillRect(rect, tint);
 
-    // 3. Soft glass top specular sheen
-    const int sheenH = qMin(rect.height() / 3, 72);
+    // 3. Soft upper liquid glass meniscus sheen + gentle bottom aurora bounce
+    const int sheenH = qMin(rect.height() / 3, 76);
     QLinearGradient sheen(rect.topLeft(), QPoint(rect.left(), rect.top() + sheenH));
-    sheen.setColorAt(0.0, QColor(255, 255, 255, 26));
+    sheen.setColorAt(0.0, QColor(255, 255, 255, 32));
+    sheen.setColorAt(0.45, QColor(220, 255, 242, 10));
     sheen.setColorAt(1.0, QColor(255, 255, 255, 0));
     painter->fillRect(QRect(rect.left(), rect.top(), rect.width(), sheenH), sheen);
 
-    // 4. Diagonal refractive inner glass edge
-    QLinearGradient rim(rect.topLeft(), rect.bottomRight());
-    rim.setColorAt(0.0, QColor(255, 255, 255, 92));
-    rim.setColorAt(0.45, QColor(175, 255, 220, 48));
-    rim.setColorAt(1.0, QColor(140, 215, 255, 84));
+    const int bounceH = qMin(rect.height() / 6, 32);
+    QLinearGradient bounce(QPoint(rect.left(), rect.bottom() - bounceH), rect.bottomLeft());
+    bounce.setColorAt(0.0, QColor(110, 248, 180, 0));
+    bounce.setColorAt(1.0, QColor(110, 248, 180, 14));
+    painter->fillRect(QRect(rect.left(), rect.bottom() - bounceH, rect.width(), bounceH), bounce);
+
+    // 4. Directional specular glass edge frame
     painter->setBrush(Qt::NoBrush);
-    painter->setPen(QPen(rim, 1.0));
+    QLinearGradient edgeRim(rect.topLeft(), rect.bottomRight());
+    edgeRim.setColorAt(0.0, QColor(225, 255, 244, 108));
+    edgeRim.setColorAt(0.5, QColor(155, 255, 215, 48));
+    edgeRim.setColorAt(1.0, QColor(195, 255, 232, 74));
+    painter->setPen(QPen(QBrush(edgeRim), 1.0));
     painter->drawRect(rect.adjusted(0, 0, -1, -1));
 
     painter->restore();
@@ -434,6 +902,64 @@ void makeScrollAreaTransparent(QScrollArea* scrollArea)
     clearOpaqueWidgetBackground(scrollArea);
     clearOpaqueWidgetBackground(scrollArea->viewport());
     clearOpaqueWidgetBackground(scrollArea->widget());
+}
+
+const QString& menuGlassStyleSheet(bool scrollable)
+{
+    static const QString kMenuQss = QStringLiteral(R"(
+        QMenu {
+            background: transparent;
+            border: none;
+            padding: 6px;
+            color: #e8f5ee;
+        }
+        QMenu::item {
+            padding: 6px 24px 6px 12px;
+            border-radius: 7px;
+            background: transparent;
+            color: #e8f5ee;
+        }
+        QMenu::item:selected {
+            background: transparent;
+            color: #ffffff;
+        }
+        QMenu::item:disabled {
+            color: rgba(232, 245, 238, 95);
+        }
+        QMenu::separator {
+            height: 1px;
+            background-color: rgba(185, 255, 225, 36);
+            margin: 4px 8px;
+        }
+    )");
+    static const QString kScrollableMenuQss = QStringLiteral(R"(
+        QMenu {
+            menu-scrollable: 1;
+            background: transparent;
+            border: none;
+            padding: 6px;
+            color: #e8f5ee;
+        }
+        QMenu::item {
+            padding: 6px 24px 6px 12px;
+            border-radius: 7px;
+            background: transparent;
+            color: #e8f5ee;
+        }
+        QMenu::item:selected {
+            background: transparent;
+            color: #ffffff;
+        }
+        QMenu::item:disabled {
+            color: rgba(232, 245, 238, 95);
+        }
+        QMenu::separator {
+            height: 1px;
+            background-color: rgba(185, 255, 225, 36);
+            margin: 4px 8px;
+        }
+    )");
+    return scrollable ? kScrollableMenuQss : kMenuQss;
 }
 
 const QString& dialogGlassStyleSheet()
@@ -470,11 +996,13 @@ const QString& dialogGlassStyleSheet()
             border: none;
         }
 
-        /* Frosted glass section cards (matching Appearance page) */
+        /* Liquid frosted glass section cards (matching Appearance page) */
         QGroupBox {
-            background-color: rgba(10, 19, 28, 118);
-            border: 1px solid rgba(175, 255, 220, 44);
-            border-radius: 12px;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                stop:0 rgba(16, 30, 42, 118),
+                stop:1 rgba(9, 17, 26, 128));
+            border: 1px solid rgba(190, 255, 230, 56);
+            border-radius: 13px;
             margin-top: 20px;
             padding: 12px 10px 10px 10px;
             color: #e8f5ee;
@@ -486,16 +1014,16 @@ const QString& dialogGlassStyleSheet()
             left: 10px;
             top: 2px;
             padding: 0 4px;
-            color: #baf7dc;
+            color: #c2fae1;
             background: transparent;
         }
 
         /* Frosted glass sidebar lists, version tables, and trees */
         QListView, QListWidget, QTreeView, QTreeWidget, QTableView, QTableWidget {
-            background-color: rgba(8, 16, 24, 146);
-            alternate-background-color: rgba(255, 255, 255, 8);
-            border: 1px solid rgba(175, 255, 220, 48);
-            border-radius: 12px;
+            background-color: rgba(8, 16, 24, 144);
+            alternate-background-color: rgba(255, 255, 255, 10);
+            border: 1px solid rgba(185, 255, 228, 56);
+            border-radius: 13px;
             padding: 4px;
             color: #e8f5ee;
             outline: none;
@@ -515,16 +1043,16 @@ const QString& dialogGlassStyleSheet()
         QListView::item:hover, QListWidget::item:hover,
         QTreeView::item:hover, QTreeWidget::item:hover,
         QTableView::item:hover, QTableWidget::item:hover {
-            background-color: rgba(255, 255, 255, 8);
+            background-color: rgba(210, 255, 238, 12);
             color: #ffffff;
         }
         QListView::item:selected, QListWidget::item:selected,
         QTreeView::item:selected, QTreeWidget::item:selected,
         QTableView::item:selected, QTableWidget::item:selected {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 215),
-                stop:1 rgba(20, 138, 92, 215));
-            border: 1px solid rgba(165, 255, 212, 155);
+                stop:0 rgba(36, 186, 114, 218),
+                stop:1 rgba(20, 142, 95, 218));
+            border: 1px solid rgba(185, 255, 225, 170);
             color: #ffffff;
         }
         QHeaderView {
@@ -544,24 +1072,25 @@ const QString& dialogGlassStyleSheet()
             border: none;
         }
 
-        /* Glass text inputs, combos, and spin boxes with crisp visible arrows */
+        /* Glass text inputs, combos, and spin boxes */
         QLineEdit, QPlainTextEdit, QTextEdit, QTextBrowser,
         QComboBox, QSpinBox, QDoubleSpinBox {
-            background-color: rgba(8, 16, 24, 168);
-            border: 1px solid rgba(175, 255, 220, 52);
-            border-radius: 9px;
+            background-color: rgba(8, 16, 24, 164);
+            border: 1px solid rgba(185, 255, 228, 58);
+            border-radius: 10px;
             padding: 5px 10px;
             color: #eef9f3;
             selection-background-color: rgba(34, 178, 108, 190);
             selection-color: #ffffff;
         }
-        QSpinBox, QDoubleSpinBox {
-            padding-right: 22px;
+        QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {
+            background-color: rgba(11, 22, 32, 182);
+            border: 1px solid rgba(185, 255, 228, 92);
         }
         QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus,
         QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {
             background-color: rgba(10, 20, 30, 195);
-            border: 1px solid rgba(110, 248, 180, 195);
+            border: 1px solid rgba(125, 252, 192, 205);
         }
         QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
             background-color: rgba(8, 16, 24, 95);
@@ -572,83 +1101,42 @@ const QString& dialogGlassStyleSheet()
             subcontrol-origin: padding;
             subcontrol-position: top right;
             width: 24px;
-            border-left: 1px solid rgba(175, 255, 220, 34);
-            border-top-right-radius: 9px;
-            border-bottom-right-radius: 9px;
-            background-color: rgba(255, 255, 255, 10);
-        }
-        QComboBox::down-arrow {
-            width: 0px;
-            height: 0px;
-            border-left: 4px solid transparent;
-            border-right: 4px solid transparent;
-            border-top: 5px solid #baf7dc;
-        }
-        QComboBox::down-arrow:disabled {
-            border-top: 5px solid rgba(186, 247, 220, 70);
-        }
-        QSpinBox::up-button, QDoubleSpinBox::up-button {
-            subcontrol-origin: border;
-            subcontrol-position: top right;
-            width: 20px;
-            border-left: 1px solid rgba(175, 255, 220, 30);
-            border-bottom: 1px solid rgba(175, 255, 220, 24);
-            border-top-right-radius: 9px;
-            background-color: rgba(255, 255, 255, 10);
-        }
-        QSpinBox::down-button, QDoubleSpinBox::down-button {
-            subcontrol-origin: border;
-            subcontrol-position: bottom right;
-            width: 20px;
-            border-left: 1px solid rgba(175, 255, 220, 30);
-            border-bottom-right-radius: 9px;
-            background-color: rgba(255, 255, 255, 10);
-        }
-        QSpinBox::up-button:hover, QSpinBox::down-button:hover,
-        QDoubleSpinBox::up-button:hover, QDoubleSpinBox::down-button:hover {
-            background-color: rgba(175, 255, 220, 34);
-        }
-        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
-            width: 0px;
-            height: 0px;
-            border-left: 4px solid transparent;
-            border-right: 4px solid transparent;
-            border-bottom: 4px solid #baf7dc;
-        }
-        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
-            width: 0px;
-            height: 0px;
-            border-left: 4px solid transparent;
-            border-right: 4px solid transparent;
-            border-top: 4px solid #baf7dc;
+            border-left: 1px solid rgba(175, 255, 220, 36);
+            border-top-right-radius: 10px;
+            border-bottom-right-radius: 10px;
+            background-color: rgba(255, 255, 255, 12);
         }
         QComboBox QAbstractItemView {
             background-color: rgba(11, 20, 28, 246);
-            border: 1px solid rgba(175, 255, 220, 68);
-            border-radius: 10px;
+            border: 1px solid rgba(185, 255, 228, 82);
+            border-radius: 11px;
             padding: 4px;
             color: #e8f5ee;
             selection-background-color: rgba(34, 178, 108, 185);
             selection-color: #ffffff;
         }
 
-        /* Glass pill buttons & emerald primary OK/default buttons (LiquidButtonOverlay adds fluid sheen on hover) */
+        /* Liquid glass pill buttons & emerald primary OK/default buttons */
         QPushButton, QToolButton {
-            background-color: rgba(255, 255, 255, 16);
-            border: 1px solid rgba(175, 255, 220, 52);
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                stop:0 rgba(255, 255, 255, 26),
+                stop:1 rgba(255, 255, 255, 11));
+            border: 1px solid rgba(195, 255, 232, 62);
             border-radius: 10px;
             padding: 6px 14px;
             color: #e8f5ee;
             font-weight: 500;
         }
         QPushButton:hover, QToolButton:hover {
-            background-color: rgba(255, 255, 255, 22);
-            border: 1px solid rgba(175, 255, 220, 72);
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                stop:0 rgba(255, 255, 255, 36),
+                stop:1 rgba(130, 252, 198, 20));
+            border: 1px solid rgba(195, 255, 232, 92);
             color: #ffffff;
         }
         QPushButton:pressed, QToolButton:pressed, QToolButton:checked {
-            background-color: rgba(46, 204, 113, 72);
-            border: 1px solid rgba(110, 248, 180, 165);
+            background-color: rgba(46, 204, 113, 76);
+            border: 1px solid rgba(125, 252, 192, 180);
         }
         QPushButton:disabled, QToolButton:disabled {
             background-color: rgba(255, 255, 255, 8);
@@ -657,49 +1145,52 @@ const QString& dialogGlassStyleSheet()
         }
         QPushButton:default {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 222),
-                stop:1 rgba(20, 138, 92, 222));
-            border: 1px solid rgba(165, 255, 212, 155);
+                stop:0 rgba(38, 188, 115, 228),
+                stop:1 rgba(20, 142, 95, 228));
+            border: 1px solid rgba(185, 255, 224, 175);
             color: #ffffff;
             font-weight: 700;
         }
         QPushButton:default:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(44, 198, 122, 236),
-                stop:1 rgba(26, 156, 104, 236));
-            border: 1px solid rgba(205, 255, 232, 205);
+                stop:0 rgba(50, 208, 130, 242),
+                stop:1 rgba(26, 162, 108, 242));
+            border: 1px solid rgba(215, 255, 238, 205);
         }
 
         /* Glass tabs (light translucent pane so inner cards match Appearance brightness) */
         QTabWidget::pane {
             background-color: rgba(10, 19, 28, 30);
-            border: 1px solid rgba(175, 255, 220, 38);
+            border: 1px solid rgba(185, 255, 228, 46);
             border-radius: 14px;
             padding: 6px;
         }
         QTabBar::tab {
-            background-color: rgba(255, 255, 255, 12);
-            border: 1px solid rgba(175, 255, 220, 36);
-            border-radius: 9px;
+            background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                stop:0 rgba(255, 255, 255, 18),
+                stop:1 rgba(255, 255, 255, 9));
+            border: 1px solid rgba(185, 255, 228, 42);
+            border-radius: 10px;
             padding: 6px 14px;
             margin-right: 4px;
             margin-bottom: 4px;
-            color: rgba(232, 245, 238, 205);
+            color: rgba(232, 245, 238, 210);
         }
         QTabBar::tab:hover {
-            background-color: rgba(255, 255, 255, 16);
+            background-color: rgba(255, 255, 255, 18);
+            border: 1px solid rgba(195, 255, 232, 72);
             color: #ffffff;
         }
         QTabBar::tab:selected {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 210),
-                stop:1 rgba(20, 138, 92, 210));
-            border: 1px solid rgba(165, 255, 212, 155);
+                stop:0 rgba(36, 186, 114, 218),
+                stop:1 rgba(20, 142, 95, 218));
+            border: 1px solid rgba(185, 255, 224, 175);
             color: #ffffff;
             font-weight: 600;
         }
 
-        /* Emerald glass checkboxes & perfectly round radio buttons */
+        /* Emerald glass checkboxes & radio buttons */
         QCheckBox, QRadioButton {
             background: transparent;
             color: #e8f5ee;
@@ -713,29 +1204,26 @@ const QString& dialogGlassStyleSheet()
             height: 15px;
             border-radius: 4px;
             background-color: rgba(8, 16, 24, 175);
-            border: 1.5px solid rgba(175, 255, 220, 95);
+            border: 1.5px solid rgba(185, 255, 228, 105);
         }
         QCheckBox::indicator:hover {
-            border: 1.5px solid rgba(145, 255, 205, 185);
+            border: 1.5px solid rgba(165, 255, 218, 195);
         }
         QCheckBox::indicator:checked {
             background-color: #2ecc71;
             border: 2px solid #c6ffe3;
         }
         QRadioButton::indicator {
-            width: 12px;
-            height: 12px;
+            width: 15px;
+            height: 15px;
             border-radius: 8px;
             background-color: rgba(8, 16, 24, 175);
-            border: 2px solid rgba(175, 255, 220, 95);
+            border: 1.5px solid rgba(185, 255, 228, 105);
         }
         QRadioButton::indicator:hover {
-            border: 2px solid rgba(145, 255, 205, 185);
+            border: 1.5px solid rgba(165, 255, 218, 195);
         }
         QRadioButton::indicator:checked {
-            width: 10px;
-            height: 10px;
-            border-radius: 8px;
             background-color: #2ecc71;
             border: 3px solid #c6ffe3;
         }
@@ -744,15 +1232,15 @@ const QString& dialogGlassStyleSheet()
         QSlider::groove:horizontal {
             height: 6px;
             background-color: rgba(8, 16, 24, 175);
-            border: 1px solid rgba(175, 255, 220, 42);
+            border: 1px solid rgba(185, 255, 228, 46);
             border-radius: 3px;
         }
         QSlider::sub-page:horizontal {
-            background-color: rgba(46, 204, 113, 210);
+            background-color: rgba(46, 204, 113, 215);
             border-radius: 3px;
         }
         QSlider::handle:horizontal {
-            background-color: #c8ffe4;
+            background-color: #d6ffea;
             border: 1.5px solid #2ecc71;
             width: 14px;
             height: 14px;
@@ -761,7 +1249,7 @@ const QString& dialogGlassStyleSheet()
         }
         QProgressBar {
             background-color: rgba(8, 16, 24, 170);
-            border: 1px solid rgba(175, 255, 220, 48);
+            border: 1px solid rgba(185, 255, 228, 52);
             border-radius: 8px;
             text-align: center;
             color: #ffffff;
@@ -781,12 +1269,12 @@ const QString& dialogGlassStyleSheet()
             border-radius: 5px;
         }
         QScrollBar::handle:vertical {
-            background: rgba(165, 255, 212, 95);
+            background: rgba(175, 255, 222, 102);
             min-height: 28px;
             border-radius: 5px;
         }
         QScrollBar::handle:vertical:hover {
-            background: rgba(110, 248, 180, 170);
+            background: rgba(125, 252, 192, 180);
         }
         QScrollBar:horizontal {
             background: rgba(8, 16, 24, 100);
@@ -795,12 +1283,12 @@ const QString& dialogGlassStyleSheet()
             border-radius: 5px;
         }
         QScrollBar::handle:horizontal {
-            background: rgba(165, 255, 212, 95);
+            background: rgba(175, 255, 222, 102);
             min-width: 28px;
             border-radius: 5px;
         }
         QScrollBar::handle:horizontal:hover {
-            background: rgba(110, 248, 180, 170);
+            background: rgba(125, 252, 192, 180);
         }
         QScrollBar::add-line, QScrollBar::sub-line,
         QScrollBar::add-page, QScrollBar::sub-page {
@@ -809,17 +1297,17 @@ const QString& dialogGlassStyleSheet()
             height: 0px;
         }
 
-        /* Sub-window toolbars, liquid menus, and tooltips */
+        /* Sub-window toolbars, menus, and tooltips */
         QToolBar {
             background-color: rgba(10, 19, 28, 150);
-            border: 1px solid rgba(175, 255, 220, 42);
+            border: 1px solid rgba(185, 255, 228, 52);
             border-radius: 12px;
             padding: 4px;
             spacing: 4px;
         }
         QStatusBar {
             background-color: rgba(8, 15, 22, 175);
-            border-top: 1px solid rgba(175, 255, 220, 36);
+            border-top: 1px solid rgba(185, 255, 228, 42);
             color: #e8f5ee;
         }
         QMenu {
@@ -829,29 +1317,26 @@ const QString& dialogGlassStyleSheet()
             color: #e8f5ee;
         }
         QMenu::item {
-            background: transparent;
             padding: 6px 24px 6px 12px;
             border-radius: 7px;
-            color: #e6f4ec;
+            background: transparent;
+            color: #e8f5ee;
         }
         QMenu::item:selected {
             background: transparent;
             color: #ffffff;
         }
-        QMenu::item:disabled {
-            color: rgba(232, 245, 238, 100);
-        }
         QMenu::separator {
             height: 1px;
             background-color: rgba(185, 255, 225, 36);
-            margin: 5px 10px;
+            margin: 4px 8px;
         }
         QToolTip {
-            background-color: rgba(11, 20, 28, 244);
-            border: 1px solid rgba(145, 255, 205, 110);
-            border-radius: 8px;
-            padding: 5px 8px;
-            color: #e8f5ee;
+            background-color: rgba(12, 22, 31, 246);
+            border: 1px solid rgba(175, 255, 222, 128);
+            border-radius: 9px;
+            padding: 5px 9px;
+            color: #eef9f3;
         }
     )");
     return kQss;
@@ -867,16 +1352,168 @@ struct GlassDockConfig {
     int minContentHeight = 0;
 };
 
+struct DockLiquidState {
+    QPointer<QWidget> dock;
+    bool isStatusBar = false;
+
+    QPointF cursorPos;
+    QPointF lastPaintedCursorPos;
+    bool cursorInside = false;
+    qreal hoverAlpha = 0.0;
+    QVariantAnimation* hoverFadeAnim = nullptr;
+
+    QPointer<QToolButton> hoveredBtn;
+    QRectF dropStartRect;
+    QRectF dropTargetRect;
+    qreal dropStartRadius = 10.0;
+    qreal dropTargetRadius = 10.0;
+    qreal dropStartAccent = 0.0;
+    qreal dropTargetAccent = 0.0;
+    qreal dropProgress = 1.0;
+    qreal dropAlpha = 0.0;
+    QRectF lastPaintedDropRect;
+
+    QVariantAnimation* dropMoveAnim = nullptr;
+    QVariantAnimation* dropFadeAnim = nullptr;
+    QTimer* leaveGraceTimer = nullptr;
+};
+
+struct MenuLiquidState {
+    QPointer<QMenu> menu;
+    QPointF cursorPos;
+    bool cursorInside = false;
+    qreal hoverAlpha = 0.0;
+
+    QPointer<QAction> hoveredAction;
+    QRectF dropStartRect;
+    QRectF dropTargetRect;
+    QRectF lastPaintedDropRect;
+    qreal dropProgress = 1.0;
+    qreal dropAlpha = 0.0;
+};
+
+struct GlideLiquidState {
+    QPointer<QWidget> target;  // QTabBar or QAbstractItemView::viewport()
+    bool isVertical = false;
+    qreal cornerRadius = 9.0;
+
+    QPointF cursorPos;
+    bool cursorInside = false;
+    qreal hoverAlpha = 0.0;
+
+    int hoveredKey = -1;  // tab index or encoded row
+    QRectF dropStartRect;
+    QRectF dropTargetRect;
+    QRectF lastPaintedDropRect;
+    qreal dropProgress = 1.0;
+    qreal dropAlpha = 0.0;
+};
+
+struct WidgetLiquidState {
+    QPointer<QWidget> widget;
+    QPointF cursorPos;
+    bool hovered = false;
+    bool isGroupBox = false;
+    qreal hoverAlpha = 0.0;
+};
+
+struct ScopedPostPaintGuard {
+    QWidget*& slot;
+    QWidget* prev;
+    ScopedPostPaintGuard(QWidget*& s, QWidget* target) : slot(s), prev(s) { slot = target; }
+    ~ScopedPostPaintGuard() { slot = prev; }
+};
+
+QRectF computeAnimatedDropletRect(const DockLiquidState& st, const QRectF& panelRect, bool isVertical)
+{
+    if (st.dropTargetRect.isEmpty()) {
+        return {};
+    }
+    if (st.dropProgress >= 0.999 || st.dropStartRect.isEmpty()) {
+        return st.dropTargetRect;
+    }
+
+    const qreal t = qBound<qreal>(0.0, st.dropProgress, 1.0);
+
+    static const QEasingCurve posCurve = []() {
+        QEasingCurve c(QEasingCurve::OutBack);
+        c.setOvershoot(0.75);
+        return c;
+    }();
+    static const QEasingCurve sizeCurve(QEasingCurve::OutCubic);
+
+    const qreal tp = posCurve.valueForProgress(t);
+    const qreal ts = sizeCurve.valueForProgress(t);
+
+    const QPointF c0 = st.dropStartRect.center();
+    const QPointF c1 = st.dropTargetRect.center();
+    const qreal cx = c0.x() + (c1.x() - c0.x()) * tp;
+    const qreal cy = c0.y() + (c1.y() - c0.y()) * tp;
+
+    qreal w = st.dropStartRect.width() + (st.dropTargetRect.width() - st.dropStartRect.width()) * ts;
+    qreal h = st.dropStartRect.height() + (st.dropTargetRect.height() - st.dropStartRect.height()) * ts;
+
+    // Velocity-based liquid squash-and-stretch along the glide axis
+    const qreal dist = isVertical ? qAbs(c1.y() - c0.y()) : qAbs(c1.x() - c0.x());
+    const qreal stretch = std::sin(t * kLiquidPi) * qMin<qreal>(8.0, dist * 0.08);
+    if (isVertical) {
+        h += stretch;
+        w = qMax<qreal>(12.0, w - stretch * 0.18);
+    } else {
+        w += stretch;
+        h = qMax<qreal>(12.0, h - stretch * 0.18);
+    }
+
+    QRectF r(cx - w * 0.5, cy - h * 0.5, w, h);
+
+    // Clamp cleanly inside the dock glass panel so elastic overshoot never clips or bleeds
+    const QRectF bounds = panelRect.adjusted(2.0, 2.0, -2.0, -2.0);
+    if (bounds.isValid()) {
+        if (r.left() < bounds.left()) {
+            r.setLeft(bounds.left());
+        }
+        if (r.right() > bounds.right()) {
+            r.setRight(bounds.right());
+        }
+        if (r.top() < bounds.top()) {
+            r.setTop(bounds.top());
+        }
+        if (r.bottom() > bounds.bottom()) {
+            r.setBottom(bounds.bottom());
+        }
+    }
+    if (r.width() < 4.0 || r.height() < 4.0) {
+        return st.dropTargetRect;
+    }
+    return r;
+}
+
 class AuraGlassBackdrop : public QObject {
    public:
     explicit AuraGlassBackdrop(QMainWindow* window)
-        : QObject(window), m_window(window)
+        : QObject(window), m_window(window), m_sourceImage(QStringLiteral(":/background.png"))
     {
-        // Pre-compute the tiny downscaled frosted blur ONCE at startup (<0.3ms)
-        m_smallBlurred = makeSmallFrostedBlur(QImage(QStringLiteral(":/background.png")));
+        m_uiAnimTimer = new QTimer(this);
+        m_uiAnimTimer->setInterval(16);
+        connect(m_uiAnimTimer, &QTimer::timeout, this, &AuraGlassBackdrop::tickUiAnimations);
+
         if (qApp) {
             qApp->installEventFilter(this);
         }
+    }
+
+    ~AuraGlassBackdrop() override
+    {
+        if (m_uiAnimTimer) {
+            m_uiAnimTimer->stop();
+        }
+        for (DockLiquidState* st : m_liquidStates) {
+            delete st;
+        }
+        m_liquidStates.clear();
+        m_menuStates.clear();
+        m_glideStates.clear();
+        m_widgetStates.clear();
     }
 
     void registerDock(QWidget* widget, const GlassDockConfig& cfg)
@@ -885,54 +1522,76 @@ class AuraGlassBackdrop : public QObject {
             return;
         }
         widget->setAutoFillBackground(false);
+        widget->setAttribute(Qt::WA_Hover, true);
+        enableHoverOnChildButtons(widget);
         m_docks.insert(widget, cfg);
-        if (qobject_cast<QToolBar*>(widget) && !m_droplets.contains(widget)) {
-            m_droplets.insert(widget, new LiquidDroplet(widget));
-        }
+        ensureLiquidState(widget, cfg.isStatusBar);
         applyLayoutMargins(widget, cfg);
         scheduleLayoutFix(widget);
     }
 
-    void prepareMenu(QMenu* menu)
+    void prepareMenu(QWidget* popup)
     {
-        if (!menu) {
+        if (!popup) {
             return;
         }
-        if (!menu->property("auraPopupFixed").toBool() && !menu->isVisible()) {
-            menu->setProperty("auraPopupFixed", true);
-            menu->setWindowFlags(menu->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
-            menu->setAttribute(Qt::WA_TranslucentBackground, true);
-            menu->setAutoFillBackground(false);
+        if (!popup->property("auraPopupFixed").toBool() && !popup->isVisible()) {
+            popup->setProperty("auraPopupFixed", true);
+            popup->setWindowFlags(popup->windowFlags() | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint);
+            popup->setAttribute(Qt::WA_TranslucentBackground, true);
         }
-        if (!m_menuDroplets.contains(menu)) {
-            auto* droplet = new LiquidMenuDroplet(menu);
-            m_menuDroplets.insert(menu, droplet);
-            connect(menu, &QObject::destroyed, this, [this, menu]() { m_menuDroplets.remove(menu); });
+        if (auto* menu = qobject_cast<QMenu*>(popup)) {
+            if (!menu->property("auraMenuLiquidReady").toBool()) {
+                menu->setProperty("auraMenuLiquidReady", true);
+                menu->setAttribute(Qt::WA_Hover, true);
+                menu->setMouseTracking(true);
+                const bool scrollable = menu->styleSheet().contains(QLatin1String("menu-scrollable"));
+                menu->setStyleSheet(menuGlassStyleSheet(scrollable));
+                connect(menu, &QMenu::hovered, this, [this, menu](QAction* act) { handleMenuActionHovered(menu, act); });
+                connect(menu, &QObject::destroyed, this, [this, menu]() { m_menuStates.remove(menu); });
+            }
+        } else if (popup->inherits("QComboBoxPrivateContainer")) {
+            for (auto* iv : popup->findChildren<QAbstractItemView*>()) {
+                enableLiquidHoverOnItemView(iv);
+            }
         }
     }
 
    protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
-        // Fast O(1) rejection for non-widgets (timers, sockets, network jobs, actions, etc.)
-        if (!watched || !watched->isWidgetType()) {
+        const QEvent::Type et = event->type();
+
+        // O(1) post-paint re-entrancy pass-through
+        if (et == QEvent::Paint && m_postPaintTarget && watched == m_postPaintTarget) {
             return false;
         }
 
-        const QEvent::Type et = event->type();
-
-        // Fast filter: only inspect events we actually care about
+        // O(1) fast-reject for high-frequency Qt events (Timer, MetaCall, UpdateRequest, etc.)
         switch (et) {
             case QEvent::Paint:
+            case QEvent::HoverEnter:
+            case QEvent::HoverMove:
+            case QEvent::HoverLeave:
             case QEvent::Enter:
-            case QEvent::Polish:
-            case QEvent::Show:
+            case QEvent::Leave:
+            case QEvent::MouseMove:
             case QEvent::Resize:
             case QEvent::Move:
+            case QEvent::Show:
+            case QEvent::Hide:
+            case QEvent::Polish:
+            case QEvent::PolishRequest:
+            case QEvent::ChildPolished:
+            case QEvent::ChildAdded:
+            case QEvent::LayoutRequest:
             case QEvent::StyleChange:
             case QEvent::FontChange:
-            case QEvent::ChildPolished:
-            case QEvent::LayoutRequest:
+            case QEvent::ActionAdded:
+            case QEvent::ActionChanged:
+            case QEvent::ActionRemoved:
+            case QEvent::EnabledChange:
+            case QEvent::WindowDeactivate:
                 break;
             default:
                 return false;
@@ -943,6 +1602,7 @@ class AuraGlassBackdrop : public QObject {
                 ensureCache();
                 for (auto it = m_docks.cbegin(); it != m_docks.cend(); ++it) {
                     applyLayoutMargins(it.key(), it.value());
+                    scheduleLayoutFix(it.key());
                     it.key()->update();
                 }
                 if (m_window->centralWidget()) {
@@ -953,32 +1613,89 @@ class AuraGlassBackdrop : public QObject {
                         topWin->update();
                     }
                 }
+            } else if (et == QEvent::WindowDeactivate) {
+                for (auto it = m_liquidStates.cbegin(); it != m_liquidStates.cend(); ++it) {
+                    fadeOutDock(*it.value());
+                }
+                fadeOutAllAuxHover();
             }
             return false;
         }
 
-        auto* widget = static_cast<QWidget*>(watched);
+        auto* widget = qobject_cast<QWidget*>(watched);
+        if (!widget) {
+            return false;
+        }
 
-        // 0. All QMenu popups: frameless rounded frosted glass + gliding LiquidMenuDroplet
+        // 0. Strip opaque rectangular corners / drop shadow AND render live Liquid Glass on ALL QMenus & Combo popups
         if (auto* menu = qobject_cast<QMenu*>(widget)) {
-            if (et == QEvent::Polish || et == QEvent::Show) {
-                prepareMenu(menu);
-                ensureCache();
-            } else if (et == QEvent::Paint) {
-                if (!m_menuDroplets.contains(menu)) {
+            switch (et) {
+                case QEvent::Polish:
+                case QEvent::PolishRequest:
                     prepareMenu(menu);
+                    break;
+                case QEvent::Show:
+                    prepareMenu(menu);
+                    ensureCache();
+                    for (auto it = m_liquidStates.cbegin(); it != m_liquidStates.cend(); ++it) {
+                        fadeOutDock(*it.value());
+                    }
+                    fadeOutAllAuxHover();
+                    break;
+                case QEvent::Enter:
+                case QEvent::HoverEnter:
+                case QEvent::HoverMove:
+                case QEvent::MouseMove:
+                    handleMenuPointerMove(menu);
+                    break;
+                case QEvent::Leave:
+                case QEvent::HoverLeave:
+                    handleMenuLeave(menu);
+                    break;
+                case QEvent::Hide:
+                    m_menuStates.remove(menu);
+                    break;
+                case QEvent::Paint: {
+                    ensureCache();
+                    QPointF cursorPos;
+                    qreal hoverAlpha = 0.0;
+                    QRectF dropletRect;
+                    qreal dropletAlpha = 0.0;
+                    auto mit = m_menuStates.find(menu);
+                    if (mit != m_menuStates.end()) {
+                        MenuLiquidState& ms = mit.value();
+                        cursorPos = ms.cursorPos;
+                        hoverAlpha = ms.hoverAlpha;
+                        if (ms.dropAlpha > 0.01 && !ms.dropTargetRect.isEmpty()) {
+                            const QRectF safe = QRectF(menu->rect()).adjusted(3.0, 3.0, -3.0, -3.0);
+                            dropletRect = interpolateLiquidRect(ms.dropStartRect, ms.dropTargetRect, ms.dropProgress, safe, true, 0.55);
+                            dropletAlpha = ms.dropAlpha;
+                            ms.lastPaintedDropRect = dropletRect;
+                        }
+                    }
+                    QPainter painter(menu);
+                    paintGlassMenuPanel(&painter, menu, m_window, m_blurredBg, cursorPos, hoverAlpha, dropletRect, dropletAlpha);
+                    break;
                 }
-                ensureCache();
-                QPainter painter(menu);
-                paintGlassMenuBackdrop(&painter, menu, m_window, m_blurredBg);
-                if (auto droplet = m_menuDroplets.value(menu)) {
-                    droplet->paint(painter);
+                default:
+                    break;
+            }
+            return false;
+        }
+
+        if (widget->inherits("QComboBoxPrivateContainer")) {
+            if (et == QEvent::Polish || et == QEvent::PolishRequest || et == QEvent::Show) {
+                prepareMenu(widget);
+                if (et == QEvent::Show) {
+                    for (auto it = m_liquidStates.cbegin(); it != m_liquidStates.cend(); ++it) {
+                        fadeOutDock(*it.value());
+                    }
                 }
             }
             return false;
         }
 
-        // 1. Floating docks & status bar inside MainWindow
+        // 1. Floating docks & status bar inside MainWindow (100% preserved layout & gliding droplet)
         auto it = m_docks.constFind(widget);
         if (it != m_docks.cend()) {
             const GlassDockConfig& cfg = it.value();
@@ -987,25 +1704,49 @@ class AuraGlassBackdrop : public QObject {
                 case QEvent::StyleChange:
                 case QEvent::FontChange:
                 case QEvent::ChildPolished:
+                case QEvent::ActionAdded:
+                case QEvent::ActionChanged:
+                case QEvent::ActionRemoved:
                 case QEvent::Show:
+                    enableHoverOnChildButtons(widget);
                     applyLayoutMargins(widget, cfg);
                     scheduleLayoutFix(widget);
                     break;
                 case QEvent::LayoutRequest:
                 case QEvent::Resize:
                     applyLayoutMargins(widget, cfg);
+                    scheduleLayoutFix(widget);
+                    break;
+                case QEvent::Enter:
+                case QEvent::HoverEnter:
+                case QEvent::HoverMove:
+                case QEvent::MouseMove:
+                    handleDockPointerMove(widget, nullptr);
+                    break;
+                case QEvent::Leave:
+                case QEvent::HoverLeave:
+                    scheduleDockLeaveCheck(widget);
+                    break;
+                case QEvent::Hide:
+                case QEvent::EnabledChange:
+                    if (!widget->isVisible() || !widget->isEnabled()) {
+                        if (DockLiquidState* st = m_liquidStates.value(widget, nullptr)) {
+                            fadeOutDroplet(*st);
+                            if (!widget->isVisible()) {
+                                fadeOutDock(*st);
+                            }
+                        }
+                    }
                     break;
                 case QEvent::Paint: {
                     ensureCache();
-                    const QRectF panelRect = computePanelRect(widget, cfg);
+                    QRectF panelRect = computePanelRect(widget, cfg);
                     if (panelRect.width() > 2.0 && panelRect.height() > 2.0) {
                         QPainter painter(widget);
                         const bool docked = !widget->isWindow();
                         const QPoint offset = docked ? widget->mapTo(m_window, QPoint(0, 0)) : QPoint(0, 0);
-                        paintGlassDockPanel(&painter, m_blurredBg, offset, docked, panelRect, cfg.radius, cfg.isStatusBar);
-                        if (auto* droplet = m_droplets.value(widget, nullptr)) {
-                            droplet->paint(painter);
-                        }
+                        const DockLiquidPaintParams fx = buildPaintParams(widget, panelRect);
+                        paintGlassDockPanel(&painter, m_blurredBg, offset, docked, panelRect, cfg.radius, cfg.isStatusBar, fx);
                     }
                     break;
                 }
@@ -1015,7 +1756,58 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 2. Popup dialogs & secondary windows (Settings, New Instance, Edit Instance, etc.)
+        // 1b. Fast O(1) hover tracking & horizontal toolbar alignment guard for child widgets inside registered docks
+        if (QWidget* parentDock = findRegisteredDock(widget)) {
+            if (et == QEvent::Move || et == QEvent::Resize) {
+                if (!m_inHorizontalLayout) {
+                    if (auto* tb = qobject_cast<QToolBar*>(parentDock)) {
+                        if (tb->orientation() == Qt::Horizontal && !tb->isFloating()
+                            && widget->objectName() != QLatin1String("qt_toolbar_ext_button")) {
+                            scheduleLayoutFix(parentDock);
+                        }
+                    }
+                }
+            } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
+                scheduleDockLeaveCheck(parentDock);
+                if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
+                    handleWidgetHoverLeave(btn);
+                }
+            } else if (et == QEvent::EnabledChange) {
+                if (DockLiquidState* st = m_liquidStates.value(parentDock, nullptr)) {
+                    if (st->hoveredBtn && !st->hoveredBtn->isEnabled()) {
+                        st->hoveredBtn = nullptr;
+                        fadeOutDroplet(*st);
+                    }
+                }
+                if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn) && !btn->isEnabled()) {
+                    handleWidgetHoverLeave(btn);
+                }
+            } else if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                QToolButton* btn = findToolButtonInDock(widget, parentDock);
+                handleDockPointerMove(parentDock, btn);
+                if (btn && isAccentToolButton(btn) && btn->isEnabled()) {
+                    handleWidgetHoverMove(btn, false);
+                }
+            } else if (et == QEvent::Paint) {
+                if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
+                    auto wit = m_widgetStates.constFind(btn);
+                    if (wit != m_widgetStates.cend() && wit.value().hoverAlpha > 0.01) {
+                        const WidgetLiquidState st = wit.value();
+                        {
+                            ScopedPostPaintGuard guard(m_postPaintTarget, btn);
+                            QCoreApplication::sendEvent(btn, event);
+                        }
+                        QPainter painter(btn);
+                        const qreal r = (btn->objectName() == QLatin1String("launchButton")) ? 11.0 : 10.0;
+                        paintLiquidLensOverlay(&painter, QRectF(btn->rect()), r, st.cursorPos, st.hoverAlpha, true, false);
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        // 2. Popup dialogs & secondary windows (Settings, New Instance, Edit Instance, InstanceWindow, etc.)
         if (isGlassSubWindow(widget)) {
             switch (et) {
                 case QEvent::Polish:
@@ -1026,6 +1818,10 @@ class AuraGlassBackdrop : public QObject {
                 case QEvent::Move:
                 case QEvent::Resize:
                     widget->update();
+                    break;
+                case QEvent::WindowDeactivate:
+                case QEvent::Hide:
+                    fadeOutAllAuxHover();
                     break;
                 case QEvent::Paint: {
                     ensureCache();
@@ -1039,53 +1835,26 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 3. Lazily attach Liquid Glass hover effects to ALL buttons, tabs, and lists inside dialogs & combo popups
-        if (et == QEvent::Enter) {
-            if (!widget->property("auraLiquidAttached").toBool()) {
-                QWidget* topWin = widget->window();
-                const bool inGlassDialog = topWin && topWin->property("auraGlassApplied").toBool();
-                const bool inComboPopup = topWin && topWin->inherits("QComboBoxPrivateContainer");
-
-                if (inGlassDialog) {
-                    if (auto* btn = qobject_cast<QAbstractButton*>(widget)) {
-                        if ((qobject_cast<QPushButton*>(btn) != nullptr || qobject_cast<QToolButton*>(btn) != nullptr) &&
-                            btn->objectName() != QLatin1String("qt_toolbar_ext_button")) {
-                            btn->setProperty("auraLiquidAttached", true);
-                            auto* overlay = new LiquidButtonOverlay(btn);
-                            overlay->triggerEnter(static_cast<QEnterEvent*>(event)->position());
-                            return false;
-                        }
-                    } else if (auto* tabBar = qobject_cast<QTabBar*>(widget)) {
-                        tabBar->setProperty("auraLiquidAttached", true);
-                        auto* overlay = new LiquidTabBarOverlay(tabBar);
-                        overlay->trackAt(static_cast<QEnterEvent*>(event)->position());
-                        return false;
-                    }
-                }
-
-                if (inGlassDialog || inComboPopup) {
-                    if (auto* itemView = qobject_cast<QAbstractItemView*>(widget->parentWidget())) {
-                        if (itemView->viewport() == widget) {
-                            widget->setProperty("auraLiquidAttached", true);
-                            auto* overlay = new LiquidItemViewOverlay(itemView, false);
-                            overlay->trackAt(static_cast<QEnterEvent*>(event)->position());
-                            return false;
-                        }
-                    }
-                }
-            }
+        // 3. Inside glass dialogs, secondary windows, and combo dropdown popups:
+        //    keep scroll areas transparent AND drive smooth Liquid Glass hover across ALL controls!
+        QWidget* topWin = widget->window();
+        const bool inGlassSubWin = topWin && topWin != m_window && topWin->property("auraGlassApplied").toBool();
+        const bool inComboPopup = topWin && topWin->inherits("QComboBoxPrivateContainer");
+        if (!inGlassSubWin && !inComboPopup) {
             return false;
         }
 
-        // 4. Keep QScrollArea viewports, scrollAreaWidgetContents, and QTabWidget pages transparent inside glass dialogs
-        if (et == QEvent::Show || et == QEvent::Polish) {
-            QWidget* topWin = widget->window();
-            if (topWin && topWin->property("auraGlassApplied").toBool()) {
+        // 3a. Preserve Build #15 transparent scroll areas & tab pages + enable WA_Hover on newly added interactive children
+        if (et == QEvent::Show || et == QEvent::Polish || et == QEvent::ChildAdded) {
+            if (inGlassSubWin) {
                 if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
                     makeScrollAreaTransparent(scrollArea);
                 } else if (auto* tabWidget = qobject_cast<QTabWidget*>(widget)) {
                     for (int i = 0; i < tabWidget->count(); ++i) {
                         clearOpaqueWidgetBackground(tabWidget->widget(i));
+                    }
+                    if (tabWidget->tabBar()) {
+                        enableLiquidHoverOnWidget(tabWidget->tabBar());
                     }
                 } else if (auto* parentScroll = qobject_cast<QScrollArea*>(widget->parentWidget())) {
                     if (parentScroll->viewport() == widget) {
@@ -1099,12 +1868,1016 @@ class AuraGlassBackdrop : public QObject {
                     }
                 }
             }
+            if (auto* iv = qobject_cast<QAbstractItemView*>(widget)) {
+                enableLiquidHoverOnItemView(iv);
+            } else if (qobject_cast<QTabBar*>(widget) || qobject_cast<QPushButton*>(widget)
+                       || qobject_cast<QToolButton*>(widget) || qobject_cast<QComboBox*>(widget)
+                       || qobject_cast<QGroupBox*>(widget)) {
+                enableLiquidHoverOnWidget(widget);
+            }
+            return false;
+        }
+
+        // 3b. Gliding Liquid Glass droplet on ALL QTabBars inside dialogs/sub-windows
+        if (auto* tabBar = qobject_cast<QTabBar*>(widget)) {
+            if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                handleTabBarHoverMove(tabBar);
+            } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
+                handleGlideLeave(tabBar);
+            } else if (et == QEvent::Hide) {
+                m_glideStates.remove(tabBar);
+            } else if (et == QEvent::Paint) {
+                auto git = m_glideStates.find(tabBar);
+                if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
+                    GlideLiquidState& gs = git.value();
+                    const QRectF safe = QRectF(tabBar->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+                    const QRectF dropRect = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, false, 0.52);
+                    const QPointF cPos = gs.cursorPos;
+                    const qreal dAlpha = gs.dropAlpha;
+                    gs.lastPaintedDropRect = dropRect;
+                    {
+                        ScopedPostPaintGuard guard(m_postPaintTarget, tabBar);
+                        QCoreApplication::sendEvent(tabBar, event);
+                    }
+                    QPainter painter(tabBar);
+                    paintLiquidLensOverlay(&painter, dropRect, 10.0, cPos, dAlpha, false, true);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 3c. Gliding Liquid Glass highlight pill on ALL Sidebar Lists, Pack Lists, Tables, Trees & Combo Dropdowns
+        if (auto* itemView = qobject_cast<QAbstractItemView*>(widget->parentWidget())) {
+            if (itemView->viewport() == widget && qobject_cast<InstanceView*>(itemView) == nullptr) {
+                if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                    handleListViewportHoverMove(itemView, widget);
+                } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
+                    handleGlideLeave(widget);
+                } else if (et == QEvent::Hide || et == QEvent::Resize) {
+                    m_glideStates.remove(widget);
+                } else if (et == QEvent::Paint) {
+                    auto git = m_glideStates.find(widget);
+                    if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
+                        GlideLiquidState& gs = git.value();
+                        const QRectF safe = QRectF(widget->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+                        const QRectF dropRect = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, true, 0.42);
+                        const QPointF cPos = gs.cursorPos;
+                        const qreal dAlpha = gs.dropAlpha;
+                        const qreal cRadius = gs.cornerRadius;
+                        gs.lastPaintedDropRect = dropRect;
+                        {
+                            ScopedPostPaintGuard guard(m_postPaintTarget, widget);
+                            QCoreApplication::sendEvent(widget, event);
+                        }
+                        QPainter painter(widget);
+                        paintLiquidLensOverlay(&painter, dropRect, cRadius, cPos, dAlpha, false, true);
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
+        // 3d. Smooth Liquid Glass hover caustic & specular rim on ALL Buttons, ComboBoxes & GroupBox Cards
+        if (inGlassSubWin) {
+            const bool isPushOrTool = (qobject_cast<QPushButton*>(widget) != nullptr) || (qobject_cast<QToolButton*>(widget) != nullptr);
+            const bool isCombo = !isPushOrTool && (qobject_cast<QComboBox*>(widget) != nullptr);
+            const bool isGroupBox = !isPushOrTool && !isCombo && (qobject_cast<QGroupBox*>(widget) != nullptr);
+
+            if (isPushOrTool || isCombo || isGroupBox) {
+                if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                    if (widget->isEnabled()) {
+                        handleWidgetHoverMove(widget, isGroupBox);
+                    }
+                } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
+                    handleWidgetHoverLeave(widget);
+                } else if (et == QEvent::Hide || (et == QEvent::EnabledChange && !widget->isEnabled())) {
+                    m_widgetStates.remove(widget);
+                } else if (et == QEvent::Paint) {
+                    auto wit = m_widgetStates.constFind(widget);
+                    if (wit != m_widgetStates.cend() && wit.value().hoverAlpha > 0.01) {
+                        const WidgetLiquidState st = wit.value();
+                        {
+                            ScopedPostPaintGuard guard(m_postPaintTarget, widget);
+                            QCoreApplication::sendEvent(widget, event);
+                        }
+                        QPainter painter(widget);
+                        if (isGroupBox) {
+                            paintGroupBoxRimCatch(&painter, static_cast<QGroupBox*>(widget), st.cursorPos, st.hoverAlpha);
+                        } else {
+                            bool isAccent = false;
+                            qreal radius = 10.0;
+                            if (auto* pb = qobject_cast<QPushButton*>(widget)) {
+                                isAccent = pb->isDefault();
+                            } else if (auto* tb = qobject_cast<QToolButton*>(widget)) {
+                                if (tb->width() >= 56 && tb->height() >= 56) {
+                                    radius = 13.0;
+                                }
+                            }
+                            paintLiquidLensOverlay(&painter, QRectF(widget->rect()), radius, st.cursorPos, st.hoverAlpha, isAccent, isCombo);
+                        }
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
 
         return false;
     }
 
    private:
+    void startUiAnimTimer()
+    {
+        if (!m_uiAnimTimer) {
+            return;
+        }
+        if (!m_uiAnimTimer->isActive()) {
+            m_uiAnimClock.restart();
+            m_uiAnimTimer->start();
+        }
+    }
+
+    void enableLiquidHoverOnWidget(QWidget* w) const
+    {
+        if (!w) {
+            return;
+        }
+        if (!w->testAttribute(Qt::WA_Hover)) {
+            w->setAttribute(Qt::WA_Hover, true);
+        }
+    }
+
+    void enableLiquidHoverOnItemView(QAbstractItemView* iv)
+    {
+        if (!iv || qobject_cast<InstanceView*>(iv) != nullptr) {
+            return;
+        }
+        if (QWidget* vp = iv->viewport()) {
+            enableLiquidHoverOnWidget(vp);
+            vp->setMouseTracking(true);
+            if (!vp->property("auraListScrollHooked").toBool()) {
+                vp->setProperty("auraListScrollHooked", true);
+                if (QScrollBar* vsb = iv->verticalScrollBar()) {
+                    connect(vsb, &QScrollBar::valueChanged, this, [this, vp]() { m_glideStates.remove(vp); });
+                }
+                if (QScrollBar* hsb = iv->horizontalScrollBar()) {
+                    connect(hsb, &QScrollBar::valueChanged, this, [this, vp]() { m_glideStates.remove(vp); });
+                }
+                connect(vp, &QObject::destroyed, this, [this, vp]() { m_glideStates.remove(vp); });
+            }
+        }
+    }
+
+    void fadeOutAllAuxHover()
+    {
+        bool any = false;
+        for (auto it = m_menuStates.begin(); it != m_menuStates.end(); ++it) {
+            it.value().cursorInside = false;
+            it.value().hoveredAction = nullptr;
+            if (it.value().hoverAlpha > 0.005 || it.value().dropAlpha > 0.005) {
+                any = true;
+            }
+        }
+        for (auto it = m_glideStates.begin(); it != m_glideStates.end(); ++it) {
+            it.value().cursorInside = false;
+            it.value().hoveredKey = -1;
+            if (it.value().hoverAlpha > 0.005 || it.value().dropAlpha > 0.005) {
+                any = true;
+            }
+        }
+        for (auto it = m_widgetStates.begin(); it != m_widgetStates.end(); ++it) {
+            it.value().hovered = false;
+            if (it.value().hoverAlpha > 0.005) {
+                any = true;
+            }
+        }
+        if (any) {
+            startUiAnimTimer();
+        }
+    }
+
+    void handleMenuActionHovered(QMenu* menu, QAction* act)
+    {
+        if (!menu || !menu->isVisible()) {
+            return;
+        }
+        MenuLiquidState& ms = m_menuStates[menu];
+        ms.menu = menu;
+
+        if (!act || act->isSeparator() || !act->isEnabled()) {
+            ms.hoveredAction = nullptr;
+            startUiAnimTimer();
+            return;
+        }
+
+        const QRect actGeo = menu->actionGeometry(act);
+        if (!actGeo.isValid() || actGeo.width() <= 0 || actGeo.height() <= 0) {
+            return;
+        }
+        const QRectF targetRect(actGeo.adjusted(1, 1, -1, -1));
+        if (ms.hoveredAction != act) {
+            const QRectF safe = QRectF(menu->rect()).adjusted(3.0, 3.0, -3.0, -3.0);
+            if (ms.dropAlpha < 0.06 || ms.dropTargetRect.isEmpty()) {
+                ms.dropStartRect = targetRect;
+                ms.dropTargetRect = targetRect;
+                ms.dropProgress = 1.0;
+            } else {
+                const QRectF cur = interpolateLiquidRect(ms.dropStartRect, ms.dropTargetRect, ms.dropProgress, safe, true, 0.55);
+                ms.dropStartRect = cur.isEmpty() ? targetRect : cur;
+                ms.dropTargetRect = targetRect;
+                ms.dropProgress = 0.0;
+            }
+            ms.hoveredAction = act;
+            if (!ms.cursorInside) {
+                ms.cursorPos = targetRect.center();
+            }
+            startUiAnimTimer();
+            menu->update();
+        }
+    }
+
+    void handleMenuPointerMove(QMenu* menu)
+    {
+        if (!menu || !menu->isVisible()) {
+            return;
+        }
+        const QPoint localPt = menu->mapFromGlobal(QCursor::pos());
+        if (!menu->rect().contains(localPt)) {
+            handleMenuLeave(menu);
+            return;
+        }
+
+        MenuLiquidState& ms = m_menuStates[menu];
+        ms.menu = menu;
+        const QPointF localPos(localPt);
+        const bool moved = !ms.cursorInside || (localPos - ms.cursorPos).manhattanLength() >= 2.0;
+        ms.cursorInside = true;
+
+        if (QAction* act = menu->actionAt(localPt)) {
+            handleMenuActionHovered(menu, act);
+        } else if (ms.hoveredAction) {
+            ms.hoveredAction = nullptr;
+        }
+
+        if (moved) {
+            ms.cursorPos = localPos;
+            menu->update();
+        }
+        startUiAnimTimer();
+    }
+
+    void handleMenuLeave(QMenu* menu)
+    {
+        auto it = m_menuStates.find(menu);
+        if (it == m_menuStates.end()) {
+            return;
+        }
+        it.value().cursorInside = false;
+        it.value().hoveredAction = nullptr;
+        startUiAnimTimer();
+    }
+
+    void handleTabBarHoverMove(QTabBar* tabBar)
+    {
+        if (!tabBar || !tabBar->isVisible() || !tabBar->isEnabled() || QApplication::activePopupWidget() != nullptr) {
+            return;
+        }
+        const QPoint localPt = tabBar->mapFromGlobal(QCursor::pos());
+        if (!tabBar->rect().contains(localPt)) {
+            handleGlideLeave(tabBar);
+            return;
+        }
+
+        if (!tabBar->property("auraGlideHooked").toBool()) {
+            tabBar->setProperty("auraGlideHooked", true);
+            connect(tabBar, &QObject::destroyed, this, [this, tabBar]() { m_glideStates.remove(tabBar); });
+        }
+
+        GlideLiquidState& gs = m_glideStates[tabBar];
+        gs.target = tabBar;
+        gs.isVertical = false;
+        gs.cornerRadius = 10.0;
+
+        const QPointF localPos(localPt);
+        const bool moved = !gs.cursorInside || (localPos - gs.cursorPos).manhattanLength() >= 2.0;
+        gs.cursorInside = true;
+
+        const int tabIdx = tabBar->tabAt(localPt);
+        if (tabIdx >= 0 && tabBar->isTabEnabled(tabIdx)) {
+            const QRect tr = tabBar->tabRect(tabIdx).adjusted(0, 0, -4, -4);
+            const QRectF targetRect(tr);
+            if (gs.hoveredKey != tabIdx) {
+                const QRectF safe = QRectF(tabBar->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+                if (gs.dropAlpha < 0.06 || gs.dropTargetRect.isEmpty()) {
+                    gs.dropStartRect = targetRect;
+                    gs.dropTargetRect = targetRect;
+                    gs.dropProgress = 1.0;
+                } else {
+                    const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, false, 0.52);
+                    gs.dropStartRect = cur.isEmpty() ? targetRect : cur;
+                    gs.dropTargetRect = targetRect;
+                    gs.dropProgress = 0.0;
+                }
+                gs.hoveredKey = tabIdx;
+                startUiAnimTimer();
+                tabBar->update();
+            } else if (moved) {
+                gs.cursorPos = localPos;
+                tabBar->update(tr.adjusted(-6, -6, 6, 6).intersected(tabBar->rect()));
+            }
+            gs.cursorPos = localPos;
+            startUiAnimTimer();
+        } else if (gs.hoveredKey != -1) {
+            gs.hoveredKey = -1;
+            startUiAnimTimer();
+        }
+    }
+
+    void handleListViewportHoverMove(QAbstractItemView* view, QWidget* viewport)
+    {
+        if (!view || !viewport || !viewport->isVisible() || !view->isEnabled()) {
+            return;
+        }
+        const QPoint localPt = viewport->mapFromGlobal(QCursor::pos());
+        if (!viewport->rect().contains(localPt)) {
+            handleGlideLeave(viewport);
+            return;
+        }
+
+        const QModelIndex idx = view->indexAt(localPt);
+        if (!idx.isValid() || !(idx.flags() & Qt::ItemIsEnabled)) {
+            auto it = m_glideStates.find(viewport);
+            if (it != m_glideStates.end() && it.value().hoveredKey != -1) {
+                it.value().hoveredKey = -1;
+                startUiAnimTimer();
+            }
+            return;
+        }
+
+        QRect itemRect = view->visualRect(idx);
+        if (!itemRect.isValid() || itemRect.height() <= 0) {
+            return;
+        }
+
+        // For multi-column trees/tables (Language, Minecraft Versions, Accounts), span the whole row cleanly
+        const bool isTableOrTree = (qobject_cast<QTreeView*>(view) != nullptr) || (qobject_cast<QTableView*>(view) != nullptr);
+        if (isTableOrTree) {
+            itemRect = QRect(2, itemRect.top(), qMax(8, viewport->width() - 4), itemRect.height());
+        } else {
+            itemRect = itemRect.adjusted(1, 0, -1, 0);
+        }
+
+        if (!viewport->property("auraGlideHooked").toBool()) {
+            viewport->setProperty("auraGlideHooked", true);
+            connect(viewport, &QObject::destroyed, this, [this, viewport]() { m_glideStates.remove(viewport); });
+        }
+
+        GlideLiquidState& gs = m_glideStates[viewport];
+        gs.target = viewport;
+        gs.isVertical = true;
+        gs.cornerRadius = isTableOrTree ? 6.0 : 8.0;
+
+        const QPointF localPos(localPt);
+        const bool moved = !gs.cursorInside || (localPos - gs.cursorPos).manhattanLength() >= 2.0;
+        gs.cursorInside = true;
+
+        const int rowKey = idx.row() * 31 + (idx.parent().isValid() ? (idx.parent().row() + 1) : 0);
+        const QRectF targetRect(itemRect);
+
+        if (gs.hoveredKey != rowKey) {
+            const QRectF safe = QRectF(viewport->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+            if (gs.dropAlpha < 0.06 || gs.dropTargetRect.isEmpty()) {
+                gs.dropStartRect = targetRect;
+                gs.dropTargetRect = targetRect;
+                gs.dropProgress = 1.0;
+            } else {
+                const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, true, 0.42);
+                gs.dropStartRect = cur.isEmpty() ? targetRect : cur;
+                gs.dropTargetRect = targetRect;
+                gs.dropProgress = 0.0;
+            }
+            gs.hoveredKey = rowKey;
+            gs.cursorPos = localPos;
+            startUiAnimTimer();
+            QRect dirty = targetRect.adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
+            if (!gs.lastPaintedDropRect.isEmpty()) {
+                dirty |= gs.lastPaintedDropRect.adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
+            }
+            viewport->update(dirty.intersected(viewport->rect()));
+        } else if (moved) {
+            gs.cursorPos = localPos;
+            viewport->update(itemRect.adjusted(-4, -4, 4, 4).intersected(viewport->rect()));
+        }
+        startUiAnimTimer();
+    }
+
+    void handleGlideLeave(QWidget* target)
+    {
+        auto it = m_glideStates.find(target);
+        if (it == m_glideStates.end()) {
+            return;
+        }
+        it.value().cursorInside = false;
+        it.value().hoveredKey = -1;
+        startUiAnimTimer();
+    }
+
+    void handleWidgetHoverMove(QWidget* w, bool isGroupBox)
+    {
+        if (!w || !w->isVisible() || !w->isEnabled()) {
+            return;
+        }
+        if (QApplication::activePopupWidget() != nullptr && w->window() != QApplication::activePopupWidget()) {
+            return;
+        }
+        const QPoint localPt = w->mapFromGlobal(QCursor::pos());
+        if (!w->rect().contains(localPt)) {
+            handleWidgetHoverLeave(w);
+            return;
+        }
+
+        if (!w->property("auraWidgetHoverHooked").toBool()) {
+            w->setProperty("auraWidgetHoverHooked", true);
+            connect(w, &QObject::destroyed, this, [this, w]() { m_widgetStates.remove(w); });
+        }
+
+        WidgetLiquidState& st = m_widgetStates[w];
+        st.widget = w;
+        st.isGroupBox = isGroupBox;
+        const QPointF localPos(localPt);
+        const bool moved = !st.hovered || (localPos - st.cursorPos).manhattanLength() >= 2.0;
+        st.hovered = true;
+        if (moved) {
+            st.cursorPos = localPos;
+            if (isGroupBox) {
+                w->update(groupBoxBorderRegion(static_cast<QGroupBox*>(w)));
+            } else {
+                w->update();
+            }
+        }
+        if (st.hoverAlpha < 0.995) {
+            startUiAnimTimer();
+        }
+    }
+
+    void handleWidgetHoverLeave(QWidget* w)
+    {
+        auto it = m_widgetStates.find(w);
+        if (it == m_widgetStates.end()) {
+            return;
+        }
+        it.value().hovered = false;
+        startUiAnimTimer();
+    }
+
+    void tickUiAnimations()
+    {
+        const qreal dt = m_uiAnimClock.isValid() ? qBound<qreal>(0.004, m_uiAnimClock.restart() / 1000.0, 0.050) : 0.016;
+        constexpr qreal kFadeInSec = 0.125;
+        constexpr qreal kFadeOutSec = 0.175;
+        constexpr qreal kMenuGlideSec = 0.165;
+        constexpr qreal kListGlideSec = 0.175;
+
+        bool anyActive = false;
+
+        // 1. QMenu gliding droplet + caustic fade
+        for (auto it = m_menuStates.begin(); it != m_menuStates.end();) {
+            MenuLiquidState& ms = it.value();
+            if (!ms.menu || !ms.menu->isVisible()) {
+                it = m_menuStates.erase(it);
+                continue;
+            }
+            bool changed = false;
+
+            const qreal hTarget = ms.cursorInside ? 1.0 : 0.0;
+            const qreal prevH = ms.hoverAlpha;
+            ms.hoverAlpha = (hTarget > ms.hoverAlpha) ? qMin<qreal>(1.0, ms.hoverAlpha + dt / kFadeInSec)
+                                                      : qMax<qreal>(0.0, ms.hoverAlpha - dt / kFadeOutSec);
+            if (qAbs(ms.hoverAlpha - prevH) > 0.0005) {
+                changed = true;
+            }
+            if (qAbs(ms.hoverAlpha - hTarget) > 0.001) {
+                anyActive = true;
+            } else {
+                ms.hoverAlpha = hTarget;
+            }
+
+            const qreal dTarget = (ms.hoveredAction && !ms.dropTargetRect.isEmpty()) ? 1.0 : 0.0;
+            const qreal prevD = ms.dropAlpha;
+            ms.dropAlpha = (dTarget > ms.dropAlpha) ? qMin<qreal>(1.0, ms.dropAlpha + dt / kFadeInSec)
+                                                    : qMax<qreal>(0.0, ms.dropAlpha - dt / kFadeOutSec);
+            if (qAbs(ms.dropAlpha - prevD) > 0.0005) {
+                changed = true;
+            }
+            if (qAbs(ms.dropAlpha - dTarget) > 0.001) {
+                anyActive = true;
+            } else {
+                ms.dropAlpha = dTarget;
+            }
+
+            if (ms.dropProgress < 0.999) {
+                ms.dropProgress = qMin<qreal>(1.0, ms.dropProgress + dt / kMenuGlideSec);
+                changed = true;
+                if (ms.dropProgress < 0.999) {
+                    anyActive = true;
+                }
+            }
+
+            if (changed) {
+                ms.menu->update();
+            }
+
+            if (!ms.cursorInside && !ms.hoveredAction && ms.hoverAlpha <= 0.001 && ms.dropAlpha <= 0.001) {
+                it = m_menuStates.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // 2. QTabBar & QAbstractItemView viewport gliding highlight pills
+        for (auto it = m_glideStates.begin(); it != m_glideStates.end();) {
+            GlideLiquidState& gs = it.value();
+            if (!gs.target || !gs.target->isVisible()) {
+                it = m_glideStates.erase(it);
+                continue;
+            }
+            bool changed = false;
+
+            const qreal dTarget = (gs.hoveredKey >= 0 && !gs.dropTargetRect.isEmpty()) ? 1.0 : 0.0;
+            const qreal prevD = gs.dropAlpha;
+            gs.dropAlpha = (dTarget > gs.dropAlpha) ? qMin<qreal>(1.0, gs.dropAlpha + dt / kFadeInSec)
+                                                    : qMax<qreal>(0.0, gs.dropAlpha - dt / kFadeOutSec);
+            if (qAbs(gs.dropAlpha - prevD) > 0.0005) {
+                changed = true;
+            }
+            if (qAbs(gs.dropAlpha - dTarget) > 0.001) {
+                anyActive = true;
+            } else {
+                gs.dropAlpha = dTarget;
+            }
+
+            if (gs.dropProgress < 0.999) {
+                gs.dropProgress = qMin<qreal>(1.0, gs.dropProgress + dt / kListGlideSec);
+                changed = true;
+                if (gs.dropProgress < 0.999) {
+                    anyActive = true;
+                }
+            }
+
+            if (changed) {
+                const QRectF safe = QRectF(gs.target->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+                const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, gs.isVertical,
+                                                         gs.isVertical ? 0.42 : 0.52);
+                QRect dirty = cur.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect();
+                if (!gs.lastPaintedDropRect.isEmpty()) {
+                    dirty |= gs.lastPaintedDropRect.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect();
+                }
+                const QRect clipped = dirty.intersected(gs.target->rect());
+                if (!clipped.isEmpty()) {
+                    gs.target->update(clipped);
+                }
+            }
+
+            if (gs.hoveredKey < 0 && gs.dropAlpha <= 0.001) {
+                it = m_glideStates.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        // 3. Individual Buttons, ComboBoxes & GroupBox thin-border specular catches
+        for (auto it = m_widgetStates.begin(); it != m_widgetStates.end();) {
+            WidgetLiquidState& st = it.value();
+            if (!st.widget || !st.widget->isVisible()) {
+                it = m_widgetStates.erase(it);
+                continue;
+            }
+
+            const qreal target = st.hovered ? 1.0 : 0.0;
+            const qreal prev = st.hoverAlpha;
+            st.hoverAlpha = (target > st.hoverAlpha) ? qMin<qreal>(1.0, st.hoverAlpha + dt / kFadeInSec)
+                                                     : qMax<qreal>(0.0, st.hoverAlpha - dt / kFadeOutSec);
+            if (qAbs(st.hoverAlpha - prev) > 0.0005) {
+                if (st.isGroupBox) {
+                    st.widget->update(groupBoxBorderRegion(static_cast<QGroupBox*>(st.widget.data())));
+                } else {
+                    st.widget->update();
+                }
+            }
+
+            if (!st.hovered && st.hoverAlpha <= 0.001) {
+                st.hoverAlpha = 0.0;
+                if (st.isGroupBox) {
+                    st.widget->update(groupBoxBorderRegion(static_cast<QGroupBox*>(st.widget.data())));
+                } else {
+                    st.widget->update();
+                }
+                it = m_widgetStates.erase(it);
+            } else {
+                if (qAbs(st.hoverAlpha - target) > 0.001) {
+                    anyActive = true;
+                } else {
+                    st.hoverAlpha = target;
+                }
+                ++it;
+            }
+        }
+
+        if (!anyActive && m_uiAnimTimer) {
+            m_uiAnimTimer->stop();
+        }
+    }
+
+    QWidget* findRegisteredDock(QWidget* w) const
+    {
+        QWidget* p = w ? w->parentWidget() : nullptr;
+        if (p && m_docks.contains(p)) {
+            return p;
+        }
+        QWidget* gp = p ? p->parentWidget() : nullptr;
+        if (gp && m_docks.contains(gp)) {
+            return gp;
+        }
+        return nullptr;
+    }
+
+    QToolButton* findToolButtonInDock(QWidget* w, QWidget* dock) const
+    {
+        for (QWidget* cur = w; cur && cur != dock; cur = cur->parentWidget()) {
+            if (auto* btn = qobject_cast<QToolButton*>(cur)) {
+                if (btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+                    return nullptr;
+                }
+                return btn;
+            }
+        }
+        return nullptr;
+    }
+
+    QToolButton* findEnabledButtonAt(QWidget* dock, const QPoint& localPos) const
+    {
+        if (!dock || !dock->isEnabled()) {
+            return nullptr;
+        }
+        QWidget* child = dock->childAt(localPos);
+        if (!child) {
+            return nullptr;
+        }
+        QToolButton* btn = findToolButtonInDock(child, dock);
+        if (btn && btn->isVisible() && btn->isEnabled()) {
+            return btn;
+        }
+        return nullptr;
+    }
+
+    void enableHoverOnChildButtons(QWidget* dock) const
+    {
+        if (!dock) {
+            return;
+        }
+        for (QObject* child : dock->children()) {
+            if (auto* cw = qobject_cast<QWidget*>(child)) {
+                if (!cw->testAttribute(Qt::WA_Hover)) {
+                    cw->setAttribute(Qt::WA_Hover, true);
+                }
+            }
+        }
+    }
+
+    bool isVerticalDock(QWidget* dock) const
+    {
+        if (auto* tb = qobject_cast<QToolBar*>(dock)) {
+            return tb->orientation() == Qt::Vertical;
+        }
+        return false;
+    }
+
+    QRect causticDirtyRect(const QPointF& pos, bool isStatusBar) const
+    {
+        const qreal r = (isStatusBar ? kStatusCausticRadius : kDockCausticRadius) + 8.0;
+        return QRectF(pos.x() - r, pos.y() - r, r * 2.0, r * 2.0).toAlignedRect();
+    }
+
+    void updateDockRegion(QWidget* dock, const QRect& region) const
+    {
+        if (!dock || !dock->isVisible() || region.isEmpty()) {
+            return;
+        }
+        const QRect clipped = region.intersected(dock->rect());
+        if (!clipped.isEmpty()) {
+            dock->update(clipped);
+        }
+    }
+
+    void ensureLiquidState(QWidget* dock, bool isStatusBar)
+    {
+        if (m_liquidStates.contains(dock)) {
+            return;
+        }
+
+        auto* st = new DockLiquidState();
+        st->dock = dock;
+        st->isStatusBar = isStatusBar;
+
+        st->hoverFadeAnim = new QVariantAnimation(this);
+        st->hoverFadeAnim->setEasingCurve(QEasingCurve::OutCubic);
+        connect(st->hoverFadeAnim, &QVariantAnimation::valueChanged, this, [this, st](const QVariant& val) {
+            st->hoverAlpha = val.toReal();
+            if (!st->dock) {
+                return;
+            }
+            const QRect dirty = causticDirtyRect(st->cursorPos, st->isStatusBar)
+                                | causticDirtyRect(st->lastPaintedCursorPos, st->isStatusBar);
+            updateDockRegion(st->dock, dirty);
+        });
+        connect(st->hoverFadeAnim, &QVariantAnimation::finished, this, [this, st]() {
+            if (!st->dock) {
+                return;
+            }
+            if (st->hoverAlpha <= 0.005) {
+                st->hoverAlpha = 0.0;
+                const QRect dirty = causticDirtyRect(st->cursorPos, st->isStatusBar)
+                                    | causticDirtyRect(st->lastPaintedCursorPos, st->isStatusBar);
+                updateDockRegion(st->dock, dirty);
+            }
+        });
+
+        st->dropMoveAnim = new QVariantAnimation(this);
+        st->dropMoveAnim->setDuration(220);
+        st->dropMoveAnim->setEasingCurve(QEasingCurve::Linear);
+        connect(st->dropMoveAnim, &QVariantAnimation::valueChanged, this, [this, st](const QVariant& val) {
+            st->dropProgress = val.toReal();
+            if (!st->dock) {
+                return;
+            }
+            auto cfgIt = m_docks.constFind(st->dock);
+            if (cfgIt == m_docks.cend()) {
+                return;
+            }
+            const QRectF panelRect = computePanelRect(st->dock, cfgIt.value());
+            const QRectF cur = computeAnimatedDropletRect(*st, panelRect, isVerticalDock(st->dock));
+            QRect dirty = cur.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            if (!st->lastPaintedDropRect.isEmpty()) {
+                dirty |= st->lastPaintedDropRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            }
+            updateDockRegion(st->dock, dirty);
+        });
+        connect(st->dropMoveAnim, &QVariantAnimation::finished, this, [this, st]() {
+            st->dropProgress = 1.0;
+            if (!st->dock) {
+                return;
+            }
+            QRect dirty = st->dropTargetRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            if (!st->lastPaintedDropRect.isEmpty()) {
+                dirty |= st->lastPaintedDropRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            }
+            updateDockRegion(st->dock, dirty);
+        });
+
+        st->dropFadeAnim = new QVariantAnimation(this);
+        st->dropFadeAnim->setEasingCurve(QEasingCurve::OutCubic);
+        connect(st->dropFadeAnim, &QVariantAnimation::valueChanged, this, [this, st](const QVariant& val) {
+            st->dropAlpha = val.toReal();
+            if (!st->dock) {
+                return;
+            }
+            QRect dirty = st->dropTargetRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            if (!st->lastPaintedDropRect.isEmpty()) {
+                dirty |= st->lastPaintedDropRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+            }
+            updateDockRegion(st->dock, dirty);
+        });
+        connect(st->dropFadeAnim, &QVariantAnimation::finished, this, [this, st]() {
+            if (!st->dock) {
+                return;
+            }
+            if (st->dropAlpha <= 0.005) {
+                st->dropAlpha = 0.0;
+                QRect dirty = st->dropTargetRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+                if (!st->lastPaintedDropRect.isEmpty()) {
+                    dirty |= st->lastPaintedDropRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect();
+                }
+                st->lastPaintedDropRect = {};
+                updateDockRegion(st->dock, dirty);
+            }
+        });
+
+        st->leaveGraceTimer = new QTimer(this);
+        st->leaveGraceTimer->setSingleShot(true);
+        st->leaveGraceTimer->setInterval(45);
+        connect(st->leaveGraceTimer, &QTimer::timeout, this, [this, st]() {
+            if (!st->dock) {
+                return;
+            }
+            if (!st->dock->isVisible() || QApplication::activePopupWidget() != nullptr) {
+                fadeOutDock(*st);
+                return;
+            }
+            const QPoint localPos = st->dock->mapFromGlobal(QCursor::pos());
+            if (!st->dock->rect().contains(localPos)) {
+                fadeOutDock(*st);
+                return;
+            }
+            if (QToolButton* btn = findEnabledButtonAt(st->dock, localPos)) {
+                handleDockPointerMove(st->dock, btn);
+            } else {
+                st->hoveredBtn = nullptr;
+                fadeOutDroplet(*st);
+            }
+        });
+
+        m_liquidStates.insert(dock, st);
+    }
+
+    void animateFade(QVariantAnimation* anim, qreal currentVal, qreal targetVal, int durationMs) const
+    {
+        if (!anim) {
+            return;
+        }
+        if (anim->state() == QAbstractAnimation::Running && qAbs(anim->endValue().toReal() - targetVal) < 0.005) {
+            return;
+        }
+        if (qAbs(currentVal - targetVal) < 0.005) {
+            anim->stop();
+            return;
+        }
+        anim->stop();
+        anim->setDuration(durationMs);
+        anim->setStartValue(currentVal);
+        anim->setEndValue(targetVal);
+        anim->start();
+    }
+
+    void fadeOutDroplet(DockLiquidState& st) const
+    {
+        st.hoveredBtn = nullptr;
+        if (st.dropAlpha > 0.005) {
+            animateFade(st.dropFadeAnim, st.dropAlpha, 0.0, 150);
+        }
+    }
+
+    void fadeOutDock(DockLiquidState& st) const
+    {
+        st.cursorInside = false;
+        st.hoveredBtn = nullptr;
+        if (st.leaveGraceTimer) {
+            st.leaveGraceTimer->stop();
+        }
+        if (st.hoverAlpha > 0.005) {
+            animateFade(st.hoverFadeAnim, st.hoverAlpha, 0.0, 175);
+        }
+        if (st.dropAlpha > 0.005) {
+            animateFade(st.dropFadeAnim, st.dropAlpha, 0.0, 150);
+        }
+    }
+
+    void scheduleDockLeaveCheck(QWidget* dock)
+    {
+        DockLiquidState* st = m_liquidStates.value(dock, nullptr);
+        if (!st || !st->leaveGraceTimer) {
+            return;
+        }
+        st->leaveGraceTimer->start();
+    }
+
+    void syncDropletGeometry(QWidget* dock)
+    {
+        DockLiquidState* st = m_liquidStates.value(dock, nullptr);
+        if (!st || !st->hoveredBtn || !st->hoveredBtn->isVisible()) {
+            return;
+        }
+        st->dropTargetRect = QRectF(st->hoveredBtn->geometry());
+        if (st->dropProgress >= 0.999) {
+            st->dropStartRect = st->dropTargetRect;
+        }
+    }
+
+    void handleDockPointerMove(QWidget* dock, QToolButton* knownBtn)
+    {
+        if (!dock || !dock->isVisible() || QApplication::activePopupWidget() != nullptr) {
+            return;
+        }
+        DockLiquidState* st = m_liquidStates.value(dock, nullptr);
+        if (!st) {
+            return;
+        }
+
+        const QPoint localPt = dock->mapFromGlobal(QCursor::pos());
+        if (!dock->rect().contains(localPt)) {
+            scheduleDockLeaveCheck(dock);
+            return;
+        }
+
+        const QPointF localPos(localPt);
+        const bool wasInside = st->cursorInside;
+        const bool cursorMoved = !wasInside || (localPos - st->cursorPos).manhattanLength() >= 2.0;
+
+        st->cursorInside = true;
+        if (st->leaveGraceTimer && st->leaveGraceTimer->isActive()) {
+            st->leaveGraceTimer->stop();
+        }
+
+        if (!wasInside) {
+            st->lastPaintedCursorPos = localPos;
+        }
+        if (cursorMoved) {
+            const QPointF oldPos = st->cursorPos;
+            st->cursorPos = localPos;
+            if (st->hoverAlpha > 0.01) {
+                QRect dirty = causticDirtyRect(localPos, st->isStatusBar) | causticDirtyRect(oldPos, st->isStatusBar);
+                if (!st->lastPaintedDropRect.isEmpty() && st->dropAlpha > 0.01) {
+                    dirty |= st->lastPaintedDropRect.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect();
+                }
+                updateDockRegion(dock, dirty);
+            }
+        }
+
+        if (st->hoverAlpha < 0.995) {
+            animateFade(st->hoverFadeAnim, st->hoverAlpha, 1.0, 140);
+        }
+
+        if (st->isStatusBar || !dock->isEnabled()) {
+            return;
+        }
+
+        QToolButton* btn = (knownBtn && knownBtn->isVisible() && knownBtn->isEnabled())
+                               ? knownBtn
+                               : findEnabledButtonAt(dock, localPt);
+
+        if (btn) {
+            if (st->hoveredBtn != btn) {
+                auto cfgIt = m_docks.constFind(dock);
+                const QRectF panelRect = (cfgIt != m_docks.cend()) ? computePanelRect(dock, cfgIt.value()) : QRectF(dock->rect());
+                const QRectF targetRect(btn->geometry());
+                const qreal targetRadius = dropletRadiusForButton(dock, btn);
+                const qreal targetAccent = isAccentToolButton(btn) ? 1.0 : 0.0;
+
+                if (st->dropAlpha < 0.06 || st->dropTargetRect.isEmpty()) {
+                    // Fresh entry into dock: materialize droplet cleanly on this button
+                    st->dropMoveAnim->stop();
+                    st->dropStartRect = targetRect;
+                    st->dropTargetRect = targetRect;
+                    st->dropStartRadius = targetRadius;
+                    st->dropTargetRadius = targetRadius;
+                    st->dropStartAccent = targetAccent;
+                    st->dropTargetAccent = targetAccent;
+                    st->dropProgress = 1.0;
+                } else {
+                    // Fluid glide from current visual droplet position to new button
+                    const QRectF curRect = computeAnimatedDropletRect(*st, panelRect, isVerticalDock(dock));
+                    const qreal t = qBound<qreal>(0.0, st->dropProgress, 1.0);
+                    st->dropStartRect = curRect.isEmpty() ? targetRect : curRect;
+                    st->dropStartRadius = st->dropStartRadius + (st->dropTargetRadius - st->dropStartRadius) * t;
+                    st->dropStartAccent = st->dropStartAccent + (st->dropTargetAccent - st->dropStartAccent) * t;
+                    st->dropTargetRect = targetRect;
+                    st->dropTargetRadius = targetRadius;
+                    st->dropTargetAccent = targetAccent;
+                    st->dropProgress = 0.0;
+                    st->dropMoveAnim->stop();
+                    st->dropMoveAnim->setStartValue(static_cast<qreal>(0.0));
+                    st->dropMoveAnim->setEndValue(static_cast<qreal>(1.0));
+                    st->dropMoveAnim->start();
+                }
+
+                st->hoveredBtn = btn;
+                if (st->dropAlpha < 0.995) {
+                    animateFade(st->dropFadeAnim, st->dropAlpha, 1.0, 135);
+                }
+                updateDockRegion(dock, targetRect.adjusted(-10.0, -10.0, 10.0, 10.0).toAlignedRect());
+            } else if (st->dropAlpha < 0.995) {
+                animateFade(st->dropFadeAnim, st->dropAlpha, 1.0, 135);
+            }
+        } else if (st->hoveredBtn) {
+            // Pointer moved onto spacing/empty dock area: use short grace timer so crossing
+            // the 6px gap between adjacent buttons stays one continuous liquid glide.
+            scheduleDockLeaveCheck(dock);
+        }
+    }
+
+    DockLiquidPaintParams buildPaintParams(QWidget* dock, const QRectF& panelRect)
+    {
+        DockLiquidPaintParams fx;
+        DockLiquidState* st = m_liquidStates.value(dock, nullptr);
+        if (!st) {
+            return fx;
+        }
+        fx.cursorPos = st->cursorPos;
+        fx.hoverAlpha = st->hoverAlpha;
+        st->lastPaintedCursorPos = st->cursorPos;
+
+        if (!st->isStatusBar && st->dropAlpha > 0.01 && !st->dropTargetRect.isEmpty()) {
+            const qreal t = qBound<qreal>(0.0, st->dropProgress, 1.0);
+            fx.dropletRect = computeAnimatedDropletRect(*st, panelRect, isVerticalDock(dock));
+            fx.dropletRadius = st->dropStartRadius + (st->dropTargetRadius - st->dropStartRadius) * t;
+            fx.accentMix = st->dropStartAccent + (st->dropTargetAccent - st->dropStartAccent) * t;
+            fx.dropletAlpha = st->dropAlpha;
+            st->lastPaintedDropRect = fx.dropletRect;
+        }
+        return fx;
+    }
+
     bool isGlassSubWindow(QWidget* w) const
     {
         if (!w || w == m_window || !w->isWindow()) {
@@ -1116,7 +2889,7 @@ class AuraGlassBackdrop : public QObject {
         return qobject_cast<QDialog*>(w) != nullptr || qobject_cast<QMainWindow*>(w) != nullptr;
     }
 
-    void applyGlassToSubWindow(QWidget* w) const
+    void applyGlassToSubWindow(QWidget* w)
     {
         if (!w->property("auraGlassApplied").toBool()) {
             w->setProperty("auraGlassApplied", true);
@@ -1137,6 +2910,27 @@ class AuraGlassBackdrop : public QObject {
             for (int i = 0; i < tabWidget->count(); ++i) {
                 clearOpaqueWidgetBackground(tabWidget->widget(i));
             }
+            if (tabWidget->tabBar()) {
+                enableLiquidHoverOnWidget(tabWidget->tabBar());
+            }
+        }
+        for (auto* iv : w->findChildren<QAbstractItemView*>()) {
+            enableLiquidHoverOnItemView(iv);
+        }
+        for (auto* pb : w->findChildren<QPushButton*>()) {
+            enableLiquidHoverOnWidget(pb);
+        }
+        for (auto* tb : w->findChildren<QToolButton*>()) {
+            enableLiquidHoverOnWidget(tb);
+        }
+        for (auto* cb : w->findChildren<QComboBox*>()) {
+            enableLiquidHoverOnWidget(cb);
+        }
+        for (auto* gb : w->findChildren<QGroupBox*>()) {
+            enableLiquidHoverOnWidget(gb);
+        }
+        for (auto* menu : w->findChildren<QMenu*>()) {
+            prepareMenu(menu);
         }
     }
 
@@ -1155,75 +2949,212 @@ class AuraGlassBackdrop : public QObject {
             auto it = m_docks.constFind(guardedWidget.data());
             if (it != m_docks.cend()) {
                 applyLayoutMargins(guardedWidget.data(), it.value());
+                if (auto* tb = qobject_cast<QToolBar*>(guardedWidget.data())) {
+                    repositionHorizontalToolbarItems(tb, it.value());
+                }
+                syncDropletGeometry(guardedWidget.data());
                 guardedWidget->update();
             }
         });
     }
 
-    QRectF computePanelRect(QWidget* widget, const GlassDockConfig& cfg)
+    QRectF computePanelRect(QWidget* widget, const GlassDockConfig& cfg) const
     {
-        QRectF panelRect = QRectF(widget->rect())
-                               .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(),
-                                         -cfg.outerInsets.bottom());
+        return QRectF(widget->rect())
+            .adjusted(cfg.outerInsets.left(), cfg.outerInsets.top(), -cfg.outerInsets.right(), -cfg.outerInsets.bottom());
+    }
 
-        auto* toolbar = qobject_cast<QToolBar*>(widget);
-        if (!toolbar || toolbar->orientation() != Qt::Horizontal || toolbar->isFloating()) {
-            return panelRect;
+    int computeHorizontalContentHeight(QToolBar* toolbar, const GlassDockConfig& cfg) const
+    {
+        int maxBtnH = cfg.minContentHeight;
+        for (QAction* act : toolbar->actions()) {
+            if (!act || !act->isVisible() || act->isSeparator()) {
+                continue;
+            }
+            auto* btn = qobject_cast<QToolButton*>(toolbar->widgetForAction(act));
+            if (!btn || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+                continue;
+            }
+            if (btn->sizePolicy().verticalPolicy() != QSizePolicy::Fixed) {
+                btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(), QSizePolicy::Fixed);
+            }
+            btn->ensurePolished();
+            const int h = qMax(btn->sizeHint().height(), btn->minimumSizeHint().height());
+            if (h > 0 && h <= 80) {
+                maxBtnH = qMax(maxBtnH, h);
+            }
+        }
+        return maxBtnH;
+    }
+
+    // Qt's internal QToolBarLayout ignores QLayout::contentsMargins() on horizontal toolbars and
+    // top-aligns fixed-height buttons at y = 0. Reposition every visible action widget directly
+    // inside panelRect so top/bottom and left/right inner glass padding are pixel-exact.
+    void repositionHorizontalToolbarItems(QToolBar* toolbar, const GlassDockConfig& cfg)
+    {
+        if (!toolbar || toolbar->orientation() != Qt::Horizontal || toolbar->isFloating() || m_inHorizontalLayout) {
+            return;
+        }
+        if (toolbar->width() <= 0 || toolbar->height() <= 0) {
+            return;
         }
 
-        // Measure the real laid-out button row so the glass dock ALWAYS wraps every button
-        // with exact symmetric top/bottom padding and never clips or overlaps.
-        bool hasButtons = false;
-        int minTop = 0;
-        int maxBottom = 0;
-        int minLeft = 0;
-        int maxRight = 0;
+        const int panelTop = cfg.outerInsets.top();
+        const int panelBottom = toolbar->height() - cfg.outerInsets.bottom();
+        const int panelH = panelBottom - panelTop;
+        const int contentLeft = cfg.outerInsets.left() + cfg.innerPadding.left();
+        const int contentRight = toolbar->width() - cfg.outerInsets.right() - cfg.innerPadding.right();
+        const int availW = contentRight - contentLeft;
+        if (panelH <= 4 || availW <= 20) {
+            return;
+        }
 
-        for (QObject* child : toolbar->children()) {
-            auto* btn = qobject_cast<QToolButton*>(child);
-            if (!btn || !btn->isVisible() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
+        const int maxBtnH = qMin(computeHorizontalContentHeight(toolbar, cfg),
+                                 qMax(16, panelH - cfg.innerPadding.top() - cfg.innerPadding.bottom()));
+        const int itemY = panelTop + (panelH - maxBtnH) / 2;
+        const int spacing = 6;
+
+        struct LayoutSlot {
+            QWidget* widget = nullptr;
+            bool isSeparator = false;
+            bool isSpacer = false;
+            int naturalW = 0;
+        };
+
+        QList<LayoutSlot> slotsList;
+        for (QAction* act : toolbar->actions()) {
+            if (!act || !act->isVisible()) {
                 continue;
             }
-            const QRect g = btn->geometry();
-            if (g.width() <= 0 || g.height() <= 0) {
+            QWidget* w = toolbar->widgetForAction(act);
+            if (!w || w->objectName() == QLatin1String("qt_toolbar_ext_button")) {
                 continue;
             }
-            if (!hasButtons) {
-                minTop = g.top();
-                maxBottom = g.bottom();
-                minLeft = g.left();
-                maxRight = g.right();
-                hasButtons = true;
+            LayoutSlot slot;
+            slot.widget = w;
+            if (act->isSeparator()) {
+                slot.isSeparator = true;
+                slot.naturalW = 9;
+            } else if (auto* btn = qobject_cast<QToolButton*>(w)) {
+                btn->ensurePolished();
+                slot.naturalW = qMax(btn->sizeHint().width(), btn->minimumSizeHint().width());
+            } else if (w->sizePolicy().horizontalPolicy() == QSizePolicy::Expanding) {
+                slot.isSpacer = true;
+                slot.naturalW = 0;
             } else {
-                minTop = qMin(minTop, g.top());
-                maxBottom = qMax(maxBottom, g.bottom());
-                minLeft = qMin(minLeft, g.left());
-                maxRight = qMax(maxRight, g.right());
+                w->ensurePolished();
+                slot.naturalW = qMax(w->sizeHint().width(), w->minimumSizeHint().width());
+            }
+            slotsList.append(slot);
+        }
+
+        if (slotsList.isEmpty()) {
+            return;
+        }
+
+        m_inHorizontalLayout = true;
+
+        // Special clean layout for newsToolBar: left-aligned headline pill + right-aligned "More News..." button
+        if (toolbar->objectName() == QLatin1String("newsToolBar")) {
+            QWidget* newsBtn = nullptr;
+            QWidget* moreBtn = nullptr;
+            int newsNatW = 0;
+            int moreNatW = 0;
+            for (const LayoutSlot& s : slotsList) {
+                if (s.widget->objectName() == QLatin1String("newsLabelButton")) {
+                    newsBtn = s.widget;
+                    newsNatW = s.naturalW;
+                } else if (!s.isSeparator && !s.isSpacer) {
+                    moreBtn = s.widget;
+                    moreNatW = s.naturalW;
+                }
+            }
+
+            if (auto* extBtn = toolbar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+                extBtn->hide();
+            }
+
+            if (moreBtn && moreBtn->isVisible()) {
+                const int mW = qMin(moreNatW, availW / 2);
+                const QRect moreRect(contentRight - mW, itemY, mW, maxBtnH);
+                if (moreBtn->geometry() != moreRect) {
+                    moreBtn->setGeometry(moreRect);
+                }
+                if (newsBtn) {
+                    const int maxNewsW = qMax(40, availW - mW - spacing);
+                    const int nW = qMin(newsNatW, maxNewsW);
+                    const QRect newsRect(contentLeft, itemY, nW, maxBtnH);
+                    if (newsBtn->geometry() != newsRect) {
+                        newsBtn->setGeometry(newsRect);
+                    }
+                }
+            } else if (newsBtn) {
+                const int nW = qMin(newsNatW, availW);
+                const QRect newsRect(contentLeft, itemY, nW, maxBtnH);
+                if (newsBtn->geometry() != newsRect) {
+                    newsBtn->setGeometry(newsRect);
+                }
+            }
+
+            m_inHorizontalLayout = false;
+            return;
+        }
+
+        int totalFixedW = 0;
+        int spacerCount = 0;
+        for (const LayoutSlot& s : slotsList) {
+            if (s.isSpacer) {
+                ++spacerCount;
+            } else {
+                totalFixedW += s.naturalW;
+            }
+        }
+        const int totalSpacing = spacing * qMax(0, slotsList.size() - 1);
+
+        if (totalFixedW + totalSpacing <= availW) {
+            if (auto* extBtn = toolbar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
+                extBtn->hide();
+            }
+
+            const int remW = qMax(0, availW - totalFixedW - totalSpacing);
+            int x = contentLeft;
+            int spacerIdx = 0;
+            for (const LayoutSlot& s : slotsList) {
+                int w = s.naturalW;
+                if (s.isSpacer && spacerCount > 0) {
+                    w = remW / spacerCount + (spacerIdx == 0 ? (remW % spacerCount) : 0);
+                    ++spacerIdx;
+                }
+                const QRect targetRect(x, itemY, w, maxBtnH);
+                if (!s.widget->isVisible()) {
+                    s.widget->setVisible(true);
+                }
+                if (s.widget->geometry() != targetRect) {
+                    s.widget->setGeometry(targetRect);
+                }
+                x += w + spacing;
+            }
+        } else {
+            // Very narrow window: keep Qt's overflow handling horizontally, but still center vertically inside panelRect
+            for (QObject* child : toolbar->children()) {
+                auto* cw = qobject_cast<QWidget*>(child);
+                if (!cw || !cw->isVisible()) {
+                    continue;
+                }
+                QRect g = cw->geometry();
+                if (g.width() <= 0 || g.height() <= 0) {
+                    continue;
+                }
+                const int h = (cw->objectName() == QLatin1String("qt_toolbar_ext_button")) ? qMin(g.height(), maxBtnH) : maxBtnH;
+                const int y = panelTop + (panelH - h) / 2;
+                const QRect targetRect(g.left(), y, g.width(), h);
+                if (g != targetRect) {
+                    cw->setGeometry(targetRect);
+                }
             }
         }
 
-        if (!hasButtons) {
-            return panelRect;
-        }
-
-        const int contentH = maxBottom - minTop + 1;
-        const int neededH = contentH + cfg.outerInsets.top() + cfg.innerPadding.top() + cfg.innerPadding.bottom()
-                            + cfg.outerInsets.bottom();
-        if (toolbar->height() < neededH) {
-            scheduleLayoutFix(toolbar);
-        }
-
-        const qreal desiredTop = qMax<qreal>(2.0, minTop - cfg.innerPadding.top());
-        const qreal desiredBottom = qMin<qreal>(widget->height() - 2.0, maxBottom + 1 + cfg.innerPadding.bottom());
-        const qreal desiredLeft = qMax<qreal>(2.0, qMin<qreal>(panelRect.left(), minLeft - cfg.innerPadding.left()));
-        const qreal desiredRight =
-            qMin<qreal>(widget->width() - 2.0, qMax<qreal>(panelRect.right(), maxRight + 1 + cfg.innerPadding.right()));
-
-        panelRect.setTop(desiredTop);
-        panelRect.setBottom(desiredBottom);
-        panelRect.setLeft(desiredLeft);
-        panelRect.setRight(desiredRight);
-        return panelRect;
+        m_inHorizontalLayout = false;
     }
 
     void applyLayoutMargins(QWidget* widget, const GlassDockConfig& cfg) const
@@ -1237,25 +3168,10 @@ class AuraGlassBackdrop : public QObject {
                 layout->invalidate();
             }
         }
-        // Horizontal QToolBar: lock buttons to their polished natural height (preventing QToolBarLayout
-        // from stretching or clipping them) and size the toolbar to exact content + inner + outer margins.
+        // Horizontal QToolBar: size toolbar height to exact content + inner + outer margins.
         if (auto* toolbar = qobject_cast<QToolBar*>(widget)) {
             if (toolbar->orientation() == Qt::Horizontal && !toolbar->isFloating()) {
-                int maxBtnH = cfg.minContentHeight;
-                for (QObject* child : toolbar->children()) {
-                    auto* btn = qobject_cast<QToolButton*>(child);
-                    if (!btn || btn->isHidden() || btn->objectName() == QLatin1String("qt_toolbar_ext_button")) {
-                        continue;
-                    }
-                    if (btn->sizePolicy().verticalPolicy() != QSizePolicy::Fixed) {
-                        btn->setSizePolicy(btn->sizePolicy().horizontalPolicy(), QSizePolicy::Fixed);
-                    }
-                    btn->ensurePolished();
-                    const int h = qMax(btn->sizeHint().height(), btn->minimumSizeHint().height());
-                    if (h > 0 && h <= 80) {
-                        maxBtnH = qMax(maxBtnH, h);
-                    }
-                }
+                const int maxBtnH = computeHorizontalContentHeight(toolbar, cfg);
                 const int totalTop = cfg.outerInsets.top() + cfg.innerPadding.top();
                 const int totalBottom = cfg.outerInsets.bottom() + cfg.innerPadding.bottom();
                 const int targetH = maxBtnH + totalTop + totalBottom;
@@ -1269,7 +3185,7 @@ class AuraGlassBackdrop : public QObject {
 
     void ensureCache()
     {
-        if (!m_window || m_smallBlurred.isNull()) {
+        if (!m_window || m_sourceImage.isNull()) {
             return;
         }
         const QSize sz = m_window->size();
@@ -1277,17 +3193,23 @@ class AuraGlassBackdrop : public QObject {
             return;
         }
         m_cachedSize = sz;
-        m_blurredBg = QPixmap::fromImage(m_smallBlurred.scaled(sz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
+        m_blurredBg = QPixmap::fromImage(makeFrostedBlur(m_sourceImage, sz));
         m_window->setProperty("auraGlassPixmap", QVariant::fromValue(m_blurredBg));
     }
 
     QMainWindow* m_window = nullptr;
-    QImage m_smallBlurred;
+    QImage m_sourceImage;
     QPixmap m_blurredBg;
     QSize m_cachedSize;
     QHash<QWidget*, GlassDockConfig> m_docks;
-    QHash<QWidget*, LiquidDroplet*> m_droplets;
-    QHash<QMenu*, QPointer<LiquidMenuDroplet>> m_menuDroplets;
+    QHash<QWidget*, DockLiquidState*> m_liquidStates;
+    QHash<QMenu*, MenuLiquidState> m_menuStates;
+    QHash<QWidget*, GlideLiquidState> m_glideStates;
+    QHash<QWidget*, WidgetLiquidState> m_widgetStates;
+    QTimer* m_uiAnimTimer = nullptr;
+    QElapsedTimer m_uiAnimClock;
+    QWidget* m_postPaintTarget = nullptr;
+    bool m_inHorizontalLayout = false;
 };
 }  // namespace
 
@@ -1312,13 +3234,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         // qt designer will delete it when you save the file >:(
         changeIconButton = new LabeledToolButton(this);
         changeIconButton->setObjectName(QStringLiteral("changeIconButton"));
-        changeIconButton->setIcon(QIcon::fromTheme("news"));
+        changeIconButton->setIcon(APPLICATION->logo());
         changeIconButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         connect(changeIconButton, &QToolButton::clicked, this, &MainWindow::on_actionChangeInstIcon_triggered);
         ui->instanceToolBar->insertWidgetBefore(ui->actionLaunchInstance, changeIconButton);
 
         renameButton = new LabeledToolButton(this);
         renameButton->setObjectName(QStringLiteral("renameButton"));
+        renameButton->setText(tr("No Instance"));
         renameButton->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         connect(renameButton, &QToolButton::clicked, this, &MainWindow::on_actionRenameInstance_triggered);
         ui->instanceToolBar->insertWidgetBefore(ui->actionLaunchInstance, renameButton);
@@ -1424,6 +3347,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     {
         m_newsChecker.reset(new NewsChecker(APPLICATION->network(), BuildConfig.NEWS_RSS_URL));
         newsLabel = new QToolButton();
+        newsLabel->setObjectName(QStringLiteral("newsLabelButton"));
         newsLabel->setIcon(QIcon::fromTheme("news"));
         newsLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         newsLabel->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -1480,12 +3404,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         connect(view, &InstanceView::groupStateChanged, APPLICATION->instances(), &InstanceList::on_GroupStateChanged);
         ui->horizontalLayout->addWidget(view);
     }
-
-    // Meow/Cat toolbar button completely removed
+    // Meow / cat button & overlay completely removed
     {
+        const auto mainActions = ui->mainToolBar->actions();
+        const int catIdx = mainActions.indexOf(ui->actionCAT);
+        if (catIdx > 0 && mainActions.at(catIdx - 1)->isSeparator()) {
+            ui->mainToolBar->removeAction(mainActions.at(catIdx - 1));
+        }
         ui->mainToolBar->removeAction(ui->actionCAT);
-        ui->actionCAT->setVisible(false);
+        ui->viewMenu->removeAction(ui->actionCAT);
         ui->actionCAT->setChecked(false);
+        ui->actionCAT->setVisible(false);
         setCatBackground(false);
     }
 
@@ -1524,6 +3453,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     m_statusLeft = new QLabel(tr("No instance selected"), this);
     m_statusCenter = new QLabel(tr("Total playtime: 0s"), this);
+    m_statusLeft->setContentsMargins(10, 0, 8, 0);
+    m_statusCenter->setContentsMargins(8, 0, 10, 0);
     statusBar()->addPermanentWidget(m_statusLeft, 1);
     statusBar()->addPermanentWidget(m_statusCenter, 0);
 
@@ -1533,9 +3464,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     spacer->setStyleSheet(QStringLiteral("background: transparent;"));
     ui->mainToolBar->insertWidget(ui->actionAccountsButton, spacer);
 
-    // Keep scrollable accounts menu transparent so AuraGlassBackdrop + LiquidMenuDroplet paint cleanly
-    ui->accountsMenu->setStyleSheet(
-        QStringLiteral("QMenu { menu-scrollable: 1; background: transparent; border: none; padding: 6px; color: #e8f5ee; }"));
+    // Use undocumented property... https://stackoverflow.com/questions/7121718/create-a-scrollbar-in-a-submenu-qt
+    ui->accountsMenu->setStyleSheet("QMenu { menu-scrollable: 1; }");
 
     repopulateAccountsMenu();
 
@@ -1549,8 +3479,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Show initial account
     defaultAccountChanged();
 
+    // TODO: refresh accounts here?
+    // auto accounts = APPLICATION->accounts();
+
     // load the news
     {
+        //m_newsChecker->reloadNews();
         updateNewsLabel();
     }
 
@@ -1571,39 +3505,23 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     connect(ui->actionUndoTrashInstance, &QAction::triggered, this, &MainWindow::undoTrashInstance);
 
     setSelectedInstanceById(APPLICATION->settings()->get("SelectedInstance").toString());
+    if (!m_selectedInstance) {
+        renameButton->setText(tr("No Instance"));
+        changeIconButton->setIcon(APPLICATION->logo());
+    }
 
     // removing this looks stupid
     view->setFocus();
 
     retranslateUi();
 
-    // Built-in default Aura Farming floating Liquid Glass dock UI
+    // Built-in default Aura Farming floating frosted-glass dock UI
     ui->mainToolBar->setIconSize(QSize(20, 20));
     ui->instanceToolBar->setIconSize(QSize(18, 18));
     ui->instanceToolBar->setMinimumWidth(232);
     changeIconButton->setIconSize(QSize(64, 64));
 
-    // Insert transparent edge padding spacers into horizontal toolbars so left/right inner margins
-    // are immune to QToolBarLayout::updateMarginAndSpacing() resets (16px pad + 6px spacing = 22px = 12px outer + 10px inner).
-    auto addDockEdgeSpacers = [](QToolBar* bar, int spacerWidth) {
-        auto makePad = [bar, spacerWidth]() {
-            auto* pad = new QWidget(bar);
-            pad->setFixedSize(spacerWidth, 1);
-            pad->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
-            pad->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-            pad->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
-            return pad;
-        };
-        const auto actions = bar->actions();
-        if (!actions.isEmpty()) {
-            bar->insertWidget(actions.first(), makePad());
-        } else {
-            bar->addWidget(makePad());
-        }
-        bar->addWidget(makePad());
-    };
-    addDockEdgeSpacers(ui->mainToolBar, 16);
-    addDockEdgeSpacers(ui->newsToolBar, 16);
+
 
     if (auto* addBtn = qobject_cast<QToolButton*>(ui->mainToolBar->widgetForAction(ui->actionAddInstance))) {
         addBtn->setObjectName(QStringLiteral("addInstanceButton"));
@@ -1658,16 +3576,21 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             height: 0px;
         }
         QMainWindow > QToolBar::separator {
-            background-color: rgba(185, 255, 225, 42);
+            background-color: rgba(185, 255, 225, 44);
             width: 1px;
             height: 1px;
-            margin: 6px 6px;
+            margin: 6px 4px;
+        }
+        QMainWindow > QToolBar#instanceToolBar::separator {
+            background-color: rgba(185, 255, 225, 36);
+            height: 1px;
+            margin: 6px 14px;
         }
 
-        /* Top floating dock buttons */
+        /* Top floating dock buttons (transparent on hover so the gliding Liquid Glass droplet shines through) */
         QMainWindow > QToolBar#mainToolBar QToolButton {
-            background-color: rgba(255, 255, 255, 12);
-            border: 1px solid rgba(255, 255, 255, 22);
+            background-color: rgba(255, 255, 255, 11);
+            border: 1px solid rgba(220, 255, 242, 24);
             border-radius: 10px;
             padding: 6px 12px;
             color: #e8f5ee;
@@ -1685,28 +3608,28 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             height: 8px;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton:hover {
-            background-color: transparent;
-            border-color: transparent;
+            background-color: rgba(255, 255, 255, 6);
+            border: 1px solid transparent;
             color: #ffffff;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton:pressed,
         QMainWindow > QToolBar#mainToolBar QToolButton:checked {
-            background-color: rgba(46, 204, 113, 70);
-            border: 1px solid rgba(110, 248, 180, 155);
+            background-color: rgba(46, 204, 113, 76);
+            border: 1px solid rgba(135, 252, 196, 175);
         }
         QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 220),
-                stop:1 rgba(20, 138, 92, 220));
-            border: 1px solid rgba(165, 255, 212, 145);
+                stop:0 rgba(36, 186, 114, 224),
+                stop:1 rgba(20, 142, 95, 224));
+            border: 1px solid rgba(185, 255, 224, 165);
             color: #ffffff;
             font-weight: 600;
         }
         QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(48, 204, 126, 236),
-                stop:1 rgba(28, 162, 108, 236));
-            border: 1px solid rgba(215, 255, 236, 210);
+                stop:0 rgba(52, 212, 134, 244),
+                stop:1 rgba(28, 168, 112, 244));
+            border: 1px solid rgba(225, 255, 242, 220);
         }
 
         /* Right floating instance dock buttons */
@@ -1725,35 +3648,43 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button {
             background: transparent;
             border: none;
-            border-left: 1px solid rgba(185, 255, 225, 36);
+            border-left: 1px solid rgba(185, 255, 225, 38);
             border-top-right-radius: 10px;
             border-bottom-right-radius: 10px;
             width: 22px;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button:hover {
-            background-color: rgba(255, 255, 255, 26);
+            background-color: rgba(255, 255, 255, 28);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-button:disabled {
+            background: transparent;
+            border-left: 1px solid rgba(185, 255, 225, 16);
+            color: rgba(230, 244, 236, 72);
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton::menu-indicator:disabled {
+            color: rgba(230, 244, 236, 72);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton:hover {
-            background-color: transparent;
-            border-color: transparent;
+            background-color: rgba(255, 255, 255, 5);
+            border: 1px solid transparent;
             color: #ffffff;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton:pressed {
-            background-color: rgba(46, 204, 113, 62);
-            border: 1px solid rgba(110, 248, 180, 125);
+            background-color: rgba(46, 204, 113, 68);
+            border: 1px solid rgba(125, 252, 192, 155);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton:disabled {
             color: rgba(230, 244, 236, 95);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton {
-            background-color: rgba(255, 255, 255, 16);
-            border: 1px solid rgba(175, 255, 220, 46);
+            background-color: rgba(255, 255, 255, 14);
+            border: 1px solid rgba(190, 255, 228, 52);
             border-radius: 14px;
             padding: 10px;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#changeIconButton:hover {
-            background-color: rgba(255, 255, 255, 22);
-            border: 1px solid rgba(165, 255, 215, 120);
+            background-color: rgba(255, 255, 255, 10);
+            border: 1px solid transparent;
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#renameButton {
             font-size: 14px;
@@ -1766,9 +3697,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(34, 178, 108, 228),
-                stop:1 rgba(20, 138, 92, 228));
-            border: 1px solid rgba(165, 255, 212, 150);
+                stop:0 rgba(36, 186, 114, 232),
+                stop:1 rgba(20, 142, 95, 232));
+            border: 1px solid rgba(185, 255, 224, 170);
             border-radius: 11px;
             padding: 9px 26px 9px 12px;
             color: #ffffff;
@@ -1776,9 +3707,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                stop:0 rgba(48, 204, 126, 242),
-                stop:1 rgba(28, 162, 108, 242));
-            border: 1px solid rgba(215, 255, 236, 210);
+                stop:0 rgba(54, 214, 134, 248),
+                stop:1 rgba(30, 168, 112, 248));
+            border: 1px solid rgba(225, 255, 242, 225);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:disabled {
             background-color: rgba(34, 178, 108, 65);
@@ -1786,10 +3717,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             color: rgba(230, 244, 236, 125);
         }
         QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton::menu-button {
-            border-left: 1px solid rgba(255, 255, 255, 50);
+            border-left: 1px solid rgba(255, 255, 255, 55);
             border-top-right-radius: 11px;
             border-bottom-right-radius: 11px;
             width: 22px;
+        }
+        QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton::menu-button:disabled {
+            border-left: 1px solid rgba(255, 255, 255, 24);
+            color: rgba(230, 244, 236, 95);
         }
 
         /* Bottom floating news pill & frosted status bar */
@@ -1797,13 +3732,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             background: transparent;
             border: none;
             border-radius: 8px;
-            padding: 4px 8px;
-            color: rgba(232, 245, 238, 205);
+            padding: 5px 10px;
+            color: rgba(232, 245, 238, 215);
             font-size: 12px;
         }
         QMainWindow > QToolBar#newsToolBar QToolButton:hover {
-            background-color: transparent;
-            border-color: transparent;
+            background-color: rgba(255, 255, 255, 6);
             color: #ffffff;
         }
         QMainWindow > QStatusBar {
@@ -1816,7 +3750,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             border: none;
         }
 
-        /* Liquid Glass dropdown & context menus (painted by AuraGlassBackdrop + LiquidMenuDroplet) */
+        /* Liquid Glass dropdown & context menus (backdrop + gliding droplet painted by AuraGlassBackdrop) */
         QMenu {
             background: transparent;
             border: none;
@@ -1824,22 +3758,22 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             color: #e8f5ee;
         }
         QMenu::item {
-            background: transparent;
             padding: 6px 24px 6px 12px;
             border-radius: 7px;
-            color: #e6f4ec;
+            background: transparent;
+            color: #e8f5ee;
         }
         QMenu::item:selected {
             background: transparent;
             color: #ffffff;
         }
         QMenu::item:disabled {
-            color: rgba(232, 245, 238, 100);
+            color: rgba(232, 245, 238, 95);
         }
         QMenu::separator {
             height: 1px;
             background-color: rgba(185, 255, 225, 36);
-            margin: 5px 10px;
+            margin: 4px 8px;
         }
     )"));
     view->setStyleSheet(QStringLiteral(R"(
@@ -1855,12 +3789,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             border-radius: 5px;
         }
         QScrollBar::handle:vertical {
-            background: rgba(165, 255, 212, 95);
+            background: rgba(175, 255, 222, 102);
             min-height: 28px;
             border-radius: 5px;
         }
         QScrollBar::handle:vertical:hover {
-            background: rgba(110, 248, 180, 165);
+            background: rgba(125, 252, 192, 180);
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
         QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
@@ -1870,14 +3804,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     )"));
     view->viewport()->setAutoFillBackground(false);
 
-    // Fluid Liquid Glass hover glide + cursor caustic on home screen instance cards
-    view->viewport()->setProperty("auraLiquidAttached", true);
-    new LiquidItemViewOverlay(view, true);
-
     // Attach cached frosted glass backdrop with synced outer float + inner glass margins
     auto* glassBackdrop = new AuraGlassBackdrop(this);
     glassBackdrop->registerDock(ui->mainToolBar,
-                                { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 36 });
+                                { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 34 });
     glassBackdrop->registerDock(ui->instanceToolBar,
                                 { QMargins(6, 6, 12, 8), QMargins(10, 10, 10, 10), QMargins(16, 16, 22, 18), 18.0, false, true, 0 });
     glassBackdrop->registerDock(ui->newsToolBar,
@@ -1918,6 +3848,9 @@ void MainWindow::retranslateUi()
         ui->actionAccountsButton->setText(profileLabel);
     }
 
+    if (!m_selectedInstance) {
+        renameButton->setText(tr("No Instance"));
+    }
     changeIconButton->setToolTip(ui->actionChangeInstIcon->toolTip());
     renameButton->setToolTip(ui->actionRenameInstance->toolTip());
 
@@ -2297,13 +4230,13 @@ QString intListToString(const QList<int>& list)
     return slist.join(',');
 }
 
-void MainWindow::onCatToggled(bool)
+void MainWindow::onCatToggled([[maybe_unused]] bool state)
 {
     setCatBackground(false);
     APPLICATION->settings()->set("TheCat", false);
 }
 
-void MainWindow::setCatBackground(bool)
+void MainWindow::setCatBackground([[maybe_unused]] bool enabled)
 {
     view->setPaintCat(false);
     view->viewport()->repaint();
@@ -3171,8 +5104,9 @@ void MainWindow::selectionBad()
     ui->instanceToolBar->setEnabled(false);
     setInstanceActionsEnabled(false);
     updateLaunchButton();
-    renameButton->setText(tr("Rename Instance"));
-    updateInstanceToolIcon("grass");
+    renameButton->setText(tr("No Instance"));
+    m_currentInstIcon.clear();
+    changeIconButton->setIcon(APPLICATION->logo());
 
     // ...and then see if we can enable the previously selected instance
     setSelectedInstanceById(APPLICATION->settings()->get("SelectedInstance").toString());
