@@ -205,17 +205,18 @@ QString profileInUseFilter(const QString& profile, bool used)
     }
 }
 
-// Fast cached frosted-glass blur: downscales once to 1/8 size, runs 2-pass box blur,
-// then smoothly upscales. Only runs on window startup/resize (< 1ms on low-end CPUs).
-QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
+// One-time compact frosted-glass kernel (240x135 = ~129 KB RAM).
+// Computed once at startup so the full wallpaper image is immediately freed and
+// window resizing never re-runs CPU box blur on low-end PCs.
+QImage makeCompactBlurredBackdrop(const QImage& src)
 {
-    if (src.isNull() || targetSize.width() <= 0 || targetSize.height() <= 0) {
+    if (src.isNull()) {
         return {};
     }
 
-    const int smallW = qMax(16, targetSize.width() / 8);
-    const int smallH = qMax(16, targetSize.height() / 8);
-    QImage img = src.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+    constexpr int smallW = 240;
+    constexpr int smallH = 135;
+    QImage img = src.scaled(smallW, smallH, Qt::IgnoreAspectRatio, Qt::FastTransformation)
                      .convertToFormat(QImage::Format_ARGB32);
 
     constexpr int radius = 3;
@@ -223,7 +224,6 @@ QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
     QImage tmp(smallW, smallH, QImage::Format_ARGB32);
 
     for (int pass = 0; pass < 2; ++pass) {
-        // Horizontal pass
         for (int y = 0; y < smallH; ++y) {
             const QRgb* inLine = reinterpret_cast<const QRgb*>(img.constScanLine(y));
             QRgb* outLine = reinterpret_cast<QRgb*>(tmp.scanLine(y));
@@ -239,7 +239,6 @@ QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
                 outLine[x] = qRgba(r / kernel, g / kernel, b / kernel, 255);
             }
         }
-        // Vertical pass
         for (int y = 0; y < smallH; ++y) {
             QRgb* outLine = reinterpret_cast<QRgb*>(img.scanLine(y));
             for (int x = 0; x < smallW; ++x) {
@@ -256,7 +255,7 @@ QImage makeFrostedBlur(const QImage& src, const QSize& targetSize)
         }
     }
 
-    return img.scaled(targetSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    return img;
 }
 
 QColor blendColor(const QColor& a, const QColor& b, qreal t)
@@ -844,16 +843,24 @@ void paintGlassDialogBackdrop(QPainter* painter, QWidget* dialog, QMainWindow* m
 
     painter->save();
 
-    // 1. Pre-blurred aurora backdrop (fallback full-rect, then pixel-aligned slice over MainWindow)
+    // 1. Single-pass pre-blurred aurora backdrop (zero double-blit overhead on low-end GPUs)
     if (!blurredBg.isNull()) {
-        painter->drawPixmap(rect, blurredBg, blurredBg.rect());
+        bool drewAligned = false;
         if (mainWin && mainWin->isVisible() && blurredBg.size() == mainWin->size()) {
             const QPoint offset = dialog->mapToGlobal(QPoint(0, 0)) - mainWin->mapToGlobal(QPoint(0, 0));
             const QRect winInDialog = mainWin->rect().translated(-offset);
             const QRect localOverlap = rect.intersected(winInDialog);
-            if (!localOverlap.isEmpty()) {
+            if (localOverlap == rect) {
+                painter->drawPixmap(rect, blurredBg, rect.translated(offset));
+                drewAligned = true;
+            } else if (!localOverlap.isEmpty()) {
+                painter->fillRect(rect, QColor(10, 18, 26));
                 painter->drawPixmap(localOverlap, blurredBg, localOverlap.translated(offset));
+                drewAligned = true;
             }
+        }
+        if (!drewAligned) {
+            painter->drawPixmap(rect, blurredBg, blurredBg.rect());
         }
     } else {
         painter->fillRect(rect, QColor(10, 18, 26));
@@ -1508,9 +1515,12 @@ QRectF computeAnimatedDropletRect(const DockLiquidState& st, const QRectF& panel
 
 class AuraGlassBackdrop : public QObject {
    public:
-    explicit AuraGlassBackdrop(QMainWindow* window)
-        : QObject(window), m_window(window), m_sourceImage(QStringLiteral(":/background.png"))
+    explicit AuraGlassBackdrop(QMainWindow* window) : QObject(window), m_window(window)
     {
+        // Decode & blur once to a tiny 240x135 buffer, then drop the full-res QImage immediately.
+        const QImage rawBg(QStringLiteral(":/background.png"));
+        m_smallBlur = makeCompactBlurredBackdrop(rawBg);
+
         m_uiAnimTimer = new QTimer(this);
         m_uiAnimTimer->setInterval(16);
         connect(m_uiAnimTimer, &QTimer::timeout, this, &AuraGlassBackdrop::tickUiAnimations);
@@ -1601,7 +1611,6 @@ class AuraGlassBackdrop : public QObject {
             case QEvent::Polish:
             case QEvent::PolishRequest:
             case QEvent::ChildPolished:
-            case QEvent::ChildAdded:
             case QEvent::LayoutRequest:
             case QEvent::StyleChange:
             case QEvent::FontChange:
@@ -1774,18 +1783,9 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 1b. Fast O(1) hover tracking & horizontal toolbar alignment guard for child widgets inside registered docks
+        // 1b. Fast O(1) hover tracking for child widgets inside registered docks
         if (QWidget* parentDock = findRegisteredDock(widget)) {
-            if (et == QEvent::Move || et == QEvent::Resize) {
-                if (!m_inHorizontalLayout) {
-                    if (auto* tb = qobject_cast<QToolBar*>(parentDock)) {
-                        if (tb->orientation() == Qt::Horizontal && !tb->isFloating()
-                            && widget->objectName() != QLatin1String("qt_toolbar_ext_button")) {
-                            scheduleLayoutFix(parentDock);
-                        }
-                    }
-                }
-            } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
+            if (et == QEvent::Leave || et == QEvent::HoverLeave) {
                 scheduleDockLeaveCheck(parentDock);
                 if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
                     handleWidgetHoverLeave(btn);
@@ -1853,152 +1853,31 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 3. Inside glass dialogs, secondary windows, and combo dropdown popups:
-        //    keep scroll areas transparent AND drive smooth Liquid Glass hover across ALL controls!
+        // 3. Inside glass dialogs and secondary windows:
+        //    keep scroll areas & tab pages transparent with zero Paint-interception overhead so
+        //    Modrinth, CurseForge, FTB, and Settings render and load at full native Release speed.
         QWidget* topWin = widget->window();
-        const bool inGlassSubWin = topWin && topWin != m_window && topWin->property("auraGlassApplied").toBool();
-        const bool inComboPopup = topWin && topWin->inherits("QComboBoxPrivateContainer");
-        if (!inGlassSubWin && !inComboPopup) {
+        if (!topWin || topWin == m_window || !topWin->property("auraGlassApplied").toBool()) {
             return false;
         }
 
-        // 3a. Preserve Build #15 transparent scroll areas & tab pages + enable WA_Hover on newly added interactive children
-        if (et == QEvent::Show || et == QEvent::Polish || et == QEvent::ChildAdded) {
-            if (inGlassSubWin) {
-                if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
-                    makeScrollAreaTransparent(scrollArea);
-                } else if (auto* tabWidget = qobject_cast<QTabWidget*>(widget)) {
-                    for (int i = 0; i < tabWidget->count(); ++i) {
-                        clearOpaqueWidgetBackground(tabWidget->widget(i));
-                    }
-                    if (tabWidget->tabBar()) {
-                        enableLiquidHoverOnWidget(tabWidget->tabBar());
-                    }
-                } else if (auto* parentScroll = qobject_cast<QScrollArea*>(widget->parentWidget())) {
-                    if (parentScroll->viewport() == widget) {
-                        makeScrollAreaTransparent(parentScroll);
-                    }
-                } else if (QWidget* parentWidget = widget->parentWidget()) {
-                    if (auto* grandScroll = qobject_cast<QScrollArea*>(parentWidget->parentWidget())) {
-                        if (grandScroll->viewport() == parentWidget && grandScroll->widget() == widget) {
-                            makeScrollAreaTransparent(grandScroll);
-                        }
+        if (et == QEvent::Show || et == QEvent::Polish) {
+            if (auto* scrollArea = qobject_cast<QScrollArea*>(widget)) {
+                makeScrollAreaTransparent(scrollArea);
+            } else if (auto* tabWidget = qobject_cast<QTabWidget*>(widget)) {
+                for (int i = 0; i < tabWidget->count(); ++i) {
+                    clearOpaqueWidgetBackground(tabWidget->widget(i));
+                }
+            } else if (auto* parentScroll = qobject_cast<QScrollArea*>(widget->parentWidget())) {
+                if (parentScroll->viewport() == widget) {
+                    makeScrollAreaTransparent(parentScroll);
+                }
+            } else if (QWidget* parentWidget = widget->parentWidget()) {
+                if (auto* grandScroll = qobject_cast<QScrollArea*>(parentWidget->parentWidget())) {
+                    if (grandScroll->viewport() == parentWidget && grandScroll->widget() == widget) {
+                        makeScrollAreaTransparent(grandScroll);
                     }
                 }
-            }
-            if (auto* iv = qobject_cast<QAbstractItemView*>(widget)) {
-                enableLiquidHoverOnItemView(iv);
-            } else if (qobject_cast<QTabBar*>(widget) || qobject_cast<QPushButton*>(widget)
-                       || qobject_cast<QToolButton*>(widget) || qobject_cast<QComboBox*>(widget)
-                       || qobject_cast<QGroupBox*>(widget)) {
-                enableLiquidHoverOnWidget(widget);
-            }
-            return false;
-        }
-
-        // 3b. Gliding Liquid Glass droplet on ALL QTabBars inside dialogs/sub-windows
-        if (auto* tabBar = qobject_cast<QTabBar*>(widget)) {
-            if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
-                handleTabBarHoverMove(tabBar);
-            } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
-                handleGlideLeave(tabBar);
-            } else if (et == QEvent::Hide) {
-                m_glideStates.remove(tabBar);
-            } else if (et == QEvent::Paint) {
-                auto git = m_glideStates.find(tabBar);
-                if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
-                    GlideLiquidState& gs = git.value();
-                    const QRectF safe = QRectF(tabBar->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-                    const QRectF dropRect = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, false, 0.52);
-                    const QPointF cPos = gs.cursorPos;
-                    const qreal dAlpha = gs.dropAlpha;
-                    gs.lastPaintedDropRect = dropRect;
-                    {
-                        ScopedPostPaintGuard guard(m_postPaintTarget, tabBar);
-                        QCoreApplication::sendEvent(tabBar, event);
-                    }
-                    QPainter painter(tabBar);
-                    paintLiquidLensOverlay(&painter, dropRect, 10.0, cPos, dAlpha, false, true);
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        // 3c. Gliding Liquid Glass highlight pill on ALL Sidebar Lists, Pack Lists, Tables, Trees & Combo Dropdowns
-        if (auto* itemView = qobject_cast<QAbstractItemView*>(widget->parentWidget())) {
-            if (itemView->viewport() == widget && qobject_cast<InstanceView*>(itemView) == nullptr) {
-                if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
-                    handleListViewportHoverMove(itemView, widget);
-                } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
-                    handleGlideLeave(widget);
-                } else if (et == QEvent::Hide || et == QEvent::Resize) {
-                    m_glideStates.remove(widget);
-                } else if (et == QEvent::Paint) {
-                    auto git = m_glideStates.find(widget);
-                    if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
-                        GlideLiquidState& gs = git.value();
-                        const QRectF safe = QRectF(widget->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
-                        const QRectF dropRect = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, true, 0.42);
-                        const QPointF cPos = gs.cursorPos;
-                        const qreal dAlpha = gs.dropAlpha;
-                        const qreal cRadius = gs.cornerRadius;
-                        gs.lastPaintedDropRect = dropRect;
-                        {
-                            ScopedPostPaintGuard guard(m_postPaintTarget, widget);
-                            QCoreApplication::sendEvent(widget, event);
-                        }
-                        QPainter painter(widget);
-                        paintLiquidLensOverlay(&painter, dropRect, cRadius, cPos, dAlpha, false, true);
-                        return true;
-                    }
-                }
-                return false;
-            }
-        }
-
-        // 3d. Smooth Liquid Glass hover caustic & specular rim on ALL Buttons, ComboBoxes & GroupBox Cards
-        if (inGlassSubWin) {
-            const bool isPushOrTool = (qobject_cast<QPushButton*>(widget) != nullptr) || (qobject_cast<QToolButton*>(widget) != nullptr);
-            const bool isCombo = !isPushOrTool && (qobject_cast<QComboBox*>(widget) != nullptr);
-            const bool isGroupBox = !isPushOrTool && !isCombo && (qobject_cast<QGroupBox*>(widget) != nullptr);
-
-            if (isPushOrTool || isCombo || isGroupBox) {
-                if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
-                    if (widget->isEnabled()) {
-                        handleWidgetHoverMove(widget, isGroupBox);
-                    }
-                } else if (et == QEvent::Leave || et == QEvent::HoverLeave) {
-                    handleWidgetHoverLeave(widget);
-                } else if (et == QEvent::Hide || (et == QEvent::EnabledChange && !widget->isEnabled())) {
-                    m_widgetStates.remove(widget);
-                } else if (et == QEvent::Paint) {
-                    auto wit = m_widgetStates.constFind(widget);
-                    if (wit != m_widgetStates.cend() && wit.value().hoverAlpha > 0.01) {
-                        const WidgetLiquidState st = wit.value();
-                        {
-                            ScopedPostPaintGuard guard(m_postPaintTarget, widget);
-                            QCoreApplication::sendEvent(widget, event);
-                        }
-                        QPainter painter(widget);
-                        if (isGroupBox) {
-                            paintGroupBoxRimCatch(&painter, static_cast<QGroupBox*>(widget), st.cursorPos, st.hoverAlpha);
-                        } else {
-                            bool isAccent = false;
-                            qreal radius = 10.0;
-                            if (auto* pb = qobject_cast<QPushButton*>(widget)) {
-                                isAccent = pb->isDefault();
-                            } else if (auto* tb = qobject_cast<QToolButton*>(widget)) {
-                                if (tb->width() >= 56 && tb->height() >= 56) {
-                                    radius = 13.0;
-                                }
-                            }
-                            paintLiquidLensOverlay(&painter, QRectF(widget->rect()), radius, st.cursorPos, st.hoverAlpha, isAccent, isCombo);
-                        }
-                        return true;
-                    }
-                }
-                return false;
             }
         }
 
@@ -2909,15 +2788,16 @@ class AuraGlassBackdrop : public QObject {
 
     void applyGlassToSubWindow(QWidget* w)
     {
-        if (!w->property("auraGlassApplied").toBool()) {
-            w->setProperty("auraGlassApplied", true);
-            w->setAutoFillBackground(false);
-            w->setStyleSheet(dialogGlassStyleSheet());
+        if (w->property("auraGlassApplied").toBool()) {
+            return;
+        }
+        w->setProperty("auraGlassApplied", true);
+        w->setAutoFillBackground(false);
+        w->setStyleSheet(dialogGlassStyleSheet());
 
-            if (auto* subMain = qobject_cast<QMainWindow*>(w)) {
-                if (subMain->centralWidget()) {
-                    subMain->centralWidget()->setAutoFillBackground(false);
-                }
+        if (auto* subMain = qobject_cast<QMainWindow*>(w)) {
+            if (subMain->centralWidget()) {
+                subMain->centralWidget()->setAutoFillBackground(false);
             }
         }
 
@@ -2928,24 +2808,6 @@ class AuraGlassBackdrop : public QObject {
             for (int i = 0; i < tabWidget->count(); ++i) {
                 clearOpaqueWidgetBackground(tabWidget->widget(i));
             }
-            if (tabWidget->tabBar()) {
-                enableLiquidHoverOnWidget(tabWidget->tabBar());
-            }
-        }
-        for (auto* iv : w->findChildren<QAbstractItemView*>()) {
-            enableLiquidHoverOnItemView(iv);
-        }
-        for (auto* pb : w->findChildren<QPushButton*>()) {
-            enableLiquidHoverOnWidget(pb);
-        }
-        for (auto* tb : w->findChildren<QToolButton*>()) {
-            enableLiquidHoverOnWidget(tb);
-        }
-        for (auto* cb : w->findChildren<QComboBox*>()) {
-            enableLiquidHoverOnWidget(cb);
-        }
-        for (auto* gb : w->findChildren<QGroupBox*>()) {
-            enableLiquidHoverOnWidget(gb);
         }
         for (auto* menu : w->findChildren<QMenu*>()) {
             prepareMenu(menu);
@@ -2959,7 +2821,7 @@ class AuraGlassBackdrop : public QObject {
         }
         widget->setProperty("auraLayoutFixQueued", true);
         QPointer<QWidget> guardedWidget(widget);
-        QTimer::singleShot(0, this, [this, guardedWidget]() {
+        QTimer::singleShot(16, this, [this, guardedWidget]() {
             if (!guardedWidget) {
                 return;
             }
@@ -3153,23 +3015,7 @@ class AuraGlassBackdrop : public QObject {
                 x += w + spacing;
             }
         } else {
-            // Very narrow window: keep Qt's overflow handling horizontally, but still center vertically inside panelRect
-            for (QObject* child : toolbar->children()) {
-                auto* cw = qobject_cast<QWidget*>(child);
-                if (!cw || !cw->isVisible()) {
-                    continue;
-                }
-                QRect g = cw->geometry();
-                if (g.width() <= 0 || g.height() <= 0) {
-                    continue;
-                }
-                const int h = (cw->objectName() == QLatin1String("qt_toolbar_ext_button")) ? qMin(g.height(), maxBtnH) : maxBtnH;
-                const int y = panelTop + (panelH - h) / 2;
-                const QRect targetRect(g.left(), y, g.width(), h);
-                if (g != targetRect) {
-                    cw->setGeometry(targetRect);
-                }
-            }
+            // Narrow window: let Qt's native QToolBarLayout handle overflow cleanly without fighting it
         }
 
         m_inHorizontalLayout = false;
@@ -3203,7 +3049,7 @@ class AuraGlassBackdrop : public QObject {
 
     void ensureCache()
     {
-        if (!m_window || m_sourceImage.isNull()) {
+        if (!m_window || m_smallBlur.isNull()) {
             return;
         }
         const QSize sz = m_window->size();
@@ -3211,12 +3057,12 @@ class AuraGlassBackdrop : public QObject {
             return;
         }
         m_cachedSize = sz;
-        m_blurredBg = QPixmap::fromImage(makeFrostedBlur(m_sourceImage, sz));
+        m_blurredBg = QPixmap::fromImage(m_smallBlur.scaled(sz, Qt::IgnoreAspectRatio, Qt::SmoothTransformation));
         m_window->setProperty("auraGlassPixmap", QVariant::fromValue(m_blurredBg));
     }
 
     QMainWindow* m_window = nullptr;
-    QImage m_sourceImage;
+    QImage m_smallBlur;
     QPixmap m_blurredBg;
     QSize m_cachedSize;
     QHash<QWidget*, GlassDockConfig> m_docks;
@@ -3649,14 +3495,17 @@ class RustAutoSetupDialog : public QDialog {
 
     void step1EnsureElyhorizon();
     void downloadLatestElyhorizon();
-    void step2RegisterClientBuild();
-    void step3EnsureMinecraft263();
+    void step2EnsureHorizonVersion();
+    void installHorizonBaseVersion(const QString& channelArg, bool allowNightlyFallback);
+    void step3RegisterClientBuild();
+    void step4EnsureMinecraft263();
     void downloadVanillaMinecraft263(const QString& targetMcDir);
     void download263Manifest(const QString& targetMcDir, const QUrl& versionUrl);
     void startParallelDownloadQueue(const QString& targetMcDir, const QString& stageDetailPrefix);
     void pumpDownloadQueue(const QString& targetMcDir, const QString& stageDetailPrefix);
-    void step4PrepareRustAssets(const QString& mcDir);
-    void step5LaunchRustEdition();
+    void step5PrepareRustAssets(const QString& mcDir);
+    void installHorizonJavaAndRetryPrepare(const QString& mcDir);
+    void step6LaunchRustEdition();
     void runAccountSignIn(bool useElyBy);
     void openElyhorizonFallback();
 
@@ -3668,6 +3517,8 @@ class RustAutoSetupDialog : public QDialog {
     bool m_forcePrepare = false;
     bool m_cancelled = false;
     bool m_finished = false;
+    bool m_triedJavaInstall = false;
+    bool m_triedBaseVersionInstall = false;
 
     QString m_launcherExe;
     QString m_clientExe;
@@ -4816,7 +4667,7 @@ void RustAutoSetupDialog::step1EnsureElyhorizon()
     if (!m_mgr || m_cancelled) {
         return;
     }
-    setStage(QObject::tr("Step 1 of 5 — Checking Elyhorizon Engine"),
+    setStage(QObject::tr("Step 1 of 6 — Checking Elyhorizon Engine"),
              QObject::tr("Looking for horizon-launcher.exe and horizon-client.exe..."), true);
 
     if (m_mgr->hasCompleteElyhorizonBinaries()) {
@@ -4824,7 +4675,7 @@ void RustAutoSetupDialog::step1EnsureElyhorizon()
         m_elyDir = QFileInfo(m_launcherExe).absolutePath();
         m_clientExe = QDir(m_elyDir).filePath(QStringLiteral("horizon-client.exe"));
         logLine(QObject::tr("Found Elyhorizon at: %1").arg(QDir::toNativeSeparators(m_elyDir)));
-        step2RegisterClientBuild();
+        step2EnsureHorizonVersion();
         return;
     }
 
@@ -4837,7 +4688,7 @@ void RustAutoSetupDialog::downloadLatestElyhorizon()
     if (!m_mgr || m_cancelled) {
         return;
     }
-    setStage(QObject::tr("Step 1 of 5 — Downloading Elyhorizon"),
+    setStage(QObject::tr("Step 1 of 6 — Downloading Elyhorizon"),
              QObject::tr("Querying latest kkerneldev/Elyhorizon release on GitHub..."), true);
 
     QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
@@ -4961,7 +4812,7 @@ void RustAutoSetupDialog::downloadLatestElyhorizon()
                 return;
             }
 
-            setStage(QObject::tr("Step 1 of 5 — Extracting Elyhorizon"),
+            setStage(QObject::tr("Step 1 of 6 — Extracting Elyhorizon"),
                      QObject::tr("Extracting horizon-launcher.exe and horizon-client.exe..."), true);
             QCoreApplication::processEvents();
 
@@ -5027,12 +4878,113 @@ void RustAutoSetupDialog::downloadLatestElyhorizon()
             m_launcherExe = dstL;
             m_clientExe = dstC;
             logLine(QObject::tr("Installed Elyhorizon %1 into %2").arg(remoteTag, QDir::toNativeSeparators(targetDir)));
-            step2RegisterClientBuild();
+            step2EnsureHorizonVersion();
         });
     });
 }
 
-void RustAutoSetupDialog::step2RegisterClientBuild()
+void RustAutoSetupDialog::step2EnsureHorizonVersion()
+{
+    if (!m_mgr || m_cancelled) {
+        return;
+    }
+
+    setStage(QObject::tr("Step 2 of 6 — Checking Horizon Base Version"),
+             QObject::tr("Checking if a Horizon release or Nightly is installed on this PC..."), true);
+
+    auto* proc = new QProcess(this);
+    m_activeProc = proc;
+    proc->setWorkingDirectory(m_elyDir);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+
+    auto outBuf = std::make_shared<QByteArray>();
+    connect(proc, &QProcess::readyRead, this, [proc, outBuf]() { outBuf->append(proc->readAll()); });
+    connect(proc, &QProcess::finished, this, [this, proc, outBuf](int code, QProcess::ExitStatus st) {
+        outBuf->append(proc->readAll());
+        proc->deleteLater();
+        if (m_cancelled) {
+            return;
+        }
+        const QString outStr = QString::fromUtf8(*outBuf).trimmed();
+        const QString low = outStr.toLower();
+        const bool noVersion = (st != QProcess::NormalExit || code != 0)
+                               || outStr.isEmpty()
+                               || low.contains(QLatin1String("no version"))
+                               || low.contains(QLatin1String("none installed"))
+                               || low.contains(QLatin1String("not installed"));
+        if (noVersion) {
+            logLine(QObject::tr("No Horizon base version installed yet — installing latest Horizon release..."));
+            installHorizonBaseVersion(QStringLiteral("latest"), true);
+        } else {
+            logLine(QObject::tr("Horizon base version already installed."));
+            step3RegisterClientBuild();
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        proc->deleteLater();
+        if (!m_cancelled) {
+            installHorizonBaseVersion(QStringLiteral("latest"), true);
+        }
+    });
+
+    proc->start(m_launcherExe, { QStringLiteral("list") });
+}
+
+void RustAutoSetupDialog::installHorizonBaseVersion(const QString& channelArg, bool allowNightlyFallback)
+{
+    if (!m_mgr || m_cancelled) {
+        return;
+    }
+    m_triedBaseVersionInstall = true;
+    setStage(QObject::tr("Step 2 of 6 — Installing Horizon Base Version"),
+             QObject::tr("Running horizon-launcher install %1 (one-time fresh-PC setup)...").arg(channelArg), true);
+    logLine(QObject::tr("Running: horizon-launcher.exe install %1").arg(channelArg));
+
+    auto* proc = new QProcess(this);
+    m_activeProc = proc;
+    proc->setWorkingDirectory(m_elyDir);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+
+    connect(proc, &QProcess::readyRead, this, [this, proc]() {
+        for (const QString& line : QString::fromUtf8(proc->readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            logLine(line);
+        }
+    });
+
+    connect(proc, &QProcess::finished, this, [this, proc, channelArg, allowNightlyFallback](int exitCode, QProcess::ExitStatus status) {
+        for (const QString& line : QString::fromUtf8(proc->readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            logLine(line);
+        }
+        proc->deleteLater();
+        if (m_cancelled) {
+            return;
+        }
+        if (status == QProcess::NormalExit && exitCode == 0) {
+            logLine(QObject::tr("Installed Horizon base version (%1) successfully.").arg(channelArg));
+            step3RegisterClientBuild();
+            return;
+        }
+        if (allowNightlyFallback && channelArg != QLatin1String("nightly")) {
+            logLine(QObject::tr("install %1 returned code %2 — retrying with nightly...").arg(channelArg).arg(exitCode));
+            installHorizonBaseVersion(QStringLiteral("nightly"), false);
+            return;
+        }
+        failWithMessage(QObject::tr("Could Not Install Horizon Version (Exit Code %1)").arg(exitCode),
+                        QObject::tr("Failed to download a Horizon base version. Check your internet connection, click Retry, or open Elyhorizon."));
+    });
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        const QString err = proc->errorString();
+        proc->deleteLater();
+        if (!m_cancelled) {
+            failWithMessage(QObject::tr("Install Failed"), err);
+        }
+    });
+
+    proc->start(m_launcherExe, { QStringLiteral("install"), channelArg });
+}
+
+void RustAutoSetupDialog::step3RegisterClientBuild()
 {
     if (!m_mgr || m_cancelled) {
         return;
@@ -5040,11 +4992,11 @@ void RustAutoSetupDialog::step2RegisterClientBuild()
 
     if (m_mgr->isClientBuildRegistered() && !m_forcePrepare) {
         logLine(QObject::tr("Bundled Elyhorizon client build is already registered."));
-        step3EnsureMinecraft263();
+        step4EnsureMinecraft263();
         return;
     }
 
-    setStage(QObject::tr("Step 2 of 5 — Registering Rust Client Build"),
+    setStage(QObject::tr("Step 3 of 6 — Registering Elyhorizon Client Build"),
              QObject::tr("Importing bundled horizon-client.exe into Elyhorizon..."), true);
 
     auto* proc = new QProcess(this);
@@ -5063,21 +5015,21 @@ void RustAutoSetupDialog::step2RegisterClientBuild()
             m_mgr->markClientBuildRegistered(m_elyDir, m_clientExe);
             logLine(QObject::tr("Registered bundled Elyhorizon client build."));
         } else {
-            logLine(QObject::tr("import-build returned code %1 (continuing with bundled build).").arg(code));
+            logLine(QObject::tr("import-build returned code %1 (continuing).").arg(code));
         }
-        step3EnsureMinecraft263();
+        step4EnsureMinecraft263();
     });
     connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
         proc->deleteLater();
         if (!m_cancelled) {
-            step3EnsureMinecraft263();
+            step4EnsureMinecraft263();
         }
     });
 
     proc->start(m_launcherExe, { QStringLiteral("import-build"), m_clientExe, QStringLiteral("--trust-unsigned") });
 }
 
-void RustAutoSetupDialog::step3EnsureMinecraft263()
+void RustAutoSetupDialog::step4EnsureMinecraft263()
 {
     if (!m_mgr || m_cancelled) {
         return;
@@ -5085,17 +5037,17 @@ void RustAutoSetupDialog::step3EnsureMinecraft263()
 
     if (!m_forcePrepare && m_mgr->hasPreparedHorizonResources()) {
         logLine(QObject::tr("Prepared Minecraft 26.3 Rust assets already exist on this PC."));
-        step5LaunchRustEdition();
+        step6LaunchRustEdition();
         return;
     }
 
-    setStage(QObject::tr("Step 3 of 5 — Locating Minecraft 26.3 Files"),
+    setStage(QObject::tr("Step 4 of 6 — Locating Minecraft 26.3 Files"),
              QObject::tr("Checking Aura Launcher and standard .minecraft folders..."), true);
 
     const QString existing263 = m_mgr->autoDetectMinecraft263Dir(nullptr);
     if (!existing263.isEmpty()) {
         logLine(QObject::tr("Found Minecraft 26.3 files at: %1").arg(QDir::toNativeSeparators(existing263)));
-        step4PrepareRustAssets(existing263);
+        step5PrepareRustAssets(existing263);
         return;
     }
 
@@ -5109,7 +5061,7 @@ void RustAutoSetupDialog::downloadVanillaMinecraft263(const QString& targetMcDir
     if (m_cancelled) {
         return;
     }
-    setStage(QObject::tr("Step 3 of 5 — Downloading Minecraft 26.3"),
+    setStage(QObject::tr("Step 4 of 6 — Downloading Minecraft 26.3"),
              QObject::tr("Fetching official Mojang version manifest..."), true);
 
     QNetworkRequest req(QUrl(QStringLiteral("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")));
@@ -5157,7 +5109,7 @@ void RustAutoSetupDialog::download263Manifest(const QString& targetMcDir, const 
     if (m_cancelled) {
         return;
     }
-    setStage(QObject::tr("Step 3 of 5 — Downloading Minecraft 26.3"),
+    setStage(QObject::tr("Step 4 of 6 — Downloading Minecraft 26.3"),
              QObject::tr("Fetching Minecraft 26.3 metadata & asset index..."), true);
 
     QNetworkRequest req(versionUrl);
@@ -5326,12 +5278,12 @@ void RustAutoSetupDialog::startParallelDownloadQueue(const QString& targetMcDir,
     if (m_dlTotalFiles == 0) {
         writeUtf8File(QDir(targetMcDir).filePath(QStringLiteral(".mc263-complete")), QStringLiteral("26.3\n"));
         logLine(QObject::tr("All Minecraft 26.3 files already cached."));
-        step4PrepareRustAssets(targetMcDir);
+        step5PrepareRustAssets(targetMcDir);
         return;
     }
 
     logLine(QObject::tr("Downloading %1 Minecraft 26.3 files from Mojang CDN...").arg(m_dlTotalFiles));
-    setStage(QObject::tr("Step 3 of 5 — Downloading Minecraft 26.3"),
+    setStage(QObject::tr("Step 4 of 6 — Downloading Minecraft 26.3"),
              QObject::tr("%1 (0 / %2 files)...").arg(stageDetailPrefix).arg(m_dlTotalFiles), false);
     m_progress->setRange(0, m_dlTotalFiles);
     m_progress->setValue(0);
@@ -5446,19 +5398,19 @@ void RustAutoSetupDialog::pumpDownloadQueue(const QString& targetMcDir, const QS
                         logLine(QObject::tr("Finished downloading Minecraft 26.3 (%1 files, %2 MB).")
                                     .arg(m_dlCompletedFiles)
                                     .arg(m_dlCompletedBytes / (1024.0 * 1024.0), 0, 'f', 1));
-                        step4PrepareRustAssets(targetMcDir);
+                        step5PrepareRustAssets(targetMcDir);
                     }
                 });
     }
 }
 
-void RustAutoSetupDialog::step4PrepareRustAssets(const QString& mcDir)
+void RustAutoSetupDialog::step5PrepareRustAssets(const QString& mcDir)
 {
     if (m_cancelled) {
         return;
     }
     m_preparedMcDir = mcDir;
-    setStage(QObject::tr("Step 4 of 5 — Preparing Minecraft Rust Edition"),
+    setStage(QObject::tr("Step 5 of 6 — Preparing Minecraft Rust Edition"),
              QObject::tr("Building Rust textures, sounds & data from %1 (first run may take 1–2 minutes)...")
                  .arg(QDir::toNativeSeparators(mcDir)),
              true);
@@ -5482,7 +5434,7 @@ void RustAutoSetupDialog::step4PrepareRustAssets(const QString& mcDir)
         }
     });
 
-    connect(proc, &QProcess::finished, this, [this, proc, outAccum](int exitCode, QProcess::ExitStatus status) {
+    connect(proc, &QProcess::finished, this, [this, proc, outAccum, mcDir](int exitCode, QProcess::ExitStatus status) {
         const QByteArray tail = proc->readAll();
         outAccum->append(tail);
         for (const QString& line : QString::fromUtf8(tail).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
@@ -5495,7 +5447,7 @@ void RustAutoSetupDialog::step4PrepareRustAssets(const QString& mcDir)
         if (status == QProcess::NormalExit && exitCode == 0) {
             logLine(QObject::tr("Minecraft Rust Edition preparation completed successfully!"));
             if (m_launchAfterSetup) {
-                step5LaunchRustEdition();
+                step6LaunchRustEdition();
             } else {
                 m_finished = true;
                 m_stageLabel->setText(QObject::tr("Minecraft Rust Edition Is Ready!"));
@@ -5508,6 +5460,16 @@ void RustAutoSetupDialog::step4PrepareRustAssets(const QString& mcDir)
         }
 
         const QString low = QString::fromUtf8(*outAccum).toLower();
+        if (!m_triedBaseVersionInstall
+            && (low.contains(QLatin1String("no version")) || low.contains(QLatin1String("install latest")))) {
+            logLine(QObject::tr("Horizon base version missing — installing automatically..."));
+            installHorizonBaseVersion(QStringLiteral("latest"), true);
+            return;
+        }
+        if (!m_triedJavaInstall && (low.contains(QLatin1String("java")) || low.contains(QLatin1String("jdk")))) {
+            installHorizonJavaAndRetryPrepare(mcDir);
+            return;
+        }
         if (low.contains(QLatin1String("account")) || low.contains(QLatin1String("sign in"))
             || low.contains(QLatin1String("sign-in")) || low.contains(QLatin1String("owner"))) {
             showSignInPrompt(QObject::tr("Sign in with Ely.by or Microsoft to finish preparing and launching Rust Edition."));
@@ -5529,12 +5491,59 @@ void RustAutoSetupDialog::step4PrepareRustAssets(const QString& mcDir)
     proc->start(m_launcherExe, { QStringLiteral("prepare"), QStringLiteral("--minecraft"), mcDir });
 }
 
-void RustAutoSetupDialog::step5LaunchRustEdition()
+void RustAutoSetupDialog::installHorizonJavaAndRetryPrepare(const QString& mcDir)
+{
+    if (m_cancelled) {
+        return;
+    }
+    m_triedJavaInstall = true;
+    setStage(QObject::tr("Step 5 of 6 — Installing Java 25 for Preparation"),
+             QObject::tr("Fresh PC detected without Java 25 — installing Horizon's managed Java runtime..."), true);
+    logLine(QObject::tr("Running: horizon-launcher.exe java install"));
+
+    auto* proc = new QProcess(this);
+    m_activeProc = proc;
+    proc->setWorkingDirectory(m_elyDir);
+    proc->setProcessChannelMode(QProcess::MergedChannels);
+
+    connect(proc, &QProcess::readyRead, this, [this, proc]() {
+        for (const QString& line : QString::fromUtf8(proc->readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            logLine(line);
+        }
+    });
+    connect(proc, &QProcess::finished, this, [this, proc, mcDir](int exitCode, QProcess::ExitStatus status) {
+        for (const QString& line : QString::fromUtf8(proc->readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            logLine(line);
+        }
+        proc->deleteLater();
+        if (m_cancelled) {
+            return;
+        }
+        if (status == QProcess::NormalExit && exitCode == 0) {
+            logLine(QObject::tr("Java 25 installed — resuming Rust Edition preparation..."));
+            step5PrepareRustAssets(mcDir);
+        } else {
+            failWithMessage(QObject::tr("Java 25 Install Failed (Exit Code %1)").arg(exitCode),
+                            QObject::tr("Horizon needs Java 25 once to prepare assets. Click Retry or open Elyhorizon."));
+        }
+    });
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        const QString err = proc->errorString();
+        proc->deleteLater();
+        if (!m_cancelled) {
+            failWithMessage(QObject::tr("Java 25 Install Error"), err);
+        }
+    });
+
+    proc->start(m_launcherExe, { QStringLiteral("java"), QStringLiteral("install") });
+}
+
+void RustAutoSetupDialog::step6LaunchRustEdition()
 {
     if (!m_mgr || m_cancelled) {
         return;
     }
-    setStage(QObject::tr("Step 5 of 5 — Launching Minecraft Rust Edition"),
+    setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition"),
              QObject::tr("Starting \"%1\"...").arg(m_instName), true);
     logLine(QObject::tr("Launching instance \"%1\" via Elyhorizon...").arg(m_horizonName));
 
@@ -5560,7 +5569,7 @@ void RustAutoSetupDialog::step5LaunchRustEdition()
             }
             if (needsPrepare && !self->m_forcePrepare) {
                 self->m_forcePrepare = true;
-                self->step3EnsureMinecraft263();
+                self->step2EnsureHorizonVersion();
                 return;
             }
             self->failWithMessage(QObject::tr("Launch Stopped"),
@@ -5599,9 +5608,9 @@ void RustAutoSetupDialog::runAccountSignIn(bool useElyBy)
         if (status == QProcess::NormalExit && exitCode == 0) {
             logLine(QObject::tr("Account sign-in complete! Continuing setup..."));
             if (m_mgr && !m_mgr->hasPreparedHorizonResources() && !m_preparedMcDir.isEmpty()) {
-                step4PrepareRustAssets(m_preparedMcDir);
+                step5PrepareRustAssets(m_preparedMcDir);
             } else if (m_launchAfterSetup) {
-                step5LaunchRustEdition();
+                step6LaunchRustEdition();
             } else {
                 m_finished = true;
                 m_stageLabel->setText(QObject::tr("Signed In & Ready!"));
@@ -5935,6 +5944,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     view->setFocus();
 
     retranslateUi();
+
+    // Ensure a spacious default window on brand-new PCs so all top-bar and right-dock buttons fit cleanly
+    if (APPLICATION->settings()->get(QStringLiteral("MainWindowGeometry")).toString().isEmpty()) {
+        resize(1140, 680);
+    }
 
     // Built-in default Aura Farming floating frosted-glass dock UI
     ui->mainToolBar->setIconSize(QSize(20, 20));
