@@ -125,6 +125,7 @@
 #include <QSet>
 #include <QStandardPaths>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <memory>
@@ -2851,16 +2852,16 @@ void resolveAuraAccountForRust(QString* outPlayerName, bool* outIsOfflineOrNone)
 int configuredParallelDownloads()
 {
     const int val = APPLICATION->settings()->get(QStringLiteral("NumberOfConcurrentDownloads")).toInt();
-    return qBound(8, val > 0 ? val : 16, 24);
+    return qBound(8, val > 0 ? val : 24, 32);
 }
 
 void tuneGlobalParallelDownloadsOnce()
 {
-    auto tuned = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraParallelDownloadsTuned"));
+    auto tuned = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraParallelDownloadsTunedV2"));
     if (tuned && !tuned->get().toBool()) {
         const int cur = APPLICATION->settings()->get(QStringLiteral("NumberOfConcurrentDownloads")).toInt();
-        if (cur <= 6) {
-            APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), 16);
+        if (cur < 24) {
+            APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), 24);
         }
         const int retries = APPLICATION->settings()->get(QStringLiteral("NetworkRetryLimit")).toInt();
         if (retries < 3) {
@@ -3031,20 +3032,28 @@ bool isValidPreparedResourcesDir(const QString& dirPath)
 
 QString parsePreparedPathFromOutput(const QString& output)
 {
+    static const QStringList kPrefixes = {
+        QStringLiteral("Prepared Horizon native client resources:"),
+        QStringLiteral("Saved prepared files to "),
+        QStringLiteral("Prepared resources:"),
+    };
+
     const QStringList lines = output.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
     for (int i = lines.size() - 1; i >= 0; --i) {
         const QString line = lines.at(i).trimmed();
-        const int idx = line.indexOf(QLatin1String("Saved prepared files to "), 0, Qt::CaseInsensitive);
-        if (idx >= 0) {
-            QString path = line.mid(idx + 24).trimmed();
-            while (path.endsWith(QLatin1Char('.')) || path.endsWith(QLatin1Char('"')) || path.endsWith(QLatin1Char('\''))) {
-                path.chop(1);
-            }
-            while (path.startsWith(QLatin1Char('"')) || path.startsWith(QLatin1Char('\''))) {
-                path.remove(0, 1);
-            }
-            if (!path.isEmpty() && QDir(path).exists()) {
-                return QDir::cleanPath(path);
+        for (const QString& prefix : kPrefixes) {
+            const int idx = line.indexOf(prefix, 0, Qt::CaseInsensitive);
+            if (idx >= 0) {
+                QString path = line.mid(idx + prefix.size()).trimmed();
+                while (path.endsWith(QLatin1Char('.')) || path.endsWith(QLatin1Char('"')) || path.endsWith(QLatin1Char('\''))) {
+                    path.chop(1);
+                }
+                while (path.startsWith(QLatin1Char('"')) || path.startsWith(QLatin1Char('\''))) {
+                    path.remove(0, 1);
+                }
+                if (!path.isEmpty() && QDir(path).exists()) {
+                    return QDir::cleanPath(path);
+                }
             }
         }
     }
@@ -3084,6 +3093,10 @@ QString scanNewestPreparedDir(const QStringList& searchRoots)
                 considerDir(cur.path);
                 continue;
             }
+            const QString native263 = d.filePath(QStringLiteral("horizon-client/26.3"));
+            if (QDir(native263).exists()) {
+                considerDir(native263);
+            }
             const QString dotLocal263 = d.filePath(QStringLiteral(".local/horizon-client/26.3"));
             if (QDir(dotLocal263).exists()) {
                 considerDir(dotLocal263);
@@ -3096,7 +3109,9 @@ QString scanNewestPreparedDir(const QStringList& searchRoots)
                 const QFileInfoList subdirs = d.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
                 for (const QFileInfo& fi : subdirs) {
                     const QString lower = fi.fileName().toLower();
-                    if (lower == QLatin1String("saves") || lower == QLatin1String("mc263") || lower == QLatin1String("java")) {
+                    if (lower == QLatin1String("saves") || lower == QLatin1String("mc263") || lower == QLatin1String("java")
+                        || lower == QLatin1String("assets") || lower == QLatin1String("sounds")
+                        || lower == QLatin1String("worldgen") || lower == QLatin1String("logs")) {
                         continue;
                     }
                     q.enqueue({ fi.absoluteFilePath(), cur.depth + 1 });
@@ -3114,9 +3129,9 @@ struct DownloadTaskItem {
     int retries = 0;
 };
 
-// Multi-connection HTTP Range parallel downloader for large single files (e.g., 118 MB Elyhorizon ZIP).
-// Opens 4 parallel HTTP/1.1 TCP streams directly to disk with zero RAM buffering, and seamlessly
-// falls back to single-stream HTTP/1.1 GET if the server does not advertise Accept-Ranges: bytes.
+// True Multi-Socket HTTP Range Parallel Downloader for large single files (e.g., 118 MB Elyhorizon ZIP).
+// Creates a dedicated QNetworkAccessManager per chunk so Qt 6's 6-connection-per-host cap is completely bypassed,
+// opening up to 8 genuine simultaneous TCP streams directly to disk with per-chunk resume-in-place retries and zero RAM buffering.
 class ParallelFileDownloader : public QObject {
    public:
     ParallelFileDownloader(QObject* parent,
@@ -3124,13 +3139,13 @@ class ParallelFileDownloader : public QObject {
                            const QString& destPath,
                            qint64 hintSize,
                            int numParts,
-                           std::function<void(qint64 received, qint64 total)> onProgress,
+                           std::function<void(qint64 received, qint64 total, double mbPerSec)> onProgress,
                            std::function<void(bool ok, const QString& errorStr, bool canceled)> onFinished)
         : QObject(parent),
           m_url(url),
           m_destPath(destPath),
           m_totalSize(hintSize),
-          m_numParts(qBound(1, numParts, 6)),
+          m_numParts(qBound(1, numParts, 8)),
           m_onProgress(std::move(onProgress)),
           m_onFinished(std::move(onFinished))
     {
@@ -3140,6 +3155,7 @@ class ParallelFileDownloader : public QObject {
 
     void start()
     {
+        m_totalClock.start();
         m_progressClock.start();
         QDir().mkpath(QFileInfo(m_destPath).absolutePath());
         QFile::remove(m_destPath);
@@ -3149,29 +3165,33 @@ class ParallelFileDownloader : public QObject {
             return;
         }
 
+        auto* headNam = new QNetworkAccessManager(this);
         QNetworkRequest headReq(m_url);
         headReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
         headReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         headReq.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         headReq.setTransferTimeout(20000);
 
-        QNetworkReply* headReply = APPLICATION->network()->head(headReq);
+        QNetworkReply* headReply = headNam->head(headReq);
         m_replies.append(headReply);
 
-        connect(headReply, &QNetworkReply::finished, this, [this, headReply]() {
+        connect(headReply, &QNetworkReply::finished, this, [this, headReply, headNam]() {
             m_replies.removeAll(headReply);
             const QNetworkReply::NetworkError err = headReply->error();
             const QUrl finalUrl = headReply->url().isValid() ? headReply->url() : m_url;
             const qint64 contentLen = headReply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
             const QString acceptRanges = QString::fromLatin1(headReply->rawHeader("Accept-Ranges")).toLower();
             headReply->deleteLater();
+            headNam->deleteLater();
 
             if (m_aborted || m_done) {
                 return;
             }
             if (err == QNetworkReply::NoError && contentLen >= 4 * 1024 * 1024 && acceptRanges.contains(QLatin1String("bytes"))) {
                 m_totalSize = contentLen;
-                startChunkedStreams(finalUrl, contentLen);
+                // Adaptive stream count: 8 true parallel TCP sockets for >=16 MB, 4 sockets for 4..16 MB
+                const int parts = (contentLen >= 16 * 1024 * 1024) ? m_numParts : qMin(4, m_numParts);
+                startChunkedStreams(finalUrl, contentLen, parts);
             } else {
                 if (contentLen > 0) {
                     m_totalSize = contentLen;
@@ -3214,9 +3234,11 @@ class ParallelFileDownloader : public QObject {
         if (!m_onProgress || m_aborted || m_done) {
             return;
         }
-        if (force || m_progressClock.elapsed() >= 80) {
+        if (force || m_progressClock.elapsed() >= 90) {
             m_progressClock.restart();
-            m_onProgress(m_receivedBytes, m_totalSize);
+            const double sec = qMax(0.15, m_totalClock.elapsed() / 1000.0);
+            const double mbps = (m_receivedBytes / (1024.0 * 1024.0)) / sec;
+            m_onProgress(m_receivedBytes, m_totalSize, mbps);
         }
     }
 
@@ -3244,7 +3266,7 @@ class ParallelFileDownloader : public QObject {
         }
     }
 
-    void startChunkedStreams(const QUrl& finalUrl, qint64 totalSize)
+    void startChunkedStreams(const QUrl& finalUrl, qint64 totalSize, int parts)
     {
         m_file = std::make_shared<QFile>(m_destPath);
         if (!m_file->open(QIODevice::ReadWrite | QIODevice::Truncate) || !m_file->resize(totalSize)) {
@@ -3256,90 +3278,119 @@ class ParallelFileDownloader : public QObject {
         }
 
         m_receivedBytes = 0;
-        m_chunksRemaining = m_numParts;
-        const qint64 partSize = totalSize / m_numParts;
+        m_chunksRemaining = parts;
+        const qint64 partSize = totalSize / parts;
 
-        for (int idx = 0; idx < m_numParts; ++idx) {
+        for (int idx = 0; idx < parts; ++idx) {
             const qint64 startOff = idx * partSize;
-            const qint64 endOff = (idx == m_numParts - 1) ? (totalSize - 1) : ((idx + 1) * partSize - 1);
+            const qint64 endOff = (idx == parts - 1) ? (totalSize - 1) : ((idx + 1) * partSize - 1);
+            launchChunkStream(finalUrl, startOff, endOff, 0);
+        }
+    }
 
-            QNetworkRequest req(finalUrl);
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
-            req.setRawHeader("Range", QByteArray("bytes=") + QByteArray::number(startOff) + "-" + QByteArray::number(endOff));
-            req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-            req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
-            req.setTransferTimeout(45000);
+    void launchChunkStream(const QUrl& finalUrl, qint64 curStartOff, qint64 endOff, int retries)
+    {
+        if (m_aborted || m_done) {
+            return;
+        }
+        if (curStartOff > endOff) {
+            --m_chunksRemaining;
+            if (m_chunksRemaining <= 0) {
+                m_file->flush();
+                m_file->close();
+                m_done = true;
+                emitProgress(true);
+                if (m_onFinished) {
+                    m_onFinished(true, {}, false);
+                }
+            }
+            return;
+        }
 
-            QNetworkReply* reply = APPLICATION->network()->get(req);
-            m_replies.append(reply);
+        auto* chunkNam = new QNetworkAccessManager(this);
+        QNetworkRequest req(finalUrl);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setRawHeader("Range", QByteArray("bytes=") + QByteArray::number(curStartOff) + "-" + QByteArray::number(endOff));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
+        req.setTransferTimeout(45000);
 
-            auto writePos = std::make_shared<qint64>(startOff);
-            auto rangeChecked = std::make_shared<bool>(false);
-            auto fellBack = std::make_shared<bool>(false);
+        QNetworkReply* reply = chunkNam->get(req);
+        m_replies.append(reply);
 
-            auto writeBytes = [this, reply, writePos, endOff, rangeChecked, fellBack, finalUrl]() {
-                if (m_aborted || m_done || *fellBack) {
+        auto writePos = std::make_shared<qint64>(curStartOff);
+        auto rangeChecked = std::make_shared<bool>(false);
+        auto fellBack = std::make_shared<bool>(false);
+
+        auto writeBytes = [this, reply, writePos, endOff, rangeChecked, fellBack, finalUrl]() {
+            if (m_aborted || m_done || *fellBack) {
+                return;
+            }
+            if (!*rangeChecked) {
+                *rangeChecked = true;
+                const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+                if (status != 206) {
+                    *fellBack = true;
+                    fallbackToSingleStream(finalUrl);
                     return;
                 }
-                if (!*rangeChecked) {
-                    *rangeChecked = true;
-                    const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-                    if (status != 206) {
-                        *fellBack = true;
-                        fallbackToSingleStream(finalUrl);
+            }
+            const QByteArray chunk = reply->readAll();
+            if (chunk.isEmpty()) {
+                return;
+            }
+            const qint64 maxAllowed = (endOff + 1) - *writePos;
+            const qint64 toWrite = qMin<qint64>(chunk.size(), qMax<qint64>(0, maxAllowed));
+            if (toWrite <= 0) {
+                return;
+            }
+            if (!m_file->seek(*writePos) || m_file->write(chunk.constData(), toWrite) != toWrite) {
+                finishFailure(QObject::tr("Disk write failed while saving parallel download chunk."));
+                return;
+            }
+            *writePos += toWrite;
+            m_receivedBytes += toWrite;
+            emitProgress();
+        };
+
+        connect(reply, &QNetworkReply::readyRead, this, writeBytes);
+        connect(reply, &QNetworkReply::finished, this,
+                [this, reply, chunkNam, writeBytes, writePos, endOff, retries, fellBack, finalUrl]() {
+                    writeBytes();
+                    m_replies.removeAll(reply);
+                    const QNetworkReply::NetworkError err = reply->error();
+                    const QString errStr = reply->errorString();
+                    reply->deleteLater();
+                    chunkNam->deleteLater();
+
+                    if (m_aborted || m_done || *fellBack) {
                         return;
                     }
-                }
-                const QByteArray chunk = reply->readAll();
-                if (chunk.isEmpty()) {
-                    return;
-                }
-                const qint64 maxAllowed = (endOff + 1) - *writePos;
-                const qint64 toWrite = qMin<qint64>(chunk.size(), qMax<qint64>(0, maxAllowed));
-                if (toWrite <= 0) {
-                    return;
-                }
-                if (!m_file->seek(*writePos) || m_file->write(chunk.constData(), toWrite) != toWrite) {
-                    finishFailure(QObject::tr("Disk write failed while saving parallel download chunk."));
-                    return;
-                }
-                *writePos += toWrite;
-                m_receivedBytes += toWrite;
-                emitProgress();
-            };
-
-            connect(reply, &QNetworkReply::readyRead, this, writeBytes);
-            connect(reply, &QNetworkReply::finished, this, [this, reply, writeBytes, fellBack, finalUrl]() {
-                writeBytes();
-                m_replies.removeAll(reply);
-                const QNetworkReply::NetworkError err = reply->error();
-                const QString errStr = reply->errorString();
-                reply->deleteLater();
-
-                if (m_aborted || m_done || *fellBack) {
-                    return;
-                }
-                if (err != QNetworkReply::NoError) {
-                    if (!m_usedFallback) {
-                        fallbackToSingleStream(finalUrl);
-                    } else {
-                        finishFailure(errStr);
+                    if (err != QNetworkReply::NoError || *writePos <= endOff) {
+                        // Resume JUST this chunk from *writePos up to 2 times without losing any downloaded bytes!
+                        if (retries < 2) {
+                            launchChunkStream(finalUrl, *writePos, endOff, retries + 1);
+                            return;
+                        }
+                        if (!m_usedFallback) {
+                            fallbackToSingleStream(finalUrl);
+                        } else {
+                            finishFailure(errStr.isEmpty() ? QObject::tr("Incomplete chunk transfer.") : errStr);
+                        }
+                        return;
                     }
-                    return;
-                }
 
-                --m_chunksRemaining;
-                if (m_chunksRemaining <= 0) {
-                    m_file->flush();
-                    m_file->close();
-                    m_done = true;
-                    emitProgress(true);
-                    if (m_onFinished) {
-                        m_onFinished(true, {}, false);
+                    --m_chunksRemaining;
+                    if (m_chunksRemaining <= 0) {
+                        m_file->flush();
+                        m_file->close();
+                        m_done = true;
+                        emitProgress(true);
+                        if (m_onFinished) {
+                            m_onFinished(true, {}, false);
+                        }
                     }
-                }
-            });
-        }
+                });
     }
 
     void fallbackToSingleStream(const QUrl& finalUrl)
@@ -3376,13 +3427,14 @@ class ParallelFileDownloader : public QObject {
         }
 
         m_receivedBytes = 0;
+        auto* singleNam = new QNetworkAccessManager(this);
         QNetworkRequest req(finalUrl);
         req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         req.setTransferTimeout(45000);
 
-        QNetworkReply* reply = APPLICATION->network()->get(req);
+        QNetworkReply* reply = singleNam->get(req);
         m_replies.append(reply);
 
         connect(reply, &QNetworkReply::readyRead, this, [this, reply]() {
@@ -3410,12 +3462,13 @@ class ParallelFileDownloader : public QObject {
             emitProgress();
         });
 
-        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, singleNam]() {
             m_replies.removeAll(reply);
             if (!m_aborted && !m_done) {
                 const QByteArray tail = reply->readAll();
                 if (!tail.isEmpty() && m_file->write(tail) != tail.size()) {
                     reply->deleteLater();
+                    singleNam->deleteLater();
                     finishFailure(QObject::tr("Disk write failed while finalizing download."));
                     return;
                 }
@@ -3424,6 +3477,7 @@ class ParallelFileDownloader : public QObject {
             const QNetworkReply::NetworkError err = reply->error();
             const QString errStr = reply->errorString();
             reply->deleteLater();
+            singleNam->deleteLater();
 
             if (m_aborted || m_done) {
                 return;
@@ -3446,15 +3500,16 @@ class ParallelFileDownloader : public QObject {
     QString m_destPath;
     qint64 m_totalSize = 0;
     qint64 m_receivedBytes = 0;
-    int m_numParts = 4;
+    int m_numParts = 8;
     int m_chunksRemaining = 0;
     bool m_aborted = false;
     bool m_done = false;
     bool m_usedFallback = false;
     std::shared_ptr<QFile> m_file;
     QList<QPointer<QNetworkReply>> m_replies;
+    QElapsedTimer m_totalClock;
     QElapsedTimer m_progressClock;
-    std::function<void(qint64, qint64)> m_onProgress;
+    std::function<void(qint64, qint64, double)> m_onProgress;
     std::function<void(bool, const QString&, bool)> m_onFinished;
 };
 
@@ -3729,10 +3784,24 @@ class RustAutoSetupDialog : public QDialog {
     QPushButton* m_retryBtn = nullptr;
     QPushButton* m_cancelBtn = nullptr;
 
+    QNetworkAccessManager* nextPoolNam()
+    {
+        constexpr int kPoolSize = 4;  // 4 independent NAMs x 6 sockets/host = 24 true parallel TCP sockets per host!
+        while (m_dlNamPool.size() < kPoolSize) {
+            m_dlNamPool.append(new QNetworkAccessManager(this));
+        }
+        QNetworkAccessManager* nam = m_dlNamPool.at(m_dlNamCursor % m_dlNamPool.size());
+        ++m_dlNamCursor;
+        return nam;
+    }
+
     QPointer<QProcess> m_activeProc;
     QPointer<ParallelFileDownloader> m_activeChunkDl;
+    QList<QNetworkAccessManager*> m_dlNamPool;
+    int m_dlNamCursor = 0;
     QList<QPointer<QNetworkReply>> m_activeReplies;
     QQueue<DownloadTaskItem> m_dlQueue;
+    QElapsedTimer m_dlTotalClock;
     QElapsedTimer m_dlUiClock;
     int m_dlTotalFiles = 0;
     int m_dlCompletedFiles = 0;
@@ -3947,10 +4016,14 @@ class ElyhorizonManager : public QObject {
         // Prefer the horizon-client.exe paired right next to the prepared version so schemas match 100%
         if (!resourcesDir.isEmpty()) {
             QDir cur(resourcesDir);
-            for (int up = 0; up < 4; ++up) {
+            for (int up = 0; up < 5; ++up) {
                 const QString cand = cur.filePath(QStringLiteral("horizon-client.exe"));
                 if (QFileInfo::exists(cand)) {
                     return QDir::cleanPath(cand);
+                }
+                const QString binCand = cur.filePath(QStringLiteral("bin/horizon-client.exe"));
+                if (QFileInfo::exists(binCand)) {
+                    return QDir::cleanPath(binCand);
                 }
                 if (!cur.cdUp()) {
                     break;
@@ -4320,7 +4393,8 @@ class ElyhorizonManager : public QObject {
         const QString& rawPlayerName,
         std::function<void(bool startedOk, bool needsAuth, bool needsPrepare, const QString& output)> onFeedback,
         bool passNameFlag = true,
-        bool passHomeFlag = true)
+        bool passHomeFlag = true,
+        bool passGameDirFlag = true)
     {
         if (isRunning(instId)) {
             return;
@@ -4353,8 +4427,10 @@ class ElyhorizonManager : public QObject {
         QDir().mkpath(homeDir);
 
         QStringList args;
-        args << QStringLiteral("--resources") << resourcesDir
-             << QStringLiteral("--game-dir") << gameDir;
+        args << QStringLiteral("--resources") << resourcesDir;
+        if (passGameDirFlag) {
+            args << QStringLiteral("--game-dir") << gameDir;
+        }
         if (passHomeFlag) {
             args << QStringLiteral("--home") << homeDir;
         }
@@ -4364,6 +4440,9 @@ class ElyhorizonManager : public QObject {
 
         auto* gameProc = new QProcess(this);
         gameProc->setWorkingDirectory(gameDir);
+        QProcessEnvironment procEnv = QProcessEnvironment::systemEnvironment();
+        procEnv.insert(QStringLiteral("HORIZON_HOME"), homeDir);
+        gameProc->setProcessEnvironment(procEnv);
         gameProc->setProcessChannelMode(QProcess::MergedChannels);
 
         auto outputBuf = std::make_shared<QByteArray>();
@@ -4411,7 +4490,7 @@ class ElyhorizonManager : public QObject {
 
         connect(gameProc, &QProcess::finished, this,
                 [this, gameProc, instId, displayName, safeName, outputBuf, startClock, feedbackSent, onFeedback, passNameFlag,
-                 passHomeFlag](int exitCode, QProcess::ExitStatus exitStatus) {
+                 passHomeFlag, passGameDirFlag](int exitCode, QProcess::ExitStatus exitStatus) {
                     const bool userKilled = gameProc->property("auraUserKilled").toBool();
                     outputBuf->append(gameProc->readAll());
                     m_runningProcesses.remove(instId);
@@ -4430,11 +4509,15 @@ class ElyhorizonManager : public QObject {
                         // Exit code 2 means horizon-client refused an option flag; automatically drop the refused flag & retry!
                         if (exitCode == 2 && startClock->elapsed() < 5000) {
                             if (passNameFlag && low.contains(QLatin1String("--name"))) {
-                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, passHomeFlag);
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, passHomeFlag, passGameDirFlag);
                                 return;
                             }
                             if (passHomeFlag && low.contains(QLatin1String("--home"))) {
-                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, passNameFlag, false);
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, passNameFlag, false, passGameDirFlag);
+                                return;
+                            }
+                            if (passGameDirFlag && low.contains(QLatin1String("--game-dir"))) {
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, passNameFlag, passHomeFlag, false);
                                 return;
                             }
                         }
@@ -4900,7 +4983,7 @@ class ElyhorizonManager : public QObject {
         const QString zipPath = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-update.zip"));
         QFile::remove(zipPath);
 
-        auto* dlg = new QProgressDialog(QObject::tr("Downloading Elyhorizon %1 (4x parallel)...").arg(remoteTag), QObject::tr("Cancel"),
+        auto* dlg = new QProgressDialog(QObject::tr("Downloading Elyhorizon %1 (8x parallel)...").arg(remoteTag), QObject::tr("Cancel"),
                                         0, 100, m_window);
         dlg->setWindowTitle(QObject::tr("Updating Minecraft Rust Edition"));
         dlg->setWindowModality(Qt::WindowModal);
@@ -4911,20 +4994,22 @@ class ElyhorizonManager : public QObject {
         dlg->show();
 
         auto* dl = new ParallelFileDownloader(
-            this, url, zipPath, expectedSize, 4,
-            [dlg, remoteTag](qint64 received, qint64 total) {
+            this, url, zipPath, expectedSize, 8,
+            [dlg, remoteTag](qint64 received, qint64 total, double mbps) {
                 if (total > 0) {
                     const int pct = qBound(0, static_cast<int>((received * 100) / total), 100);
                     dlg->setValue(pct);
-                    dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1 (4x parallel)... (%2 / %3 MB)")
+                    dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1 (8x parallel: %2 / %3 MB — %4 MB/s)")
                                           .arg(remoteTag)
                                           .arg(received / (1024.0 * 1024.0), 0, 'f', 1)
-                                          .arg(total / (1024.0 * 1024.0), 0, 'f', 1));
+                                          .arg(total / (1024.0 * 1024.0), 0, 'f', 1)
+                                          .arg(mbps, 0, 'f', 1));
                 } else {
                     dlg->setMaximum(0);
-                    dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1... (%2 MB)")
+                    dlg->setLabelText(QObject::tr("Downloading Elyhorizon %1 (%2 MB — %3 MB/s)")
                                           .arg(remoteTag)
-                                          .arg(received / (1024.0 * 1024.0), 0, 'f', 1));
+                                          .arg(received / (1024.0 * 1024.0), 0, 'f', 1)
+                                          .arg(mbps, 0, 'f', 1));
                 }
             },
             [this, dlg, remoteTag, targetDir, zipPath](bool ok, const QString& errStr, bool canceled) {
@@ -5170,20 +5255,21 @@ void RustAutoSetupDialog::downloadLatestElyhorizon()
         const QString zipPath = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-setup.zip"));
         QFile::remove(zipPath);
 
-        logLine(QObject::tr("Downloading Elyhorizon %1 (4x parallel chunked stream)...").arg(remoteTag));
+        logLine(QObject::tr("Downloading Elyhorizon %1 (8x true multi-socket parallel stream)...").arg(remoteTag));
         m_progress->setRange(0, 100);
         m_progress->setValue(0);
 
         auto* dl = new ParallelFileDownloader(
-            this, QUrl(downloadUrl), zipPath, expectedSize, 4,
-            [this, remoteTag](qint64 rec, qint64 tot) {
+            this, QUrl(downloadUrl), zipPath, expectedSize, 8,
+            [this, remoteTag](qint64 rec, qint64 tot, double mbps) {
                 if (tot > 0) {
                     m_progress->setRange(0, 100);
                     m_progress->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
-                    m_detailLabel->setText(QObject::tr("Downloading Elyhorizon %1 (4x parallel: %2 / %3 MB)...")
+                    m_detailLabel->setText(QObject::tr("Downloading Elyhorizon %1 (8x parallel: %2 / %3 MB — %4 MB/s)...")
                                                .arg(remoteTag)
                                                .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
-                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1));
+                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(mbps, 0, 'f', 1));
                 }
             },
             [this, targetDir, zipPath, remoteTag](bool ok, const QString& errMsg, bool canceled) {
@@ -5666,6 +5752,7 @@ void RustAutoSetupDialog::startParallelDownloadQueue(const QString& targetMcDir,
     m_dlFailedFiles = 0;
     m_dlCompletedBytes = 0;
     m_dlStageFailed = false;
+    m_dlTotalClock.start();
     m_dlUiClock.start();
 
     if (m_dlTotalFiles == 0) {
@@ -5675,8 +5762,29 @@ void RustAutoSetupDialog::startParallelDownloadQueue(const QString& targetMcDir,
         return;
     }
 
+    // 1. Longest-Processing-Time-First scheduling: start largest jars & sounds first so nothing stalls at the tail
+    QList<DownloadTaskItem> sortedItems;
+    sortedItems.reserve(m_dlQueue.size());
+    QSet<QString> uniqueDirs;
+    while (!m_dlQueue.isEmpty()) {
+        DownloadTaskItem it = m_dlQueue.dequeue();
+        uniqueDirs.insert(QFileInfo(it.destPath).absolutePath());
+        sortedItems.append(std::move(it));
+    }
+    std::sort(sortedItems.begin(), sortedItems.end(),
+              [](const DownloadTaskItem& a, const DownloadTaskItem& b) { return a.expectedSize > b.expectedSize; });
+    for (DownloadTaskItem& it : sortedItems) {
+        m_dlQueue.enqueue(std::move(it));
+    }
+
+    // 2. Pre-create every unique destination directory once (eliminates 5,200+ mkpath calls inside the hot network loop)
+    QDir dirMaker;
+    for (const QString& dirPath : uniqueDirs) {
+        dirMaker.mkpath(dirPath);
+    }
+
     const int concurrency = configuredParallelDownloads();
-    logLine(QObject::tr("Downloading %1 Minecraft 26.3 files (%2x parallel multi-connection)...").arg(m_dlTotalFiles).arg(concurrency));
+    logLine(QObject::tr("Downloading %1 Minecraft 26.3 files (%2x true multi-socket parallel)...").arg(m_dlTotalFiles).arg(concurrency));
     setStage(QObject::tr("Step 4 of 6 — Downloading Minecraft 26.3 (%1x Parallel)").arg(concurrency),
              QObject::tr("%1 (0 / %2 files)...").arg(stageDetailPrefix).arg(m_dlTotalFiles), false);
     m_progress->setRange(0, m_dlTotalFiles);
@@ -5694,26 +5802,28 @@ void RustAutoSetupDialog::pumpDownloadQueue(const QString& targetMcDir, const QS
     const int maxConcurrent = configuredParallelDownloads();
     while (m_activeReplies.size() < maxConcurrent && !m_dlQueue.isEmpty()) {
         const DownloadTaskItem item = m_dlQueue.dequeue();
-        QDir().mkpath(QFileInfo(item.destPath).absolutePath());
 
         const QString tmpPath = item.destPath + QStringLiteral(".part");
         auto outFile = std::make_shared<QFile>(tmpPath);
         if (!outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            m_dlStageFailed = true;
-            cancelEverything();
-            failWithMessage(QObject::tr("Disk Write Error"),
-                            QObject::tr("Cannot write file: %1").arg(QDir::toNativeSeparators(item.destPath)));
-            return;
+            QDir().mkpath(QFileInfo(item.destPath).absolutePath());
+            if (!outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                m_dlStageFailed = true;
+                cancelEverything();
+                failWithMessage(QObject::tr("Disk Write Error"),
+                                QObject::tr("Cannot write file: %1").arg(QDir::toNativeSeparators(item.destPath)));
+                return;
+            }
         }
 
         QNetworkRequest req(item.url);
         req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        // Disable HTTP/2 single-connection multiplexing on bulk assets so Qt opens genuine parallel TCP flows
+        // Disable HTTP/2 single-connection multiplexing + round-robin across 4 NAMs for 24+ genuine parallel TCP flows
         req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         req.setTransferTimeout(30000);
 
-        QNetworkReply* reply = APPLICATION->network()->get(req);
+        QNetworkReply* reply = nextPoolNam()->get(req);
         m_activeReplies.append(reply);
         auto writeErr = std::make_shared<bool>(false);
 
@@ -5781,12 +5891,15 @@ void RustAutoSetupDialog::pumpDownloadQueue(const QString& targetMcDir, const QS
                     const bool finishedAll = m_dlQueue.isEmpty() && m_activeReplies.isEmpty();
                     if (finishedAll || m_dlUiClock.elapsed() >= 120) {
                         m_dlUiClock.restart();
+                        const double elapsedSec = qMax(0.2, m_dlTotalClock.elapsed() / 1000.0);
+                        const double mbps = (m_dlCompletedBytes / (1024.0 * 1024.0)) / elapsedSec;
                         m_progress->setValue(qMin(m_dlTotalFiles, m_dlCompletedFiles + m_dlFailedFiles));
-                        m_detailLabel->setText(QObject::tr("%1 (%2 / %3 files — %4 MB)...")
+                        m_detailLabel->setText(QObject::tr("%1 (%2 / %3 files — %4 MB @ %5 MB/s)...")
                                                    .arg(stageDetailPrefix)
                                                    .arg(m_dlCompletedFiles)
                                                    .arg(m_dlTotalFiles)
-                                                   .arg(m_dlCompletedBytes / (1024.0 * 1024.0), 0, 'f', 1));
+                                                   .arg(m_dlCompletedBytes / (1024.0 * 1024.0), 0, 'f', 1)
+                                                   .arg(mbps, 0, 'f', 1));
                     }
 
                     if (!m_dlQueue.isEmpty()) {
@@ -6696,9 +6809,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     dlSpeedGroup->setExclusive(true);
     const int curConcurrent = configuredParallelDownloads();
     const QList<QPair<int, QString>> speedPresets = {
-        { 8, tr("8 Parallel Connections (Balanced)") },
-        { 16, tr("16 Parallel Connections (Fast — Recommended)") },
-        { 24, tr("24 Parallel Connections (Turbo)") },
+        { 12, tr("12 Parallel Connections (Balanced)") },
+        { 24, tr("24 Parallel Connections (Ultra — Recommended)") },
+        { 32, tr("32 Parallel Connections (Maximum)") },
     };
     for (const auto& preset : speedPresets) {
         QAction* act = dlSpeedMenu->addAction(preset.second);
