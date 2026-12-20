@@ -776,64 +776,6 @@ void paintLiquidLensOverlay(QPainter* painter,
     painter->restore();
 }
 
-QRectF groupBoxFrameRect(QGroupBox* gb)
-{
-    if (!gb) {
-        return {};
-    }
-    QStyleOptionGroupBox opt;
-    opt.initFrom(gb);
-    opt.text = gb->title();
-    opt.lineWidth = 1;
-    opt.midLineWidth = 0;
-    opt.subControls = QStyle::SC_GroupBoxFrame;
-    if (!gb->title().isEmpty()) {
-        opt.subControls |= QStyle::SC_GroupBoxLabel;
-    }
-    if (gb->isCheckable()) {
-        opt.subControls |= QStyle::SC_GroupBoxCheckBox;
-    }
-    QRect frame = gb->style() ? gb->style()->subControlRect(QStyle::CC_GroupBox, &opt, QStyle::SC_GroupBoxFrame, gb)
-                              : gb->rect().adjusted(0, 10, 0, 0);
-    if (!frame.isValid() || frame.width() < 8 || frame.height() < 8) {
-        frame = gb->rect().adjusted(0, 10, 0, 0);
-    }
-    return QRectF(frame).adjusted(0.5, 0.5, -0.5, -0.5);
-}
-
-QRegion groupBoxBorderRegion(QGroupBox* gb)
-{
-    const QRect frame = groupBoxFrameRect(gb).toAlignedRect().adjusted(-2, -2, 2, 2);
-    if (frame.width() <= 10 || frame.height() <= 10) {
-        return QRegion(frame);
-    }
-    return QRegion(frame) - QRegion(frame.adjusted(5, 5, -5, -5));
-}
-
-void paintGroupBoxRimCatch(QPainter* painter, QGroupBox* gb, const QPointF& cursorPos, qreal alpha)
-{
-    const qreal a = qBound<qreal>(0.0, alpha, 1.0);
-    if (a <= 0.01) {
-        return;
-    }
-    const QRectF frameRect = groupBoxFrameRect(gb);
-    if (frameRect.width() < 8.0 || frameRect.height() < 8.0) {
-        return;
-    }
-    const qreal ea = 1.0 - (1.0 - a) * (1.0 - a);
-    painter->save();
-    painter->setRenderHint(QPainter::Antialiasing, true);
-    painter->setBrush(Qt::NoBrush);
-
-    QRadialGradient rimCatch(cursorPos, 128.0);
-    rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(185 * ea)));
-    rimCatch.setColorAt(0.45, QColor(145, 255, 212, qRound(92 * ea)));
-    rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
-    painter->setPen(QPen(QBrush(rimCatch), 1.3));
-    painter->drawRoundedRect(frameRect, 13.0, 13.0);
-    painter->restore();
-}
-
 void paintGlassDialogBackdrop(QPainter* painter, QWidget* dialog, QMainWindow* mainWin, const QPixmap& blurredBg)
 {
     const QRect rect = dialog->rect();
@@ -1417,28 +1359,10 @@ struct MenuLiquidState {
     qreal dropAlpha = 0.0;
 };
 
-struct GlideLiquidState {
-    QPointer<QWidget> target;  // QTabBar or QAbstractItemView::viewport()
-    bool isVertical = false;
-    qreal cornerRadius = 9.0;
-
-    QPointF cursorPos;
-    bool cursorInside = false;
-    qreal hoverAlpha = 0.0;
-
-    int hoveredKey = -1;  // tab index or encoded row
-    QRectF dropStartRect;
-    QRectF dropTargetRect;
-    QRectF lastPaintedDropRect;
-    qreal dropProgress = 1.0;
-    qreal dropAlpha = 0.0;
-};
-
 struct WidgetLiquidState {
     QPointer<QWidget> widget;
     QPointF cursorPos;
     bool hovered = false;
-    bool isGroupBox = false;
     qreal hoverAlpha = 0.0;
 };
 
@@ -1540,7 +1464,6 @@ class AuraGlassBackdrop : public QObject {
         }
         m_liquidStates.clear();
         m_menuStates.clear();
-        m_glideStates.clear();
         m_widgetStates.clear();
     }
 
@@ -1577,10 +1500,6 @@ class AuraGlassBackdrop : public QObject {
                 menu->setStyleSheet(menuGlassStyleSheet(scrollable));
                 connect(menu, &QMenu::hovered, this, [this, menu](QAction* act) { handleMenuActionHovered(menu, act); });
                 connect(menu, &QObject::destroyed, this, [this, menu]() { m_menuStates.remove(menu); });
-            }
-        } else if (popup->inherits("QComboBoxPrivateContainer")) {
-            for (auto* iv : popup->findChildren<QAbstractItemView*>()) {
-                enableLiquidHoverOnItemView(iv);
             }
         }
     }
@@ -1804,7 +1723,7 @@ class AuraGlassBackdrop : public QObject {
                 QToolButton* btn = findToolButtonInDock(widget, parentDock);
                 handleDockPointerMove(parentDock, btn);
                 if (btn && isAccentToolButton(btn) && btn->isEnabled()) {
-                    handleWidgetHoverMove(btn, false);
+                    handleWidgetHoverMove(btn);
                 }
             } else if (et == QEvent::Paint) {
                 if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
@@ -1896,50 +1815,12 @@ class AuraGlassBackdrop : public QObject {
         }
     }
 
-    void enableLiquidHoverOnWidget(QWidget* w) const
-    {
-        if (!w) {
-            return;
-        }
-        if (!w->testAttribute(Qt::WA_Hover)) {
-            w->setAttribute(Qt::WA_Hover, true);
-        }
-    }
-
-    void enableLiquidHoverOnItemView(QAbstractItemView* iv)
-    {
-        if (!iv || qobject_cast<InstanceView*>(iv) != nullptr) {
-            return;
-        }
-        if (QWidget* vp = iv->viewport()) {
-            enableLiquidHoverOnWidget(vp);
-            vp->setMouseTracking(true);
-            if (!vp->property("auraListScrollHooked").toBool()) {
-                vp->setProperty("auraListScrollHooked", true);
-                if (QScrollBar* vsb = iv->verticalScrollBar()) {
-                    connect(vsb, &QScrollBar::valueChanged, this, [this, vp]() { m_glideStates.remove(vp); });
-                }
-                if (QScrollBar* hsb = iv->horizontalScrollBar()) {
-                    connect(hsb, &QScrollBar::valueChanged, this, [this, vp]() { m_glideStates.remove(vp); });
-                }
-                connect(vp, &QObject::destroyed, this, [this, vp]() { m_glideStates.remove(vp); });
-            }
-        }
-    }
-
     void fadeOutAllAuxHover()
     {
         bool any = false;
         for (auto it = m_menuStates.begin(); it != m_menuStates.end(); ++it) {
             it.value().cursorInside = false;
             it.value().hoveredAction = nullptr;
-            if (it.value().hoverAlpha > 0.005 || it.value().dropAlpha > 0.005) {
-                any = true;
-            }
-        }
-        for (auto it = m_glideStates.begin(); it != m_glideStates.end(); ++it) {
-            it.value().cursorInside = false;
-            it.value().hoveredKey = -1;
             if (it.value().hoverAlpha > 0.005 || it.value().dropAlpha > 0.005) {
                 any = true;
             }
@@ -2036,152 +1917,7 @@ class AuraGlassBackdrop : public QObject {
         startUiAnimTimer();
     }
 
-    void handleTabBarHoverMove(QTabBar* tabBar)
-    {
-        if (!tabBar || !tabBar->isVisible() || !tabBar->isEnabled() || QApplication::activePopupWidget() != nullptr) {
-            return;
-        }
-        const QPoint localPt = tabBar->mapFromGlobal(QCursor::pos());
-        if (!tabBar->rect().contains(localPt)) {
-            handleGlideLeave(tabBar);
-            return;
-        }
-
-        if (!tabBar->property("auraGlideHooked").toBool()) {
-            tabBar->setProperty("auraGlideHooked", true);
-            connect(tabBar, &QObject::destroyed, this, [this, tabBar]() { m_glideStates.remove(tabBar); });
-        }
-
-        GlideLiquidState& gs = m_glideStates[tabBar];
-        gs.target = tabBar;
-        gs.isVertical = false;
-        gs.cornerRadius = 10.0;
-
-        const QPointF localPos(localPt);
-        const bool moved = !gs.cursorInside || (localPos - gs.cursorPos).manhattanLength() >= 2.0;
-        gs.cursorInside = true;
-
-        const int tabIdx = tabBar->tabAt(localPt);
-        if (tabIdx >= 0 && tabBar->isTabEnabled(tabIdx)) {
-            const QRect tr = tabBar->tabRect(tabIdx).adjusted(0, 0, -4, -4);
-            const QRectF targetRect(tr);
-            if (gs.hoveredKey != tabIdx) {
-                const QRectF safe = QRectF(tabBar->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-                if (gs.dropAlpha < 0.06 || gs.dropTargetRect.isEmpty()) {
-                    gs.dropStartRect = targetRect;
-                    gs.dropTargetRect = targetRect;
-                    gs.dropProgress = 1.0;
-                } else {
-                    const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, false, 0.52);
-                    gs.dropStartRect = cur.isEmpty() ? targetRect : cur;
-                    gs.dropTargetRect = targetRect;
-                    gs.dropProgress = 0.0;
-                }
-                gs.hoveredKey = tabIdx;
-                startUiAnimTimer();
-                tabBar->update();
-            } else if (moved) {
-                gs.cursorPos = localPos;
-                tabBar->update(tr.adjusted(-6, -6, 6, 6).intersected(tabBar->rect()));
-            }
-            gs.cursorPos = localPos;
-            startUiAnimTimer();
-        } else if (gs.hoveredKey != -1) {
-            gs.hoveredKey = -1;
-            startUiAnimTimer();
-        }
-    }
-
-    void handleListViewportHoverMove(QAbstractItemView* view, QWidget* viewport)
-    {
-        if (!view || !viewport || !viewport->isVisible() || !view->isEnabled()) {
-            return;
-        }
-        const QPoint localPt = viewport->mapFromGlobal(QCursor::pos());
-        if (!viewport->rect().contains(localPt)) {
-            handleGlideLeave(viewport);
-            return;
-        }
-
-        const QModelIndex idx = view->indexAt(localPt);
-        if (!idx.isValid() || !(idx.flags() & Qt::ItemIsEnabled)) {
-            auto it = m_glideStates.find(viewport);
-            if (it != m_glideStates.end() && it.value().hoveredKey != -1) {
-                it.value().hoveredKey = -1;
-                startUiAnimTimer();
-            }
-            return;
-        }
-
-        QRect itemRect = view->visualRect(idx);
-        if (!itemRect.isValid() || itemRect.height() <= 0) {
-            return;
-        }
-
-        // For multi-column trees/tables (Language, Minecraft Versions, Accounts), span the whole row cleanly
-        const bool isTableOrTree = (qobject_cast<QTreeView*>(view) != nullptr) || (qobject_cast<QTableView*>(view) != nullptr);
-        if (isTableOrTree) {
-            itemRect = QRect(2, itemRect.top(), qMax(8, viewport->width() - 4), itemRect.height());
-        } else {
-            itemRect = itemRect.adjusted(1, 0, -1, 0);
-        }
-
-        if (!viewport->property("auraGlideHooked").toBool()) {
-            viewport->setProperty("auraGlideHooked", true);
-            connect(viewport, &QObject::destroyed, this, [this, viewport]() { m_glideStates.remove(viewport); });
-        }
-
-        GlideLiquidState& gs = m_glideStates[viewport];
-        gs.target = viewport;
-        gs.isVertical = true;
-        gs.cornerRadius = isTableOrTree ? 6.0 : 8.0;
-
-        const QPointF localPos(localPt);
-        const bool moved = !gs.cursorInside || (localPos - gs.cursorPos).manhattanLength() >= 2.0;
-        gs.cursorInside = true;
-
-        const int rowKey = idx.row() * 31 + (idx.parent().isValid() ? (idx.parent().row() + 1) : 0);
-        const QRectF targetRect(itemRect);
-
-        if (gs.hoveredKey != rowKey) {
-            const QRectF safe = QRectF(viewport->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
-            if (gs.dropAlpha < 0.06 || gs.dropTargetRect.isEmpty()) {
-                gs.dropStartRect = targetRect;
-                gs.dropTargetRect = targetRect;
-                gs.dropProgress = 1.0;
-            } else {
-                const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, true, 0.42);
-                gs.dropStartRect = cur.isEmpty() ? targetRect : cur;
-                gs.dropTargetRect = targetRect;
-                gs.dropProgress = 0.0;
-            }
-            gs.hoveredKey = rowKey;
-            gs.cursorPos = localPos;
-            startUiAnimTimer();
-            QRect dirty = targetRect.adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
-            if (!gs.lastPaintedDropRect.isEmpty()) {
-                dirty |= gs.lastPaintedDropRect.adjusted(-6.0, -6.0, 6.0, 6.0).toAlignedRect();
-            }
-            viewport->update(dirty.intersected(viewport->rect()));
-        } else if (moved) {
-            gs.cursorPos = localPos;
-            viewport->update(itemRect.adjusted(-4, -4, 4, 4).intersected(viewport->rect()));
-        }
-        startUiAnimTimer();
-    }
-
-    void handleGlideLeave(QWidget* target)
-    {
-        auto it = m_glideStates.find(target);
-        if (it == m_glideStates.end()) {
-            return;
-        }
-        it.value().cursorInside = false;
-        it.value().hoveredKey = -1;
-        startUiAnimTimer();
-    }
-
-    void handleWidgetHoverMove(QWidget* w, bool isGroupBox)
+    void handleWidgetHoverMove(QWidget* w)
     {
         if (!w || !w->isVisible() || !w->isEnabled()) {
             return;
@@ -2202,17 +1938,12 @@ class AuraGlassBackdrop : public QObject {
 
         WidgetLiquidState& st = m_widgetStates[w];
         st.widget = w;
-        st.isGroupBox = isGroupBox;
         const QPointF localPos(localPt);
         const bool moved = !st.hovered || (localPos - st.cursorPos).manhattanLength() >= 2.0;
         st.hovered = true;
         if (moved) {
             st.cursorPos = localPos;
-            if (isGroupBox) {
-                w->update(groupBoxBorderRegion(static_cast<QGroupBox*>(w)));
-            } else {
-                w->update();
-            }
+            w->update();
         }
         if (st.hoverAlpha < 0.995) {
             startUiAnimTimer();
@@ -2235,7 +1966,6 @@ class AuraGlassBackdrop : public QObject {
         constexpr qreal kFadeInSec = 0.125;
         constexpr qreal kFadeOutSec = 0.175;
         constexpr qreal kMenuGlideSec = 0.165;
-        constexpr qreal kListGlideSec = 0.175;
 
         bool anyActive = false;
 
@@ -2293,58 +2023,7 @@ class AuraGlassBackdrop : public QObject {
             }
         }
 
-        // 2. QTabBar & QAbstractItemView viewport gliding highlight pills
-        for (auto it = m_glideStates.begin(); it != m_glideStates.end();) {
-            GlideLiquidState& gs = it.value();
-            if (!gs.target || !gs.target->isVisible()) {
-                it = m_glideStates.erase(it);
-                continue;
-            }
-            bool changed = false;
-
-            const qreal dTarget = (gs.hoveredKey >= 0 && !gs.dropTargetRect.isEmpty()) ? 1.0 : 0.0;
-            const qreal prevD = gs.dropAlpha;
-            gs.dropAlpha = (dTarget > gs.dropAlpha) ? qMin<qreal>(1.0, gs.dropAlpha + dt / kFadeInSec)
-                                                    : qMax<qreal>(0.0, gs.dropAlpha - dt / kFadeOutSec);
-            if (qAbs(gs.dropAlpha - prevD) > 0.0005) {
-                changed = true;
-            }
-            if (qAbs(gs.dropAlpha - dTarget) > 0.001) {
-                anyActive = true;
-            } else {
-                gs.dropAlpha = dTarget;
-            }
-
-            if (gs.dropProgress < 0.999) {
-                gs.dropProgress = qMin<qreal>(1.0, gs.dropProgress + dt / kListGlideSec);
-                changed = true;
-                if (gs.dropProgress < 0.999) {
-                    anyActive = true;
-                }
-            }
-
-            if (changed) {
-                const QRectF safe = QRectF(gs.target->rect()).adjusted(0.5, 0.5, -0.5, -0.5);
-                const QRectF cur = interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, gs.isVertical,
-                                                         gs.isVertical ? 0.42 : 0.52);
-                QRect dirty = cur.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect();
-                if (!gs.lastPaintedDropRect.isEmpty()) {
-                    dirty |= gs.lastPaintedDropRect.adjusted(-8.0, -8.0, 8.0, 8.0).toAlignedRect();
-                }
-                const QRect clipped = dirty.intersected(gs.target->rect());
-                if (!clipped.isEmpty()) {
-                    gs.target->update(clipped);
-                }
-            }
-
-            if (gs.hoveredKey < 0 && gs.dropAlpha <= 0.001) {
-                it = m_glideStates.erase(it);
-            } else {
-                ++it;
-            }
-        }
-
-        // 3. Individual Buttons, ComboBoxes & GroupBox thin-border specular catches
+        // 2. Emerald primary dock buttons specular hover fade
         for (auto it = m_widgetStates.begin(); it != m_widgetStates.end();) {
             WidgetLiquidState& st = it.value();
             if (!st.widget || !st.widget->isVisible()) {
@@ -2357,20 +2036,12 @@ class AuraGlassBackdrop : public QObject {
             st.hoverAlpha = (target > st.hoverAlpha) ? qMin<qreal>(1.0, st.hoverAlpha + dt / kFadeInSec)
                                                      : qMax<qreal>(0.0, st.hoverAlpha - dt / kFadeOutSec);
             if (qAbs(st.hoverAlpha - prev) > 0.0005) {
-                if (st.isGroupBox) {
-                    st.widget->update(groupBoxBorderRegion(static_cast<QGroupBox*>(st.widget.data())));
-                } else {
-                    st.widget->update();
-                }
+                st.widget->update();
             }
 
             if (!st.hovered && st.hoverAlpha <= 0.001) {
                 st.hoverAlpha = 0.0;
-                if (st.isGroupBox) {
-                    st.widget->update(groupBoxBorderRegion(static_cast<QGroupBox*>(st.widget.data())));
-                } else {
-                    st.widget->update();
-                }
+                st.widget->update();
                 it = m_widgetStates.erase(it);
             } else {
                 if (qAbs(st.hoverAlpha - target) > 0.001) {
@@ -3068,7 +2739,6 @@ class AuraGlassBackdrop : public QObject {
     QHash<QWidget*, GlassDockConfig> m_docks;
     QHash<QWidget*, DockLiquidState*> m_liquidStates;
     QHash<QMenu*, MenuLiquidState> m_menuStates;
-    QHash<QWidget*, GlideLiquidState> m_glideStates;
     QHash<QWidget*, WidgetLiquidState> m_widgetStates;
     QTimer* m_uiAnimTimer = nullptr;
     QElapsedTimer m_uiAnimClock;
@@ -3313,6 +2983,21 @@ QHash<const MainWindow*, ElyhorizonManager*>& horizonManagerRegistry()
 ElyhorizonManager* findHorizonManager(const MainWindow* window)
 {
     return window ? horizonManagerRegistry().value(window, nullptr) : nullptr;
+}
+
+void configureSilentCliProcess(QProcess* proc)
+{
+#ifdef Q_OS_WIN
+    if (!proc) {
+        return;
+    }
+    proc->setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments* args) {
+        // CREATE_NO_WINDOW (0x08000000): suppress stray blank console windows during headless CLI steps
+        args->flags |= 0x08000000UL;
+    });
+#else
+    Q_UNUSED(proc);
+#endif
 }
 
 // Self-contained, zero-idle-overhead, fresh-PC-ready setup dialog that runs:
@@ -3576,8 +3261,6 @@ class ElyhorizonManager : public QObject {
         }
         m_runningProcesses.clear();
     }
-
-    MainWindow* mainWindow() const { return m_window; }
 
     QString findLauncherExe() const
     {
@@ -3920,6 +3603,7 @@ class ElyhorizonManager : public QObject {
         const QString exe = findLauncherExe();
         if (!exe.isEmpty()) {
             auto* createProc = new QProcess(this);
+            configureSilentCliProcess(createProc);
             createProc->setWorkingDirectory(QFileInfo(exe).absolutePath());
             connect(createProc, &QProcess::finished, createProc, &QObject::deleteLater);
             connect(createProc, &QProcess::errorOccurred, createProc, &QObject::deleteLater);
@@ -3966,7 +3650,12 @@ class ElyhorizonManager : public QObject {
         auto* dlg = new RustAutoSetupDialog(m_window, this, instId, instName, horizonName, launchAfterSetup, forcePrepare);
         m_activeSetupDlg = dlg;
         dlg->show();
-        dlg->startPipeline();
+        QPointer<RustAutoSetupDialog> guardedDlg(dlg);
+        QTimer::singleShot(60, dlg, [guardedDlg]() {
+            if (guardedDlg) {
+                guardedDlg->startPipeline();
+            }
+        });
     }
 
     void prepareAssetsInteractive(BaseInstance* preferredInst)
@@ -4010,6 +3699,7 @@ class ElyhorizonManager : public QObject {
         layout->addWidget(buttons);
 
         auto* proc = new QProcess(dlg);
+        configureSilentCliProcess(proc);
         proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
         proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -4210,6 +3900,7 @@ class ElyhorizonManager : public QObject {
 
         auto ensureInstanceAndPlay = [this, exe, workDir, hName, doPlay]() {
             auto* ensureProc = new QProcess(this);
+            configureSilentCliProcess(ensureProc);
             ensureProc->setWorkingDirectory(workDir);
             auto fired = std::make_shared<bool>(false);
             auto next = [ensureProc, fired, doPlay]() {
@@ -4227,6 +3918,7 @@ class ElyhorizonManager : public QObject {
         // Ensure bundled Ely.by client build is registered before play if not stamped yet
         if (!isClientBuildRegistered() && QFileInfo::exists(clientExe)) {
             auto* importProc = new QProcess(this);
+            configureSilentCliProcess(importProc);
             importProc->setWorkingDirectory(workDir);
             auto fired = std::make_shared<bool>(false);
             auto next = [this, importProc, fired, workDir, clientExe, ensureInstanceAndPlay](bool ok) {
@@ -4614,6 +4306,7 @@ class ElyhorizonManager : public QObject {
 
                     // Register the updated Ely.by client build with Elyhorizon asynchronously
                     auto* importProc = new QProcess(this);
+                    configureSilentCliProcess(importProc);
                     importProc->setWorkingDirectory(targetDir);
                     connect(importProc, &QProcess::finished, this, [this, importProc, targetDir, dstClient](int code, QProcess::ExitStatus st) {
                         if (st == QProcess::NormalExit && code == 0) {
@@ -4894,6 +4587,7 @@ void RustAutoSetupDialog::step2EnsureHorizonVersion()
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -4907,12 +4601,13 @@ void RustAutoSetupDialog::step2EnsureHorizonVersion()
         }
         const QString outStr = QString::fromUtf8(*outBuf).trimmed();
         const QString low = outStr.toLower();
-        const bool noVersion = (st != QProcess::NormalExit || code != 0)
-                               || outStr.isEmpty()
-                               || low.contains(QLatin1String("no version"))
-                               || low.contains(QLatin1String("none installed"))
-                               || low.contains(QLatin1String("not installed"));
-        if (noVersion) {
+        const bool hasInstalled = (st == QProcess::NormalExit && code == 0)
+                                  && !outStr.isEmpty()
+                                  && !low.contains(QLatin1String("no version"))
+                                  && !low.contains(QLatin1String("none installed"))
+                                  && !low.contains(QLatin1String("nothing installed"))
+                                  && !low.contains(QLatin1String("no installed"));
+        if (!hasInstalled) {
             logLine(QObject::tr("No Horizon base version installed yet — installing latest Horizon release..."));
             installHorizonBaseVersion(QStringLiteral("latest"), true);
         } else {
@@ -4927,7 +4622,7 @@ void RustAutoSetupDialog::step2EnsureHorizonVersion()
         }
     });
 
-    proc->start(m_launcherExe, { QStringLiteral("list") });
+    proc->start(m_launcherExe, { QStringLiteral("versions"), QStringLiteral("--installed") });
 }
 
 void RustAutoSetupDialog::installHorizonBaseVersion(const QString& channelArg, bool allowNightlyFallback)
@@ -4942,6 +4637,7 @@ void RustAutoSetupDialog::installHorizonBaseVersion(const QString& channelArg, b
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -5001,6 +4697,7 @@ void RustAutoSetupDialog::step3RegisterClientBuild()
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -5315,6 +5012,7 @@ void RustAutoSetupDialog::pumpDownloadQueue(const QString& targetMcDir, const QS
         QNetworkRequest req(item.url);
         req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(30000);
 
         QNetworkReply* reply = APPLICATION->network()->get(req);
         m_activeReplies.append(reply);
@@ -5411,13 +5109,13 @@ void RustAutoSetupDialog::step5PrepareRustAssets(const QString& mcDir)
     }
     m_preparedMcDir = mcDir;
     setStage(QObject::tr("Step 5 of 6 — Preparing Minecraft Rust Edition"),
-             QObject::tr("Building Rust textures, sounds & data from %1 (first run may take 1–2 minutes)...")
-                 .arg(QDir::toNativeSeparators(mcDir)),
+             QObject::tr("Exporting Minecraft 26.3 textures, sounds & game data (1–3 min on first setup). If a black helper window opens briefly, please leave it open until it finishes automatically."),
              true);
     logLine(QObject::tr("Running: horizon-launcher.exe prepare --minecraft \"%1\"").arg(QDir::toNativeSeparators(mcDir)));
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -5476,6 +5174,13 @@ void RustAutoSetupDialog::step5PrepareRustAssets(const QString& mcDir)
             return;
         }
 
+        if (exitCode == -1073741510) {
+            failWithMessage(
+                QObject::tr("Preparation Interrupted (Helper Window Closed)"),
+                QObject::tr("A background preparation console window was closed before it finished exporting Minecraft 26.3 data. Click Retry and let it run automatically (1–3 minutes)."));
+            return;
+        }
+
         failWithMessage(QObject::tr("Preparation Failed (Exit Code %1)").arg(exitCode),
                         QObject::tr("Check the log above, click Retry, or open Elyhorizon directly."));
     });
@@ -5499,10 +5204,11 @@ void RustAutoSetupDialog::installHorizonJavaAndRetryPrepare(const QString& mcDir
     m_triedJavaInstall = true;
     setStage(QObject::tr("Step 5 of 6 — Installing Java 25 for Preparation"),
              QObject::tr("Fresh PC detected without Java 25 — installing Horizon's managed Java runtime..."), true);
-    logLine(QObject::tr("Running: horizon-launcher.exe java install"));
+    logLine(QObject::tr("Running: horizon-launcher.exe java install 25"));
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -5535,7 +5241,7 @@ void RustAutoSetupDialog::installHorizonJavaAndRetryPrepare(const QString& mcDir
         }
     });
 
-    proc->start(m_launcherExe, { QStringLiteral("java"), QStringLiteral("install") });
+    proc->start(m_launcherExe, { QStringLiteral("java"), QStringLiteral("install"), QStringLiteral("25") });
 }
 
 void RustAutoSetupDialog::step6LaunchRustEdition()
@@ -5589,6 +5295,7 @@ void RustAutoSetupDialog::runAccountSignIn(bool useElyBy)
 
     auto* proc = new QProcess(this);
     m_activeProc = proc;
+    configureSilentCliProcess(proc);
     proc->setWorkingDirectory(m_elyDir);
     proc->setProcessChannelMode(QProcess::MergedChannels);
 
