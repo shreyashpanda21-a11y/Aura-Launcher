@@ -65,7 +65,9 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QCursor>
 #include <QDialog>
 #include <QFileDialog>
@@ -78,6 +80,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLayout>
+#include <QLineEdit>
 #include <QLinearGradient>
 #include <QListView>
 #include <QMainWindow>
@@ -103,6 +106,7 @@
 #include <QTabBar>
 #include <QTabWidget>
 #include <QTableView>
+#include <QTableWidget>
 #include <QToolBar>
 #include <QToolButton>
 #include <QTreeView>
@@ -3558,6 +3562,7 @@ class ParallelFileDownloader : public QObject {
 };
 
 class ElyhorizonManager;
+class RustContentManagerDialog;
 
 QHash<const MainWindow*, ElyhorizonManager*>& horizonManagerRegistry()
 {
@@ -4380,6 +4385,21 @@ class ElyhorizonManager : public QObject {
             }
         });
     }
+
+    BaseInstance* resolveRustInstance(BaseInstance* preferredInst) const
+    {
+        if (preferredInst && isHorizonInstance(preferredInst)) {
+            return preferredInst;
+        }
+        for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+            if (isHorizonInstance(APPLICATION->instances()->at(i))) {
+                return APPLICATION->instances()->at(i);
+            }
+        }
+        return nullptr;
+    }
+
+    void openContentManager(BaseInstance* preferredInst, int initialTab = 0);
 
     void prepareAssetsInteractive(BaseInstance* preferredInst)
     {
@@ -5242,6 +5262,7 @@ class ElyhorizonManager : public QObject {
     QHash<QString, QPointer<QProcess>> m_runningProcesses;
     QHash<QString, QString> m_runningModes;
     QPointer<RustAutoSetupDialog> m_activeSetupDlg;
+    QPointer<RustContentManagerDialog> m_activeContentDlg;
     QPointer<ParallelFileDownloader> m_updateDownloader;
     bool m_updateInFlight = false;
     bool m_clientSupportsNameFlag = true;
@@ -6421,6 +6442,1847 @@ void RustAutoSetupDialog::openElyhorizonFallback()
     }
 }
 
+// ============================================================================
+// Rust Edition Content Manager (Mods .hmod, Shaders .hshader/.zip, Resource Packs & Rust Version Updater)
+// ============================================================================
+
+struct RustRegistryEntry {
+    QString id;
+    QString kind;    // "mod", "native-mod", "shader", "resourcepack"
+    QString source;  // "horizon" or "modrinth"
+    QString name;
+    QString summary;
+    QString authors;
+    QString latestVersion;
+    QString gameVersion;
+    QString filename;
+    QUrl downloadUrl;
+    QString sha256;
+    qint64 fileSize = 0;
+    bool revoked = false;
+    QString revokedReason;
+};
+
+struct RustInstalledItem {
+    QString id;
+    QString kind;    // "mod", "native-mod", "shader", "resourcepack"
+    QString source;  // "horizon", "modrinth", "local"
+    QString name;
+    QString version;
+    QString filename;  // active filename without ".disabled"
+    QString sha256;
+    bool enabled = true;
+    QString latestVersion;
+    bool updateAvailable = false;
+    QUrl updateUrl;
+    QString updateFilename;
+    QString updateSha256;
+    qint64 updateSize = 0;
+};
+
+struct RustBatchInstallTask {
+    QString id;
+    QString kind;
+    QString source;
+    QString name;
+    QString version;
+    QString filename;
+    QUrl url;
+    QString sha256;
+    qint64 expectedSize = 0;
+    QString oldFilename;  // removed after successful update if filename changed
+    int retries = 0;
+};
+
+QString rustContentSubdir(const QString& gameDir, const QString& kind)
+{
+    const QDir d(gameDir);
+    if (kind == QLatin1String("native-mod")) {
+        return d.filePath(QStringLiteral("horizon-native-mods"));
+    }
+    if (kind == QLatin1String("shader")) {
+        return d.filePath(QStringLiteral("shaderpacks"));
+    }
+    if (kind == QLatin1String("resourcepack")) {
+        return d.filePath(QStringLiteral("resourcepacks"));
+    }
+    return d.filePath(QStringLiteral("horizon-mods"));
+}
+
+QString rustKindDisplayName(const QString& kind)
+{
+    if (kind == QLatin1String("native-mod")) {
+        return QObject::tr("Native Rust Mod");
+    }
+    if (kind == QLatin1String("shader")) {
+        return QObject::tr("Shader Pack");
+    }
+    if (kind == QLatin1String("resourcepack")) {
+        return QObject::tr("Resource Pack");
+    }
+    return QObject::tr("Rust Mod (.hmod)");
+}
+
+QString formatByteSize(qint64 bytes)
+{
+    if (bytes <= 0) {
+        return QStringLiteral("—");
+    }
+    if (bytes < 1024) {
+        return QStringLiteral("%1 B").arg(bytes);
+    }
+    if (bytes < 1024 * 1024) {
+        return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
+    }
+    return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+}
+
+QString computeFileSha256Hex(const QString& filePath)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    if (!hasher.addData(&f)) {
+        return {};
+    }
+    return QString::fromLatin1(hasher.result().toHex()).toLower();
+}
+
+QHash<QString, bool> readHorizonModsTxt(const QString& gameDir)
+{
+    QHash<QString, bool> states;
+    QFile f(QDir(gameDir).filePath(QStringLiteral("horizon-mods.txt")));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return states;
+    }
+    const QString text = QString::fromUtf8(f.readAll());
+    for (const QString& rawLine : text.split(QLatin1Char('\n'))) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        if (line.startsWith(QLatin1String("mod."))) {
+            const int sep = line.indexOf(QLatin1Char(':'));
+            if (sep > 4) {
+                const QString id = line.mid(4, sep - 4).trimmed();
+                const QString val = line.mid(sep + 1).trimmed().toLower();
+                if (!id.isEmpty()) {
+                    states.insert(id, val == QLatin1String("true") || val == QLatin1String("1") || val == QLatin1String("on"));
+                }
+            }
+        }
+    }
+    return states;
+}
+
+void writeHorizonModToggle(const QString& gameDir, const QString& modId, bool enabled)
+{
+    if (modId.isEmpty()) {
+        return;
+    }
+    const QString filePath = QDir(gameDir).filePath(QStringLiteral("horizon-mods.txt"));
+    QStringList lines;
+    QFile f(filePath);
+    if (f.open(QIODevice::ReadOnly)) {
+        lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+        f.close();
+    }
+    const QString keyPrefix = QStringLiteral("mod.%1:").arg(modId);
+    const QString newLine = QStringLiteral("mod.%1:%2").arg(modId, enabled ? QStringLiteral("true") : QStringLiteral("false"));
+    bool replaced = false;
+    for (QString& line : lines) {
+        if (line.trimmed().startsWith(keyPrefix)) {
+            line = newLine;
+            replaced = true;
+        }
+    }
+    if (!replaced) {
+        while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
+            lines.removeLast();
+        }
+        lines.append(newLine);
+    }
+    writeUtf8File(filePath, lines.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+}
+
+void removeHorizonModToggle(const QString& gameDir, const QString& modId)
+{
+    if (modId.isEmpty()) {
+        return;
+    }
+    const QString filePath = QDir(gameDir).filePath(QStringLiteral("horizon-mods.txt"));
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return;
+    }
+    const QStringList lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+    f.close();
+    const QString keyPrefix = QStringLiteral("mod.%1:").arg(modId);
+    QStringList kept;
+    for (const QString& line : lines) {
+        if (!line.trimmed().startsWith(keyPrefix)) {
+            kept.append(line);
+        }
+    }
+    writeUtf8File(filePath, kept.join(QLatin1Char('\n')));
+}
+
+QList<RustInstalledItem> loadInstalledRustContent(const QString& gameDir)
+{
+    QList<RustInstalledItem> result;
+    const QString metaPath = QDir(gameDir).filePath(QStringLiteral(".aura-rust-content.json"));
+    const QHash<QString, bool> modTxtStates = readHorizonModsTxt(gameDir);
+
+    QHash<QString, RustInstalledItem> byKey;  // key = kind + "|" + filename.toLower()
+    QFile mf(metaPath);
+    if (mf.open(QIODevice::ReadOnly)) {
+        const QJsonArray arr = QJsonDocument::fromJson(mf.readAll()).object().value(QStringLiteral("items")).toArray();
+        for (const QJsonValue& v : arr) {
+            const QJsonObject o = v.toObject();
+            RustInstalledItem it;
+            it.id = o.value(QStringLiteral("id")).toString();
+            it.kind = o.value(QStringLiteral("kind")).toString();
+            it.source = o.value(QStringLiteral("source")).toString(QStringLiteral("horizon"));
+            it.name = o.value(QStringLiteral("name")).toString();
+            it.version = o.value(QStringLiteral("version")).toString();
+            it.filename = o.value(QStringLiteral("filename")).toString();
+            it.sha256 = o.value(QStringLiteral("sha256")).toString();
+            it.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+            if (!it.kind.isEmpty() && !it.filename.isEmpty()) {
+                byKey.insert(it.kind + QLatin1Char('|') + it.filename.toLower(), it);
+            }
+        }
+    }
+
+    const QStringList kinds = { QStringLiteral("mod"), QStringLiteral("native-mod"), QStringLiteral("shader"),
+                                QStringLiteral("resourcepack") };
+    QSet<QString> seenKeys;
+    for (const QString& kind : kinds) {
+        const QDir dir(rustContentSubdir(gameDir, kind));
+        if (!dir.exists()) {
+            continue;
+        }
+        const QFileInfoList entries = dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo& fi : entries) {
+            const QString rawName = fi.fileName();
+            if (rawName.startsWith(QLatin1Char('.')) || rawName.endsWith(QLatin1String(".part"))) {
+                continue;
+            }
+            const bool isMod = (kind == QLatin1String("mod") || kind == QLatin1String("native-mod"));
+            if (isMod && !rawName.endsWith(QLatin1String(".hmod"), Qt::CaseInsensitive)
+                && !rawName.endsWith(QLatin1String(".hmod.disabled"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            if (kind == QLatin1String("shader") && fi.isFile()
+                && !rawName.endsWith(QLatin1String(".hshader"), Qt::CaseInsensitive)
+                && !rawName.endsWith(QLatin1String(".hshader.disabled"), Qt::CaseInsensitive)
+                && !rawName.endsWith(QLatin1String(".zip"), Qt::CaseInsensitive)
+                && !rawName.endsWith(QLatin1String(".zip.disabled"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            if (kind == QLatin1String("resourcepack") && fi.isFile()
+                && !rawName.endsWith(QLatin1String(".zip"), Qt::CaseInsensitive)
+                && !rawName.endsWith(QLatin1String(".zip.disabled"), Qt::CaseInsensitive)) {
+                continue;
+            }
+
+            const bool isDisabledSuffix = rawName.endsWith(QLatin1String(".disabled"), Qt::CaseInsensitive);
+            const QString baseFilename = isDisabledSuffix ? rawName.left(rawName.size() - 9) : rawName;
+            const QString key = kind + QLatin1Char('|') + baseFilename.toLower();
+            if (seenKeys.contains(key)) {
+                continue;
+            }
+            seenKeys.insert(key);
+
+            RustInstalledItem item;
+            if (byKey.contains(key)) {
+                item = byKey.value(key);
+            } else {
+                item.kind = kind;
+                item.source = QStringLiteral("local");
+                item.filename = baseFilename;
+                QString stem = baseFilename;
+                for (const QString& ext : { QStringLiteral(".hmod"), QStringLiteral(".hshader"), QStringLiteral(".zip") }) {
+                    if (stem.endsWith(ext, Qt::CaseInsensitive)) {
+                        stem.chop(ext.size());
+                    }
+                }
+                item.name = stem;
+                item.id = stem.toLower();
+                item.version = QObject::tr("Local");
+            }
+
+            if (isMod && !isDisabledSuffix && modTxtStates.contains(item.id)) {
+                item.enabled = modTxtStates.value(item.id);
+            } else {
+                item.enabled = !isDisabledSuffix;
+            }
+            result.append(item);
+        }
+    }
+
+    return result;
+}
+
+void saveInstalledRustContent(const QString& gameDir, const QList<RustInstalledItem>& items)
+{
+    QJsonArray arr;
+    for (const RustInstalledItem& it : items) {
+        QJsonObject o;
+        o.insert(QStringLiteral("id"), it.id);
+        o.insert(QStringLiteral("kind"), it.kind);
+        o.insert(QStringLiteral("source"), it.source);
+        o.insert(QStringLiteral("name"), it.name);
+        o.insert(QStringLiteral("version"), it.version);
+        o.insert(QStringLiteral("filename"), it.filename);
+        o.insert(QStringLiteral("sha256"), it.sha256);
+        o.insert(QStringLiteral("enabled"), it.enabled);
+        arr.append(o);
+    }
+    QJsonObject root;
+    root.insert(QStringLiteral("schema"), 1);
+    root.insert(QStringLiteral("items"), arr);
+    writeUtf8File(QDir(gameDir).filePath(QStringLiteral(".aura-rust-content.json")),
+                  QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented)));
+}
+
+QList<RustRegistryEntry> parseHorizonRegistryJson(const QByteArray& jsonBytes)
+{
+    QList<RustRegistryEntry> entries;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes);
+    if (!doc.isObject()) {
+        return entries;
+    }
+    const QJsonObject root = doc.object();
+
+    QSet<QString> revokedHashes;
+    QHash<QString, QString> revokedProjectReasons;
+    for (const QJsonValue& rv : root.value(QStringLiteral("revoked")).toArray()) {
+        const QJsonObject ro = rv.toObject();
+        const QString rid = ro.value(QStringLiteral("id")).toString().trimmed();
+        const QString rhash = ro.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+        const QString reason = ro.value(QStringLiteral("reason")).toString().trimmed();
+        if (!rhash.isEmpty()) {
+            revokedHashes.insert(rhash);
+        } else if (!rid.isEmpty()) {
+            revokedProjectReasons.insert(rid, reason.isEmpty() ? QObject::tr("Revoked by registry") : reason);
+        }
+    }
+
+    const QJsonArray projects = root.value(QStringLiteral("projects")).toArray();
+    for (const QJsonValue& pv : projects) {
+        const QJsonObject po = pv.toObject();
+        const QString rawKind = po.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        QString kind;
+        if (rawKind == QLatin1String("mod") || rawKind == QLatin1String("wasm-mod") || rawKind == QLatin1String("content-mod")) {
+            kind = QStringLiteral("mod");
+        } else if (rawKind == QLatin1String("native-mod") || rawKind == QLatin1String("native_mod")) {
+            kind = QStringLiteral("native-mod");
+        } else if (rawKind == QLatin1String("shader") || rawKind == QLatin1String("shaderpack") || rawKind == QLatin1String("shader-pack")) {
+            kind = QStringLiteral("shader");
+        } else if (rawKind == QLatin1String("resourcepack") || rawKind == QLatin1String("resource-pack")
+                   || rawKind == QLatin1String("resource_pack") || rawKind == QLatin1String("resource")) {
+            kind = QStringLiteral("resourcepack");
+        } else {
+            continue;
+        }
+
+        const QString id = po.value(QStringLiteral("id")).toString().trimmed();
+        if (id.isEmpty()) {
+            continue;
+        }
+
+        RustRegistryEntry e;
+        e.id = id;
+        e.kind = kind;
+        e.source = QStringLiteral("horizon");
+        e.name = po.value(QStringLiteral("name")).toString().trimmed();
+        if (e.name.isEmpty()) {
+            e.name = id;
+        }
+        e.summary = po.value(QStringLiteral("summary")).toString().trimmed();
+
+        QStringList authors;
+        for (const QJsonValue& av : po.value(QStringLiteral("authors")).toArray()) {
+            const QString a = av.toString().trimmed();
+            if (!a.isEmpty()) {
+                authors.append(a);
+            }
+        }
+        e.authors = authors.join(QStringLiteral(", "));
+
+        if (revokedProjectReasons.contains(id)) {
+            e.revoked = true;
+            e.revokedReason = revokedProjectReasons.value(id);
+        }
+
+        const QJsonArray versions = po.value(QStringLiteral("versions")).toArray();
+        QJsonObject chosenVer;
+        for (int vi = versions.size() - 1; vi >= 0; --vi) {
+            const QJsonObject vo = versions.at(vi).toObject();
+            const QJsonObject fileObj = vo.value(QStringLiteral("file")).isObject() ? vo.value(QStringLiteral("file")).toObject() : vo;
+            const QString urlStr = fileObj.value(QStringLiteral("url")).toString().trimmed();
+            const QString hash = fileObj.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+            if (urlStr.isEmpty()) {
+                continue;
+            }
+            if (!hash.isEmpty() && revokedHashes.contains(hash)) {
+                continue;
+            }
+            chosenVer = vo;
+            break;
+        }
+        if (chosenVer.isEmpty()) {
+            continue;
+        }
+
+        const QJsonObject fileObj =
+            chosenVer.value(QStringLiteral("file")).isObject() ? chosenVer.value(QStringLiteral("file")).toObject() : chosenVer;
+        e.latestVersion = chosenVer.value(QStringLiteral("version")).toString().trimmed();
+        e.gameVersion = chosenVer.value(QStringLiteral("game")).toString().trimmed();
+        e.downloadUrl = QUrl(fileObj.value(QStringLiteral("url")).toString().trimmed());
+        e.sha256 = fileObj.value(QStringLiteral("sha256")).toString().trimmed().toLower();
+        e.fileSize = static_cast<qint64>(fileObj.value(QStringLiteral("size")).toDouble(0.0));
+
+        QString fname = fileObj.value(QStringLiteral("name")).toString().trimmed();
+        if (fname.isEmpty()) {
+            fname = fileObj.value(QStringLiteral("filename")).toString().trimmed();
+        }
+        if (fname.isEmpty()) {
+            fname = QFileInfo(e.downloadUrl.path()).fileName();
+        }
+        if (fname.isEmpty()) {
+            const QString ext = (kind == QLatin1String("shader"))       ? QStringLiteral(".hshader")
+                                : (kind == QLatin1String("resourcepack")) ? QStringLiteral(".zip")
+                                                                          : QStringLiteral(".hmod");
+            fname = id + QLatin1Char('-') + (e.latestVersion.isEmpty() ? QStringLiteral("latest") : e.latestVersion) + ext;
+        }
+        e.filename = sanitizeInstanceFolderName(fname);
+
+        if (e.downloadUrl.isValid() && !e.revoked) {
+            entries.append(e);
+        }
+    }
+
+    return entries;
+}
+
+class RustContentManagerDialog : public QDialog {
+   public:
+    RustContentManagerDialog(QWidget* parent, ElyhorizonManager* mgr, BaseInstance* inst, int initialTab = 0)
+        : QDialog(parent), m_mgr(mgr)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+
+        if (inst) {
+            m_instId = inst->id();
+            m_instName = inst->name();
+            m_instRoot = inst->instanceRoot();
+        } else {
+            m_instId = QStringLiteral("Minecraft Rust Edition");
+            m_instName = QStringLiteral("Minecraft Rust Edition");
+            m_instRoot = QDir(auraInstancesBaseDir()).filePath(m_instName);
+        }
+        m_gameDir = QDir(m_instRoot).filePath(QStringLiteral(".minecraft"));
+        QDir().mkpath(m_gameDir);
+
+        setWindowTitle(QObject::tr("%1 — Rust Mods, Shaders, Resource Packs & Updates").arg(m_instName));
+        resize(880, 610);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(14, 12, 14, 12);
+        root->setSpacing(10);
+
+        m_tabs = new QTabWidget(this);
+        root->addWidget(m_tabs, 1);
+
+        buildInstalledTab(QStringLiteral("mod"), QObject::tr("Mods (.hmod)"),
+                          QObject::tr("Content & WebAssembly .hmod mods go in horizon-mods/ and toggle via horizon-mods.txt. Native Rust mods live in horizon-native-mods/."),
+                          &m_modsTable, &m_modsUpdateAllBtn);
+        buildInstalledTab(QStringLiteral("shader"), QObject::tr("Shaders"),
+                          QObject::tr("Supports Horizon .hshader (WGSL) and Iris/OptiFine .zip packs in shaderpacks/. Pick your active shader in-game under Options -> Horizon Settings -> Shader Packs."),
+                          &m_shadersTable, &m_shadersUpdateAllBtn);
+        buildInstalledTab(QStringLiteral("resourcepack"), QObject::tr("Resource Packs"),
+                          QObject::tr("Standard Minecraft .zip resource packs in resourcepacks/. Enable installed packs in-game under Options -> Resource Packs."),
+                          &m_packsTable, &m_packsUpdateAllBtn);
+        buildBrowseTab();
+        buildVersionTab();
+
+        m_statusLabel = new QLabel(QObject::tr("Ready — Official Horizon Registry + Modrinth Shaders & Resource Packs"), this);
+        m_statusLabel->setWordWrap(true);
+        root->addWidget(m_statusLabel);
+
+        m_progressBar = new QProgressBar(this);
+        m_progressBar->setRange(0, 100);
+        m_progressBar->setValue(0);
+        m_progressBar->setVisible(false);
+        root->addWidget(m_progressBar);
+
+        auto* footer = new QHBoxLayout();
+        footer->setSpacing(8);
+        auto* launchOfflineBtn =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("launch")), QObject::tr("Launch Rust Offline"), this);
+        launchOfflineBtn->setDefault(true);
+        auto* openDirBtn =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Open Game Folder"), this);
+        m_cancelDlBtn = new QPushButton(QObject::tr("Cancel Downloads"), this);
+        m_cancelDlBtn->hide();
+        auto* closeBtn = new QPushButton(QObject::tr("Close"), this);
+
+        footer->addWidget(launchOfflineBtn);
+        footer->addWidget(openDirBtn);
+        footer->addWidget(m_cancelDlBtn);
+        footer->addStretch(1);
+        footer->addWidget(closeBtn);
+        root->addLayout(footer);
+
+        connect(launchOfflineBtn, &QPushButton::clicked, this, [this]() {
+            if (!m_mgr) {
+                return;
+            }
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            if (target) {
+                m_mgr->launchInstance(target, true);
+            }
+        });
+        connect(openDirBtn, &QPushButton::clicked, this, [this]() { DesktopServices::openPath(m_gameDir, true); });
+        connect(m_cancelDlBtn, &QPushButton::clicked, this, [this]() { cancelDownloads(); });
+        connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
+
+        m_tabs->setCurrentIndex(qBound(0, initialTab, m_tabs->count() - 1));
+
+        reloadInstalledFromDisk();
+        refreshVersionStatus();
+
+        QPointer<RustContentManagerDialog> self(this);
+        QTimer::singleShot(50, this, [self]() {
+            if (self) {
+                self->fetchHorizonRegistry(true);
+            }
+        });
+    }
+
+    ~RustContentManagerDialog() override { cancelDownloads(); }
+
+    void selectTab(int idx)
+    {
+        if (m_tabs) {
+            m_tabs->setCurrentIndex(qBound(0, idx, m_tabs->count() - 1));
+        }
+    }
+
+   protected:
+    void closeEvent(QCloseEvent* event) override
+    {
+        cancelDownloads();
+        if (m_versionProc && m_versionProc->state() != QProcess::NotRunning) {
+            m_versionProc->terminate();
+            m_versionProc->waitForFinished(500);
+            if (m_versionProc && m_versionProc->state() != QProcess::NotRunning) {
+                m_versionProc->kill();
+            }
+        }
+        QDialog::closeEvent(event);
+    }
+
+   private:
+    QNetworkAccessManager* nextPoolNam()
+    {
+        constexpr int kPoolSize = 4;
+        while (m_namPool.size() < kPoolSize) {
+            m_namPool.append(new QNetworkAccessManager(this));
+        }
+        QNetworkAccessManager* nam = m_namPool.at(m_namCursor % m_namPool.size());
+        ++m_namCursor;
+        return nam;
+    }
+
+    void buildInstalledTab(const QString& tabKind,
+                           const QString& title,
+                           const QString& hintText,
+                           QTableWidget** outTable,
+                           QPushButton** outUpdateAllBtn)
+    {
+        auto* page = new QWidget(m_tabs);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(8);
+
+        auto* topRow = new QHBoxLayout();
+        topRow->setSpacing(6);
+        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("new")), QObject::tr("Download More..."), page);
+        auto* btnCheck = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Check Updates"), page);
+        auto* btnUpdateAll =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")), QObject::tr("Update All (Parallel)"), page);
+        btnUpdateAll->setEnabled(false);
+        auto* btnAddLocal = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Local File..."), page);
+        auto* btnRemove = new QPushButton(QObject::tr("Remove Selected"), page);
+        auto* btnFolder = new QPushButton(QObject::tr("Open Folder"), page);
+
+        topRow->addWidget(btnBrowse);
+        topRow->addWidget(btnCheck);
+        topRow->addWidget(btnUpdateAll);
+        topRow->addWidget(btnAddLocal);
+        topRow->addWidget(btnRemove);
+        topRow->addStretch(1);
+        topRow->addWidget(btnFolder);
+        layout->addLayout(topRow);
+
+        auto* table = new QTableWidget(0, 6, page);
+        table->setHorizontalHeaderLabels({ QObject::tr("On"), QObject::tr("Name"), QObject::tr("Type"), QObject::tr("Version"),
+                                           QObject::tr("Update Status"), QObject::tr("File") });
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->verticalHeader()->setVisible(false);
+        table->horizontalHeader()->setStretchLastSection(true);
+        table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
+        table->setColumnWidth(1, 210);
+        table->setColumnWidth(4, 175);
+        layout->addWidget(table, 1);
+
+        auto* hintLbl = new QLabel(hintText, page);
+        hintLbl->setWordWrap(true);
+        layout->addWidget(hintLbl);
+
+        *outTable = table;
+        *outUpdateAllBtn = btnUpdateAll;
+
+        connect(btnBrowse, &QPushButton::clicked, this, [this, tabKind]() {
+            if (m_browseKindCombo) {
+                const int idx = m_browseKindCombo->findData(tabKind);
+                if (idx >= 0) {
+                    m_browseKindCombo->setCurrentIndex(idx);
+                }
+            }
+            m_tabs->setCurrentIndex(3);
+        });
+        connect(btnCheck, &QPushButton::clicked, this, [this]() { checkAllInstalledUpdates(); });
+        connect(btnUpdateAll, &QPushButton::clicked, this, [this, tabKind]() { updateInstalledCategory(tabKind); });
+        connect(btnAddLocal, &QPushButton::clicked, this, [this, tabKind]() { addLocalContentFile(tabKind); });
+        connect(btnRemove, &QPushButton::clicked, this, [this, table]() { removeSelectedFromTable(table); });
+        connect(btnFolder, &QPushButton::clicked, this, [this, tabKind]() {
+            const QString dir = rustContentSubdir(m_gameDir, tabKind);
+            QDir().mkpath(dir);
+            DesktopServices::openPath(dir, true);
+        });
+        connect(table, &QTableWidget::itemChanged, this, [this, table](QTableWidgetItem* cell) {
+            if (m_populatingTables || !cell || cell->column() != 0) {
+                return;
+            }
+            const int row = cell->row();
+            QTableWidgetItem* nameCell = table->item(row, 1);
+            if (!nameCell) {
+                return;
+            }
+            const QString itemKey = nameCell->data(Qt::UserRole).toString();
+            const bool nowEnabled = (cell->checkState() == Qt::Checked);
+            toggleInstalledItem(itemKey, nowEnabled);
+        });
+
+        m_tabs->addTab(page, title);
+    }
+
+    void buildBrowseTab()
+    {
+        auto* page = new QWidget(m_tabs);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(8);
+
+        auto* filterRow = new QHBoxLayout();
+        filterRow->setSpacing(6);
+
+        m_browseSourceCombo = new QComboBox(page);
+        m_browseSourceCombo->addItem(QObject::tr("Horizon Official Registry"), QStringLiteral("horizon"));
+        m_browseSourceCombo->addItem(QObject::tr("Modrinth (Shaders & Resource Packs)"), QStringLiteral("modrinth"));
+
+        m_browseKindCombo = new QComboBox(page);
+        m_browseKindCombo->addItem(QObject::tr("All Categories"), QStringLiteral("all"));
+        m_browseKindCombo->addItem(QObject::tr("Rust Mods (.hmod)"), QStringLiteral("mod"));
+        m_browseKindCombo->addItem(QObject::tr("Native Rust Mods"), QStringLiteral("native-mod"));
+        m_browseKindCombo->addItem(QObject::tr("Shader Packs"), QStringLiteral("shader"));
+        m_browseKindCombo->addItem(QObject::tr("Resource Packs"), QStringLiteral("resourcepack"));
+
+        m_browseSearchEdit = new QLineEdit(page);
+        m_browseSearchEdit->setPlaceholderText(QObject::tr("Search Rust mods, shaders, resource packs..."));
+
+        auto* searchBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Search / Refresh"), page);
+
+        filterRow->addWidget(m_browseSourceCombo);
+        filterRow->addWidget(m_browseKindCombo);
+        filterRow->addWidget(m_browseSearchEdit, 1);
+        filterRow->addWidget(searchBtn);
+        layout->addLayout(filterRow);
+
+        m_browseTable = new QTableWidget(0, 6, page);
+        m_browseTable->setHorizontalHeaderLabels({ QObject::tr("Pick"), QObject::tr("Name"), QObject::tr("Category"),
+                                                   QObject::tr("Version"), QObject::tr("Size"), QObject::tr("Description") });
+        m_browseTable->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_browseTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
+        m_browseTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_browseTable->verticalHeader()->setVisible(false);
+        m_browseTable->horizontalHeader()->setStretchLastSection(true);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+        m_browseTable->setColumnWidth(1, 200);
+        layout->addWidget(m_browseTable, 1);
+
+        auto* actRow = new QHBoxLayout();
+        actRow->setSpacing(8);
+        m_installCheckedBtn =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")), QObject::tr("Install Checked (Parallel)"), page);
+        m_installCheckedBtn->setDefault(true);
+        auto* installSelectedBtn = new QPushButton(QObject::tr("Install Highlighted"), page);
+        m_browseInfoLbl = new QLabel(QObject::tr("Loading official Horizon catalogue from playhorizon.dev..."), page);
+        m_browseInfoLbl->setWordWrap(true);
+
+        actRow->addWidget(m_installCheckedBtn);
+        actRow->addWidget(installSelectedBtn);
+        actRow->addWidget(m_browseInfoLbl, 1);
+        layout->addLayout(actRow);
+
+        connect(m_browseSourceCombo, &QComboBox::currentIndexChanged, this, [this]() { refreshBrowseView(true); });
+        connect(m_browseKindCombo, &QComboBox::currentIndexChanged, this, [this]() {
+            if (m_browseSourceCombo->currentData().toString() == QLatin1String("modrinth")) {
+                fetchModrinthCatalogue();
+            } else {
+                populateBrowseTable();
+            }
+        });
+        connect(m_browseSearchEdit, &QLineEdit::textChanged, this, [this]() {
+            if (m_browseSourceCombo->currentData().toString() == QLatin1String("horizon")) {
+                populateBrowseTable();
+            }
+        });
+        connect(m_browseSearchEdit, &QLineEdit::returnPressed, this, [this]() { refreshBrowseView(true); });
+        connect(searchBtn, &QPushButton::clicked, this, [this]() { refreshBrowseView(true); });
+        connect(m_installCheckedBtn, &QPushButton::clicked, this, [this]() { installFromBrowseTable(false); });
+        connect(installSelectedBtn, &QPushButton::clicked, this, [this]() { installFromBrowseTable(true); });
+
+        m_tabs->addTab(page, QObject::tr("Browse & Install"));
+    }
+
+    void buildVersionTab()
+    {
+        auto* page = new QWidget(m_tabs);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(10);
+
+        auto* engineBox = new QGroupBox(QObject::tr("Minecraft Rust Edition Engine & Version Updates"), page);
+        auto* engineLayout = new QVBoxLayout(engineBox);
+        engineLayout->setSpacing(8);
+
+        m_elyVersionLbl = new QLabel(QObject::tr("Elyhorizon Launcher: checking..."), engineBox);
+        m_horizonInstalledLbl = new QLabel(QObject::tr("Installed Horizon Game Versions: checking..."), engineBox);
+        m_horizonInstalledLbl->setWordWrap(true);
+        m_preparedDirLbl = new QLabel(QObject::tr("Prepared 26.3 Resources: checking..."), engineBox);
+        m_preparedDirLbl->setWordWrap(true);
+
+        engineLayout->addWidget(m_elyVersionLbl);
+        engineLayout->addWidget(m_horizonInstalledLbl);
+        engineLayout->addWidget(m_preparedDirLbl);
+
+        auto* btnRow1 = new QHBoxLayout();
+        btnRow1->setSpacing(8);
+        auto* btnUpdEly = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
+                                          QObject::tr("Update Elyhorizon (6x Parallel)"), engineBox);
+        auto* btnInstLatest = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")),
+                                              QObject::tr("Update Rust Game (Latest)"), engineBox);
+        auto* btnInstNightly = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")),
+                                               QObject::tr("Install Latest Nightly"), engineBox);
+        auto* btnRePrep = new QPushButton(QObject::tr("Prepare 26.3 Resources"), engineBox);
+
+        btnRow1->addWidget(btnUpdEly);
+        btnRow1->addWidget(btnInstLatest);
+        btnRow1->addWidget(btnInstNightly);
+        btnRow1->addWidget(btnRePrep);
+        btnRow1->addStretch(1);
+        engineLayout->addLayout(btnRow1);
+
+        auto* speedRow = new QHBoxLayout();
+        speedRow->setSpacing(8);
+        speedRow->addWidget(new QLabel(QObject::tr("Parallel Download Connections:"), engineBox));
+        m_speedCombo = new QComboBox(engineBox);
+        m_speedCombo->addItem(QObject::tr("12 Parallel (Balanced)"), 12);
+        m_speedCombo->addItem(QObject::tr("16 Parallel (Fast — Recommended)"), 16);
+        m_speedCombo->addItem(QObject::tr("24 Parallel (Turbo)"), 24);
+        const int curDl = configuredParallelDownloads();
+        const int sIdx = m_speedCombo->findData(curDl);
+        m_speedCombo->setCurrentIndex(sIdx >= 0 ? sIdx : 1);
+        speedRow->addWidget(m_speedCombo);
+        speedRow->addStretch(1);
+        engineLayout->addLayout(speedRow);
+
+        layout->addWidget(engineBox);
+
+        m_versionLog = new QPlainTextEdit(page);
+        m_versionLog->setReadOnly(true);
+        m_versionLog->setMaximumBlockCount(300);
+        m_versionLog->setPlaceholderText(QObject::tr("Rust version & engine update log will appear here..."));
+        layout->addWidget(m_versionLog, 1);
+
+        connect(btnUpdEly, &QPushButton::clicked, this, [this]() {
+            if (m_mgr) {
+                m_mgr->checkForUpdates(false, false);
+                QTimer::singleShot(1500, this, [this]() { refreshVersionStatus(); });
+            }
+        });
+        connect(btnInstLatest, &QPushButton::clicked, this, [this]() { runHorizonVersionInstall(QStringLiteral("latest")); });
+        connect(btnInstNightly, &QPushButton::clicked, this, [this]() { runHorizonVersionInstall(QStringLiteral("nightly")); });
+        connect(btnRePrep, &QPushButton::clicked, this, [this]() {
+            if (!m_mgr) {
+                return;
+            }
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            m_mgr->prepareAssetsInteractive(target);
+        });
+        connect(m_speedCombo, &QComboBox::currentIndexChanged, this, [this]() {
+            const int val = m_speedCombo->currentData().toInt();
+            if (val >= 8) {
+                APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), val);
+                m_statusLabel->setText(QObject::tr("Parallel download speed updated to %1 connections.").arg(val));
+            }
+        });
+
+        m_tabs->addTab(page, QObject::tr("Rust Version & Updates"));
+    }
+
+    void reloadInstalledFromDisk()
+    {
+        m_installed = loadInstalledRustContent(m_gameDir);
+        matchInstalledAgainstRegistry();
+        populateAllInstalledTables();
+    }
+
+    void populateAllInstalledTables()
+    {
+        m_populatingTables = true;
+        populateInstalledTable(m_modsTable, m_modsUpdateAllBtn, { QStringLiteral("mod"), QStringLiteral("native-mod") });
+        populateInstalledTable(m_shadersTable, m_shadersUpdateAllBtn, { QStringLiteral("shader") });
+        populateInstalledTable(m_packsTable, m_packsUpdateAllBtn, { QStringLiteral("resourcepack") });
+        m_populatingTables = false;
+    }
+
+    void populateInstalledTable(QTableWidget* table, QPushButton* updateBtn, const QStringList& acceptedKinds)
+    {
+        if (!table) {
+            return;
+        }
+        table->setRowCount(0);
+        int updatesCount = 0;
+
+        for (const RustInstalledItem& it : m_installed) {
+            if (!acceptedKinds.contains(it.kind)) {
+                continue;
+            }
+            const int row = table->rowCount();
+            table->insertRow(row);
+
+            auto* chkItem = new QTableWidgetItem();
+            chkItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            chkItem->setCheckState(it.enabled ? Qt::Checked : Qt::Unchecked);
+            table->setItem(row, 0, chkItem);
+
+            auto* nameItem = new QTableWidgetItem(it.name);
+            nameItem->setData(Qt::UserRole, it.kind + QLatin1Char('|') + it.filename.toLower());
+            table->setItem(row, 1, nameItem);
+
+            table->setItem(row, 2, new QTableWidgetItem(rustKindDisplayName(it.kind)));
+            table->setItem(row, 3, new QTableWidgetItem(it.version.isEmpty() ? QObject::tr("Unknown") : it.version));
+
+            QString statusText = QObject::tr("Up to date");
+            if (it.updateAvailable) {
+                ++updatesCount;
+                statusText = QObject::tr("Update: %1").arg(it.latestVersion);
+            } else if (it.source == QLatin1String("local")) {
+                statusText = QObject::tr("Local file");
+            }
+            auto* statusItem = new QTableWidgetItem(statusText);
+            if (it.updateAvailable) {
+                statusItem->setForeground(QColor(115, 255, 185));
+            }
+            table->setItem(row, 4, statusItem);
+
+            table->setItem(row, 5, new QTableWidgetItem(it.filename));
+        }
+
+        if (updateBtn) {
+            updateBtn->setEnabled(updatesCount > 0 && !m_batchRunning);
+            updateBtn->setText(updatesCount > 0 ? QObject::tr("Update All (%1 — Parallel)").arg(updatesCount)
+                                                : QObject::tr("Update All (Parallel)"));
+        }
+    }
+
+    void toggleInstalledItem(const QString& itemKey, bool enabled)
+    {
+        for (RustInstalledItem& it : m_installed) {
+            const QString k = it.kind + QLatin1Char('|') + it.filename.toLower();
+            if (k != itemKey) {
+                continue;
+            }
+            const QDir dir(rustContentSubdir(m_gameDir, it.kind));
+            const QString activePath = dir.filePath(it.filename);
+            const QString disabledPath = activePath + QStringLiteral(".disabled");
+
+            const bool isMod = (it.kind == QLatin1String("mod") || it.kind == QLatin1String("native-mod"));
+            if (isMod) {
+                if (enabled && QFileInfo::exists(disabledPath) && !QFileInfo::exists(activePath)) {
+                    QFile::rename(disabledPath, activePath);
+                }
+                writeHorizonModToggle(m_gameDir, it.id, enabled);
+            } else {
+                if (enabled && QFileInfo::exists(disabledPath) && !QFileInfo::exists(activePath)) {
+                    QFile::rename(disabledPath, activePath);
+                } else if (!enabled && QFileInfo::exists(activePath) && !QFileInfo::exists(disabledPath)) {
+                    QFile::rename(activePath, disabledPath);
+                }
+            }
+            it.enabled = enabled;
+            saveInstalledRustContent(m_gameDir, m_installed);
+            m_statusLabel->setText(enabled ? QObject::tr("Enabled \"%1\".").arg(it.name)
+                                           : QObject::tr("Disabled \"%1\".").arg(it.name));
+            return;
+        }
+    }
+
+    void removeSelectedFromTable(QTableWidget* table)
+    {
+        if (!table) {
+            return;
+        }
+        const auto rows = table->selectionModel()->selectedRows();
+        if (rows.isEmpty()) {
+            return;
+        }
+        QSet<QString> keysToRemove;
+        for (const QModelIndex& idx : rows) {
+            if (QTableWidgetItem* nameCell = table->item(idx.row(), 1)) {
+                keysToRemove.insert(nameCell->data(Qt::UserRole).toString());
+            }
+        }
+        if (keysToRemove.isEmpty()) {
+            return;
+        }
+
+        if (QMessageBox::question(this, QObject::tr("Remove Selected Items"),
+                                  QObject::tr("Remove %1 selected item(s) from \"%2\"?").arg(keysToRemove.size()).arg(m_instName),
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No)
+            != QMessageBox::Yes) {
+            return;
+        }
+
+        QList<RustInstalledItem> remaining;
+        for (const RustInstalledItem& it : m_installed) {
+            const QString k = it.kind + QLatin1Char('|') + it.filename.toLower();
+            if (keysToRemove.contains(k)) {
+                const QDir dir(rustContentSubdir(m_gameDir, it.kind));
+                const QString activePath = dir.filePath(it.filename);
+                const QString disabledPath = activePath + QStringLiteral(".disabled");
+                if (QFileInfo(activePath).isDir()) {
+                    QDir(activePath).removeRecursively();
+                } else {
+                    QFile::remove(activePath);
+                }
+                if (QFileInfo(disabledPath).isDir()) {
+                    QDir(disabledPath).removeRecursively();
+                } else {
+                    QFile::remove(disabledPath);
+                }
+                if (it.kind == QLatin1String("mod") || it.kind == QLatin1String("native-mod")) {
+                    removeHorizonModToggle(m_gameDir, it.id);
+                }
+            } else {
+                remaining.append(it);
+            }
+        }
+        m_installed = remaining;
+        saveInstalledRustContent(m_gameDir, m_installed);
+        populateAllInstalledTables();
+        m_statusLabel->setText(QObject::tr("Removed %1 item(s).").arg(keysToRemove.size()));
+    }
+
+    void addLocalContentFile(const QString& tabKind)
+    {
+        QString filter;
+        if (tabKind == QLatin1String("shader")) {
+            filter = QObject::tr("Horizon & Iris Shaders (*.hshader *.zip);;All Files (*.*)");
+        } else if (tabKind == QLatin1String("resourcepack")) {
+            filter = QObject::tr("Minecraft Resource Packs (*.zip);;All Files (*.*)");
+        } else {
+            filter = QObject::tr("Horizon Rust Mods (*.hmod);;All Files (*.*)");
+        }
+
+        const QStringList files = QFileDialog::getOpenFileNames(this, QObject::tr("Add Local Rust Content"), {}, filter);
+        if (files.isEmpty()) {
+            return;
+        }
+
+        const QString destDir = rustContentSubdir(m_gameDir, tabKind);
+        QDir().mkpath(destDir);
+        int copied = 0;
+        for (const QString& src : files) {
+            const QString base = sanitizeInstanceFolderName(QFileInfo(src).fileName());
+            const QString dst = QDir(destDir).filePath(base);
+            if (QFileInfo::exists(dst)) {
+                QFile::remove(dst);
+            }
+            if (QFile::copy(src, dst)) {
+                ++copied;
+                if (tabKind == QLatin1String("mod") || tabKind == QLatin1String("native-mod")) {
+                    QString modId = base;
+                    if (modId.endsWith(QLatin1String(".hmod"), Qt::CaseInsensitive)) {
+                        modId.chop(5);
+                    }
+                    writeHorizonModToggle(m_gameDir, modId.toLower(), true);
+                }
+            }
+        }
+        reloadInstalledFromDisk();
+        m_statusLabel->setText(QObject::tr("Added %1 local file(s) to %2.").arg(copied).arg(rustKindDisplayName(tabKind)));
+    }
+
+    void fetchHorizonRegistry(bool silent)
+    {
+        if (m_registryFetchInFlight) {
+            return;
+        }
+        m_registryFetchInFlight = true;
+        if (!silent) {
+            m_browseInfoLbl->setText(QObject::tr("Fetching official Horizon Registry (playhorizon.dev)..."));
+        }
+
+        QNetworkRequest req(QUrl(QStringLiteral("https://horizon-rust.github.io/horizon-mods/index.json")));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
+        req.setTransferTimeout(25000);
+
+        QNetworkReply* reply = nextPoolNam()->get(req);
+        m_activeReplies.append(reply);
+
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            m_activeReplies.removeAll(reply);
+            m_registryFetchInFlight = false;
+            const QByteArray bytes = reply->readAll();
+            const QNetworkReply::NetworkError err = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            if (err != QNetworkReply::NoError) {
+                m_browseInfoLbl->setText(QObject::tr("Could not reach Horizon Registry: %1").arg(errStr));
+                return;
+            }
+
+            m_horizonRegistry = parseHorizonRegistryJson(bytes);
+            matchInstalledAgainstRegistry();
+            populateAllInstalledTables();
+            if (m_browseSourceCombo->currentData().toString() == QLatin1String("horizon")) {
+                populateBrowseTable();
+            }
+            m_browseInfoLbl->setText(
+                QObject::tr("Loaded %1 official Rust mods, shaders & resource packs from Horizon Registry.").arg(m_horizonRegistry.size()));
+        });
+    }
+
+    void fetchModrinthCatalogue()
+    {
+        const QString selectedKind = m_browseKindCombo->currentData().toString();
+        QString projectType = QStringLiteral("shader");
+        if (selectedKind == QLatin1String("resourcepack")) {
+            projectType = QStringLiteral("resourcepack");
+        } else if (selectedKind == QLatin1String("mod") || selectedKind == QLatin1String("native-mod")) {
+            m_modrinthResults.clear();
+            populateBrowseTable();
+            m_browseInfoLbl->setText(
+                QObject::tr("Java mods from Modrinth don't run in Rust Edition — switch Source to 'Horizon Official Registry' for Rust .hmod mods, or pick Shaders / Resource Packs here."));
+            return;
+        }
+
+        const QString query = m_browseSearchEdit->text().trimmed();
+        QUrl url(QStringLiteral("https://api.modrinth.com/v2/search"));
+        QUrlQuery q;
+        if (!query.isEmpty()) {
+            q.addQueryItem(QStringLiteral("query"), query);
+        }
+        q.addQueryItem(QStringLiteral("limit"), QStringLiteral("30"));
+        q.addQueryItem(QStringLiteral("facets"), QStringLiteral("[[\"project_type:%1\"]]").arg(projectType));
+        url.setQuery(q);
+
+        m_browseInfoLbl->setText(QObject::tr("Searching Modrinth %1...").arg(projectType == QLatin1String("shader")
+                                                                                 ? QObject::tr("Shader Packs")
+                                                                                 : QObject::tr("Resource Packs")));
+
+        QNetworkRequest req(url);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+
+        QNetworkReply* reply = nextPoolNam()->get(req);
+        m_activeReplies.append(reply);
+
+        connect(reply, &QNetworkReply::finished, this, [this, reply, projectType]() {
+            m_activeReplies.removeAll(reply);
+            const QByteArray bytes = reply->readAll();
+            const QNetworkReply::NetworkError err = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            if (err != QNetworkReply::NoError) {
+                m_browseInfoLbl->setText(QObject::tr("Modrinth search failed: %1").arg(errStr));
+                return;
+            }
+
+            m_modrinthResults.clear();
+            const QJsonArray hits = QJsonDocument::fromJson(bytes).object().value(QStringLiteral("hits")).toArray();
+            for (const QJsonValue& hv : hits) {
+                const QJsonObject ho = hv.toObject();
+                RustRegistryEntry e;
+                e.id = ho.value(QStringLiteral("project_id")).toString().trimmed();
+                e.kind = projectType;
+                e.source = QStringLiteral("modrinth");
+                e.name = ho.value(QStringLiteral("title")).toString().trimmed();
+                e.summary = ho.value(QStringLiteral("description")).toString().trimmed();
+                e.authors = ho.value(QStringLiteral("author")).toString().trimmed();
+                e.latestVersion = ho.value(QStringLiteral("latest_version")).toString().trimmed();
+                if (!e.id.isEmpty() && !e.name.isEmpty()) {
+                    m_modrinthResults.append(e);
+                }
+            }
+            populateBrowseTable();
+            m_browseInfoLbl->setText(QObject::tr("Found %1 Modrinth packs — check any items and click Install Checked (Parallel).")
+                                         .arg(m_modrinthResults.size()));
+        });
+    }
+
+    void refreshBrowseView(bool forceNetwork)
+    {
+        if (m_browseSourceCombo->currentData().toString() == QLatin1String("modrinth")) {
+            fetchModrinthCatalogue();
+        } else {
+            if (forceNetwork || m_horizonRegistry.isEmpty()) {
+                fetchHorizonRegistry(false);
+            } else {
+                populateBrowseTable();
+            }
+        }
+    }
+
+    void populateBrowseTable()
+    {
+        if (!m_browseTable) {
+            return;
+        }
+        const bool isModrinth = (m_browseSourceCombo->currentData().toString() == QLatin1String("modrinth"));
+        const QString kindFilter = m_browseKindCombo->currentData().toString();
+        const QString needle = m_browseSearchEdit->text().trimmed().toLower();
+        const QList<RustRegistryEntry>& pool = isModrinth ? m_modrinthResults : m_horizonRegistry;
+
+        QSet<QString> installedIds;
+        for (const RustInstalledItem& it : m_installed) {
+            installedIds.insert(it.kind + QLatin1Char('|') + it.id.toLower());
+        }
+
+        m_visibleBrowseEntries.clear();
+        m_browseTable->setRowCount(0);
+
+        for (const RustRegistryEntry& e : pool) {
+            if (!isModrinth && kindFilter != QLatin1String("all") && e.kind != kindFilter) {
+                continue;
+            }
+            if (!isModrinth && !needle.isEmpty()) {
+                const bool hit = e.name.toLower().contains(needle) || e.id.toLower().contains(needle)
+                                 || e.summary.toLower().contains(needle) || e.authors.toLower().contains(needle);
+                if (!hit) {
+                    continue;
+                }
+            }
+
+            const int row = m_browseTable->rowCount();
+            m_browseTable->insertRow(row);
+            m_visibleBrowseEntries.append(e);
+
+            auto* pickItem = new QTableWidgetItem();
+            pickItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            pickItem->setCheckState(Qt::Unchecked);
+            m_browseTable->setItem(row, 0, pickItem);
+
+            const bool alreadyInstalled = installedIds.contains(e.kind + QLatin1Char('|') + e.id.toLower());
+            auto* nameItem = new QTableWidgetItem(alreadyInstalled ? QObject::tr("%1 [Installed]").arg(e.name) : e.name);
+            if (alreadyInstalled) {
+                nameItem->setForeground(QColor(135, 255, 200));
+            }
+            m_browseTable->setItem(row, 1, nameItem);
+            m_browseTable->setItem(row, 2, new QTableWidgetItem(rustKindDisplayName(e.kind)));
+            m_browseTable->setItem(row, 3, new QTableWidgetItem(e.latestVersion.isEmpty() ? QObject::tr("Latest") : e.latestVersion));
+            m_browseTable->setItem(row, 4, new QTableWidgetItem(formatByteSize(e.fileSize)));
+            m_browseTable->setItem(row, 5, new QTableWidgetItem(e.summary));
+        }
+    }
+
+    void matchInstalledAgainstRegistry()
+    {
+        QHash<QString, RustRegistryEntry> regById;
+        for (const RustRegistryEntry& e : m_horizonRegistry) {
+            regById.insert(e.kind + QLatin1Char('|') + e.id.toLower(), e);
+        }
+
+        for (RustInstalledItem& it : m_installed) {
+            if (it.source == QLatin1String("horizon") || it.source == QLatin1String("local")) {
+                const QString k = it.kind + QLatin1Char('|') + it.id.toLower();
+                if (regById.contains(k)) {
+                    const RustRegistryEntry& re = regById.value(k);
+                    it.latestVersion = re.latestVersion;
+                    const bool versionDiff = !re.latestVersion.isEmpty() && it.version != re.latestVersion;
+                    const bool hashDiff = !re.sha256.isEmpty() && !it.sha256.isEmpty() && it.sha256 != re.sha256;
+                    it.updateAvailable = versionDiff || hashDiff;
+                    if (it.updateAvailable) {
+                        it.updateUrl = re.downloadUrl;
+                        it.updateFilename = re.filename;
+                        it.updateSha256 = re.sha256;
+                        it.updateSize = re.fileSize;
+                    }
+                }
+            }
+        }
+    }
+
+    void checkAllInstalledUpdates()
+    {
+        m_statusLabel->setText(QObject::tr("Checking latest updates for Rust mods, shaders & resource packs..."));
+        fetchHorizonRegistry(false);
+
+        for (int i = 0; i < m_installed.size(); ++i) {
+            const RustInstalledItem& it = m_installed.at(i);
+            if (it.source != QLatin1String("modrinth") || it.id.isEmpty()) {
+                continue;
+            }
+            const QString itemId = it.id;
+            const QString itemKind = it.kind;
+            const QUrl verUrl(QStringLiteral("https://api.modrinth.com/v2/project/%1/version").arg(itemId));
+            QNetworkRequest req(verUrl);
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setTransferTimeout(20000);
+            QNetworkReply* rep = nextPoolNam()->get(req);
+            m_activeReplies.append(rep);
+
+            connect(rep, &QNetworkReply::finished, this, [this, rep, itemId, itemKind]() {
+                m_activeReplies.removeAll(rep);
+                const QByteArray data = rep->readAll();
+                const QNetworkReply::NetworkError err = rep->error();
+                rep->deleteLater();
+                if (err != QNetworkReply::NoError) {
+                    return;
+                }
+                const QJsonArray vers = QJsonDocument::fromJson(data).array();
+                if (vers.isEmpty()) {
+                    return;
+                }
+                const QJsonObject newest = vers.first().toObject();
+                const QString verNum = newest.value(QStringLiteral("version_number")).toString().trimmed();
+                const QJsonArray files = newest.value(QStringLiteral("files")).toArray();
+                if (files.isEmpty()) {
+                    return;
+                }
+                const QJsonObject fObj = files.first().toObject();
+                const QUrl dlUrl(fObj.value(QStringLiteral("url")).toString().trimmed());
+                const QString fname = sanitizeInstanceFolderName(fObj.value(QStringLiteral("filename")).toString().trimmed());
+                const qint64 sz = static_cast<qint64>(fObj.value(QStringLiteral("size")).toDouble(0.0));
+                if (!dlUrl.isValid() || fname.isEmpty()) {
+                    return;
+                }
+                for (RustInstalledItem& installed : m_installed) {
+                    if (installed.source == QLatin1String("modrinth") && installed.id == itemId && installed.kind == itemKind) {
+                        installed.latestVersion = verNum;
+                        installed.updateAvailable = (!verNum.isEmpty() && installed.version != verNum) || installed.filename != fname;
+                        if (installed.updateAvailable) {
+                            installed.updateUrl = dlUrl;
+                            installed.updateFilename = fname;
+                            installed.updateSize = sz;
+                        }
+                    }
+                }
+                populateAllInstalledTables();
+            });
+        }
+    }
+
+    void updateInstalledCategory(const QString& tabKind)
+    {
+        if (m_batchRunning) {
+            return;
+        }
+        const QStringList kinds = (tabKind == QLatin1String("mod"))
+                                      ? QStringList{ QStringLiteral("mod"), QStringLiteral("native-mod") }
+                                      : QStringList{ tabKind };
+        QList<RustBatchInstallTask> tasks;
+        for (const RustInstalledItem& it : m_installed) {
+            if (!kinds.contains(it.kind) || !it.updateAvailable || !it.updateUrl.isValid()) {
+                continue;
+            }
+            RustBatchInstallTask t;
+            t.id = it.id;
+            t.kind = it.kind;
+            t.source = it.source;
+            t.name = it.name;
+            t.version = it.latestVersion;
+            t.filename = it.updateFilename.isEmpty() ? it.filename : it.updateFilename;
+            t.url = it.updateUrl;
+            t.sha256 = it.updateSha256;
+            t.expectedSize = it.updateSize;
+            t.oldFilename = it.filename;
+            tasks.append(t);
+        }
+        if (tasks.isEmpty()) {
+            m_statusLabel->setText(QObject::tr("All items in this tab are already up to date."));
+            return;
+        }
+        startBatchInstall(tasks, QObject::tr("Updating %1 item(s) in parallel").arg(tasks.size()));
+    }
+
+    void installFromBrowseTable(bool useHighlighted)
+    {
+        if (m_batchRunning || m_visibleBrowseEntries.isEmpty()) {
+            return;
+        }
+        QList<RustRegistryEntry> picked;
+        if (useHighlighted) {
+            for (const QModelIndex& idx : m_browseTable->selectionModel()->selectedRows()) {
+                if (idx.row() >= 0 && idx.row() < m_visibleBrowseEntries.size()) {
+                    picked.append(m_visibleBrowseEntries.at(idx.row()));
+                }
+            }
+        } else {
+            for (int r = 0; r < m_browseTable->rowCount() && r < m_visibleBrowseEntries.size(); ++r) {
+                QTableWidgetItem* chk = m_browseTable->item(r, 0);
+                if (chk && chk->checkState() == Qt::Checked) {
+                    picked.append(m_visibleBrowseEntries.at(r));
+                }
+            }
+        }
+        if (picked.isEmpty()) {
+            m_statusLabel->setText(QObject::tr("Check one or more items (or highlight a row) first."));
+            return;
+        }
+
+        QList<RustBatchInstallTask> readyTasks;
+        QList<RustRegistryEntry> modrinthToResolve;
+        for (const RustRegistryEntry& e : picked) {
+            if (e.source == QLatin1String("modrinth")) {
+                modrinthToResolve.append(e);
+            } else if (e.downloadUrl.isValid()) {
+                RustBatchInstallTask t;
+                t.id = e.id;
+                t.kind = e.kind;
+                t.source = e.source;
+                t.name = e.name;
+                t.version = e.latestVersion;
+                t.filename = e.filename;
+                t.url = e.downloadUrl;
+                t.sha256 = e.sha256;
+                t.expectedSize = e.fileSize;
+                readyTasks.append(t);
+            }
+        }
+
+        if (modrinthToResolve.isEmpty()) {
+            startBatchInstall(readyTasks, QObject::tr("Installing %1 Rust item(s) in parallel").arg(readyTasks.size()));
+            return;
+        }
+
+        m_statusLabel->setText(QObject::tr("Resolving %1 Modrinth download link(s) in parallel...").arg(modrinthToResolve.size()));
+        auto sharedTasks = std::make_shared<QList<RustBatchInstallTask>>(readyTasks);
+        auto remaining = std::make_shared<int>(modrinthToResolve.size());
+
+        for (const RustRegistryEntry& e : modrinthToResolve) {
+            const QUrl verUrl(QStringLiteral("https://api.modrinth.com/v2/project/%1/version").arg(e.id));
+            QNetworkRequest req(verUrl);
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setTransferTimeout(20000);
+            QNetworkReply* rep = nextPoolNam()->get(req);
+            m_activeReplies.append(rep);
+
+            connect(rep, &QNetworkReply::finished, this, [this, rep, e, sharedTasks, remaining]() {
+                m_activeReplies.removeAll(rep);
+                const QByteArray bytes = rep->readAll();
+                const QNetworkReply::NetworkError err = rep->error();
+                rep->deleteLater();
+
+                if (err == QNetworkReply::NoError) {
+                    const QJsonArray vers = QJsonDocument::fromJson(bytes).array();
+                    if (!vers.isEmpty()) {
+                        const QJsonObject newest = vers.first().toObject();
+                        const QJsonArray files = newest.value(QStringLiteral("files")).toArray();
+                        if (!files.isEmpty()) {
+                            const QJsonObject fObj = files.first().toObject();
+                            const QUrl dlUrl(fObj.value(QStringLiteral("url")).toString().trimmed());
+                            const QString fname = sanitizeInstanceFolderName(fObj.value(QStringLiteral("filename")).toString().trimmed());
+                            if (dlUrl.isValid() && !fname.isEmpty()) {
+                                RustBatchInstallTask t;
+                                t.id = e.id;
+                                t.kind = e.kind;
+                                t.source = QStringLiteral("modrinth");
+                                t.name = e.name;
+                                t.version = newest.value(QStringLiteral("version_number")).toString().trimmed();
+                                t.filename = fname;
+                                t.url = dlUrl;
+                                t.expectedSize = static_cast<qint64>(fObj.value(QStringLiteral("size")).toDouble(0.0));
+                                sharedTasks->append(t);
+                            }
+                        }
+                    }
+                }
+
+                --(*remaining);
+                if (*remaining <= 0) {
+                    if (sharedTasks->isEmpty()) {
+                        m_statusLabel->setText(QObject::tr("Could not resolve download links for the selected Modrinth packs."));
+                    } else {
+                        startBatchInstall(*sharedTasks,
+                                          QObject::tr("Installing %1 pack(s) in parallel").arg(sharedTasks->size()));
+                    }
+                }
+            });
+        }
+    }
+
+    void startBatchInstall(const QList<RustBatchInstallTask>& tasks, const QString& prefix)
+    {
+        if (tasks.isEmpty() || m_batchRunning) {
+            return;
+        }
+        m_batchRunning = true;
+        m_batchCancelled = false;
+        m_batchPrefix = prefix;
+        m_batchQueue.clear();
+        m_largeQueue.clear();
+        for (const RustBatchInstallTask& t : tasks) {
+            QDir().mkpath(rustContentSubdir(m_gameDir, t.kind));
+            if (t.expectedSize >= 4 * 1024 * 1024) {
+                m_largeQueue.enqueue(t);
+            } else {
+                m_batchQueue.enqueue(t);
+            }
+        }
+        m_batchTotal = tasks.size();
+        m_batchDone = 0;
+        m_batchFailed = 0;
+        m_batchBytes = 0;
+        m_batchClock.start();
+
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, m_batchTotal);
+        m_progressBar->setValue(0);
+        m_cancelDlBtn->show();
+        m_installCheckedBtn->setEnabled(false);
+        m_statusLabel->setText(QObject::tr("%1 (0 / %2)...").arg(m_batchPrefix).arg(m_batchTotal));
+
+        pumpBatchQueue();
+        pumpLargeChunkQueue();
+    }
+
+    void finalizeInstalledTask(const RustBatchInstallTask& task, const QString& finalPath, qint64 bytesWritten)
+    {
+        if (!task.sha256.isEmpty()) {
+            const QString actual = computeFileSha256Hex(finalPath);
+            if (!actual.isEmpty() && actual != task.sha256) {
+                QFile::remove(finalPath);
+                ++m_batchFailed;
+                m_statusLabel->setText(QObject::tr("SHA-256 mismatch for \"%1\" — rejected for safety.").arg(task.name));
+                return;
+            }
+        }
+
+        if (!task.oldFilename.isEmpty() && task.oldFilename.compare(task.filename, Qt::CaseInsensitive) != 0) {
+            const QDir dir(rustContentSubdir(m_gameDir, task.kind));
+            QFile::remove(dir.filePath(task.oldFilename));
+            QFile::remove(dir.filePath(task.oldFilename + QStringLiteral(".disabled")));
+        }
+
+        const bool isMod = (task.kind == QLatin1String("mod") || task.kind == QLatin1String("native-mod"));
+        if (isMod) {
+            writeHorizonModToggle(m_gameDir, task.id, true);
+        }
+
+        bool updatedExisting = false;
+        for (RustInstalledItem& it : m_installed) {
+            if (it.kind == task.kind && (it.id.compare(task.id, Qt::CaseInsensitive) == 0
+                                         || it.filename.compare(task.filename, Qt::CaseInsensitive) == 0)) {
+                it.id = task.id;
+                it.source = task.source;
+                it.name = task.name;
+                it.version = task.version;
+                it.filename = task.filename;
+                it.sha256 = task.sha256;
+                it.enabled = true;
+                it.updateAvailable = false;
+                it.latestVersion = task.version;
+                updatedExisting = true;
+                break;
+            }
+        }
+        if (!updatedExisting) {
+            RustInstalledItem ni;
+            ni.id = task.id;
+            ni.kind = task.kind;
+            ni.source = task.source;
+            ni.name = task.name;
+            ni.version = task.version;
+            ni.filename = task.filename;
+            ni.sha256 = task.sha256;
+            ni.enabled = true;
+            ni.latestVersion = task.version;
+            m_installed.append(ni);
+        }
+
+        saveInstalledRustContent(m_gameDir, m_installed);
+        ++m_batchDone;
+        m_batchBytes += bytesWritten;
+    }
+
+    void checkBatchFinished()
+    {
+        const double sec = qMax(0.2, m_batchClock.elapsed() / 1000.0);
+        const double mbps = (m_batchBytes / (1024.0 * 1024.0)) / sec;
+        m_progressBar->setRange(0, m_batchTotal);
+        m_progressBar->setValue(qMin(m_batchTotal, m_batchDone + m_batchFailed));
+        m_statusLabel->setText(QObject::tr("%1 (%2 / %3 — %4 MB @ %5 MB/s)...")
+                                   .arg(m_batchPrefix)
+                                   .arg(m_batchDone)
+                                   .arg(m_batchTotal)
+                                   .arg(m_batchBytes / (1024.0 * 1024.0), 0, 'f', 1)
+                                   .arg(mbps, 0, 'f', 1));
+
+        if (m_batchQueue.isEmpty() && m_largeQueue.isEmpty() && m_batchActiveReplies.isEmpty() && !m_activeLargeDl) {
+            m_batchRunning = false;
+            m_cancelDlBtn->hide();
+            m_installCheckedBtn->setEnabled(true);
+            reloadInstalledFromDisk();
+            populateBrowseTable();
+            if (m_batchFailed == 0) {
+                m_statusLabel->setText(QObject::tr("Installed / updated %1 item(s) successfully (%2 MB @ %3 MB/s)!")
+                                           .arg(m_batchDone)
+                                           .arg(m_batchBytes / (1024.0 * 1024.0), 0, 'f', 1)
+                                           .arg(mbps, 0, 'f', 1));
+            } else {
+                m_statusLabel->setText(
+                    QObject::tr("Finished: %1 succeeded, %2 failed.").arg(m_batchDone).arg(m_batchFailed));
+            }
+        }
+    }
+
+    void pumpLargeChunkQueue()
+    {
+        if (m_batchCancelled || m_activeLargeDl || m_largeQueue.isEmpty()) {
+            return;
+        }
+        const RustBatchInstallTask task = m_largeQueue.dequeue();
+        const QString finalPath = QDir(rustContentSubdir(m_gameDir, task.kind)).filePath(task.filename);
+        const QString tmpPath = finalPath + QStringLiteral(".part");
+
+        auto* dl = new ParallelFileDownloader(
+            this, task.url, tmpPath, task.expectedSize, 6,
+            [this, task](qint64 rec, qint64 tot, double mbps) {
+                if (tot > 0) {
+                    m_statusLabel->setText(QObject::tr("Downloading \"%1\" (6x buffered parallel: %2 / %3 MB @ %4 MB/s)...")
+                                               .arg(task.name)
+                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(mbps, 0, 'f', 1));
+                }
+            },
+            [this, task, finalPath, tmpPath](bool ok, const QString&, bool canceled) {
+                if (m_activeLargeDl) {
+                    m_activeLargeDl->deleteLater();
+                    m_activeLargeDl = nullptr;
+                }
+                if (m_batchCancelled || canceled) {
+                    QFile::remove(tmpPath);
+                    return;
+                }
+                if (ok) {
+                    const qint64 sz = QFileInfo(tmpPath).size();
+                    if (QFileInfo::exists(finalPath)) {
+                        QFile::remove(finalPath);
+                    }
+                    if (!QFile::rename(tmpPath, finalPath)) {
+                        QFile::copy(tmpPath, finalPath);
+                        QFile::remove(tmpPath);
+                    }
+                    finalizeInstalledTask(task, finalPath, sz);
+                } else {
+                    QFile::remove(tmpPath);
+                    ++m_batchFailed;
+                }
+                pumpLargeChunkQueue();
+                checkBatchFinished();
+            });
+
+        m_activeLargeDl = dl;
+        dl->start();
+    }
+
+    void pumpBatchQueue()
+    {
+        if (m_batchCancelled) {
+            return;
+        }
+        const int maxConc = configuredParallelDownloads();
+        while (m_batchActiveReplies.size() < maxConc && !m_batchQueue.isEmpty()) {
+            const RustBatchInstallTask task = m_batchQueue.dequeue();
+
+            QNetworkRequest req(task.url);
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+            req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
+            req.setTransferTimeout(30000);
+
+            QNetworkReply* reply = nextPoolNam()->get(req);
+            m_batchActiveReplies.append(reply);
+
+            connect(reply, &QNetworkReply::finished, this, [this, reply, task]() {
+                m_batchActiveReplies.removeAll(reply);
+                const QByteArray payload = (reply->error() == QNetworkReply::NoError && !m_batchCancelled) ? reply->readAll() : QByteArray();
+                const QNetworkReply::NetworkError err = reply->error();
+                reply->deleteLater();
+
+                if (m_batchCancelled) {
+                    return;
+                }
+
+                if (err != QNetworkReply::NoError || payload.isEmpty()) {
+                    if (task.retries < 2) {
+                        RustBatchInstallTask retryTask = task;
+                        retryTask.retries += 1;
+                        m_batchQueue.enqueue(retryTask);
+                    } else {
+                        ++m_batchFailed;
+                    }
+                } else {
+                    const QString finalPath = QDir(rustContentSubdir(m_gameDir, task.kind)).filePath(task.filename);
+                    QFile f(finalPath);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate) && f.write(payload) == payload.size()) {
+                        f.close();
+                        finalizeInstalledTask(task, finalPath, payload.size());
+                    } else {
+                        f.close();
+                        QFile::remove(finalPath);
+                        ++m_batchFailed;
+                    }
+                }
+
+                pumpBatchQueue();
+                checkBatchFinished();
+            });
+        }
+    }
+
+    void cancelDownloads()
+    {
+        m_batchCancelled = true;
+        if (m_activeLargeDl) {
+            m_activeLargeDl->abort();
+            m_activeLargeDl->deleteLater();
+            m_activeLargeDl = nullptr;
+        }
+        for (const QPointer<QNetworkReply>& r : m_batchActiveReplies) {
+            if (r) {
+                r->abort();
+            }
+        }
+        m_batchActiveReplies.clear();
+        for (const QPointer<QNetworkReply>& r : m_activeReplies) {
+            if (r) {
+                r->abort();
+            }
+        }
+        m_activeReplies.clear();
+        m_batchQueue.clear();
+        m_largeQueue.clear();
+        m_batchRunning = false;
+        if (m_cancelDlBtn) {
+            m_cancelDlBtn->hide();
+        }
+        if (m_installCheckedBtn) {
+            m_installCheckedBtn->setEnabled(true);
+        }
+    }
+
+    void refreshVersionStatus()
+    {
+        if (!m_mgr) {
+            return;
+        }
+        const QString tag = m_mgr->installedVersionTag();
+        m_elyVersionLbl->setText(QObject::tr("Elyhorizon Launcher: %1").arg(tag.isEmpty() ? QObject::tr("Not installed yet") : tag));
+
+        const QString resDir = m_mgr->findPreparedResourcesDir();
+        m_preparedDirLbl->setText(
+            QObject::tr("Prepared 26.3 Resources: %1")
+                .arg(resDir.isEmpty() ? QObject::tr("Not prepared yet (click Prepare 26.3 Resources)") : QDir::toNativeSeparators(resDir)));
+
+        const QString exe = m_mgr->findLauncherExe();
+        if (exe.isEmpty()) {
+            m_horizonInstalledLbl->setText(QObject::tr("Installed Horizon Game Versions: Elyhorizon not installed yet"));
+            return;
+        }
+
+        auto* proc = new QProcess(this);
+        configureSilentCliProcess(proc);
+        proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+        auto outBuf = std::make_shared<QByteArray>();
+        connect(proc, &QProcess::readyRead, this, [proc, outBuf]() { outBuf->append(proc->readAll()); });
+        connect(proc, &QProcess::finished, this, [this, proc, outBuf](int, QProcess::ExitStatus) {
+            outBuf->append(proc->readAll());
+            proc->deleteLater();
+            const QString out = stripAnsiEscapes(QString::fromUtf8(*outBuf)).trimmed();
+            m_horizonInstalledLbl->setText(
+                QObject::tr("Installed Horizon Game Versions: %1")
+                    .arg(out.isEmpty() ? QObject::tr("None installed yet") : out.replace(QLatin1Char('\n'), QStringLiteral(" | "))));
+        });
+        connect(proc, &QProcess::errorOccurred, proc, &QObject::deleteLater);
+        proc->start(exe, { QStringLiteral("versions"), QStringLiteral("--installed") });
+    }
+
+    void runHorizonVersionInstall(const QString& channel)
+    {
+        if (!m_mgr) {
+            return;
+        }
+        const QString exe = m_mgr->findLauncherExe();
+        if (exe.isEmpty()) {
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            m_mgr->prepareAssetsInteractive(target);
+            return;
+        }
+        if (m_versionProc && m_versionProc->state() != QProcess::NotRunning) {
+            m_versionLog->appendPlainText(QObject::tr("A Horizon version update is already running..."));
+            return;
+        }
+
+        m_versionLog->appendPlainText(QObject::tr("Running: horizon-launcher.exe install %1").arg(channel));
+        m_statusLabel->setText(QObject::tr("Installing / updating Horizon Rust engine (%1)...").arg(channel));
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+
+        auto* proc = new QProcess(this);
+        m_versionProc = proc;
+        configureSilentCliProcess(proc);
+        proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        connect(proc, &QProcess::readyRead, this, [this, proc]() {
+            const QString txt = stripAnsiEscapes(QString::fromUtf8(proc->readAll())).trimmed();
+            if (!txt.isEmpty()) {
+                m_versionLog->appendPlainText(txt);
+            }
+        });
+        connect(proc, &QProcess::finished, this, [this, proc, channel](int exitCode, QProcess::ExitStatus st) {
+            const QString tail = stripAnsiEscapes(QString::fromUtf8(proc->readAll())).trimmed();
+            if (!tail.isEmpty()) {
+                m_versionLog->appendPlainText(tail);
+            }
+            proc->deleteLater();
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(exitCode == 0 ? 100 : 0);
+            if (st == QProcess::NormalExit && exitCode == 0) {
+                m_statusLabel->setText(QObject::tr("Updated Horizon Rust engine (%1) successfully!").arg(channel));
+            } else {
+                m_statusLabel->setText(QObject::tr("Horizon engine update exited with code %1.").arg(exitCode));
+            }
+            refreshVersionStatus();
+        });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+            m_versionLog->appendPlainText(proc->errorString());
+            proc->deleteLater();
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(0);
+        });
+        proc->start(exe, { QStringLiteral("install"), channel });
+    }
+
+    QPointer<ElyhorizonManager> m_mgr;
+    QString m_instId;
+    QString m_instName;
+    QString m_instRoot;
+    QString m_gameDir;
+
+    QTabWidget* m_tabs = nullptr;
+    QTableWidget* m_modsTable = nullptr;
+    QTableWidget* m_shadersTable = nullptr;
+    QTableWidget* m_packsTable = nullptr;
+    QPushButton* m_modsUpdateAllBtn = nullptr;
+    QPushButton* m_shadersUpdateAllBtn = nullptr;
+    QPushButton* m_packsUpdateAllBtn = nullptr;
+
+    QComboBox* m_browseSourceCombo = nullptr;
+    QComboBox* m_browseKindCombo = nullptr;
+    QLineEdit* m_browseSearchEdit = nullptr;
+    QTableWidget* m_browseTable = nullptr;
+    QPushButton* m_installCheckedBtn = nullptr;
+    QLabel* m_browseInfoLbl = nullptr;
+
+    QLabel* m_elyVersionLbl = nullptr;
+    QLabel* m_horizonInstalledLbl = nullptr;
+    QLabel* m_preparedDirLbl = nullptr;
+    QComboBox* m_speedCombo = nullptr;
+    QPlainTextEdit* m_versionLog = nullptr;
+    QPointer<QProcess> m_versionProc;
+
+    QLabel* m_statusLabel = nullptr;
+    QProgressBar* m_progressBar = nullptr;
+    QPushButton* m_cancelDlBtn = nullptr;
+
+    QList<QNetworkAccessManager*> m_namPool;
+    int m_namCursor = 0;
+    QList<QPointer<QNetworkReply>> m_activeReplies;
+    QList<QPointer<QNetworkReply>> m_batchActiveReplies;
+    QPointer<ParallelFileDownloader> m_activeLargeDl;
+
+    QList<RustInstalledItem> m_installed;
+    QList<RustRegistryEntry> m_horizonRegistry;
+    QList<RustRegistryEntry> m_modrinthResults;
+    QList<RustRegistryEntry> m_visibleBrowseEntries;
+
+    QQueue<RustBatchInstallTask> m_batchQueue;
+    QQueue<RustBatchInstallTask> m_largeQueue;
+    QString m_batchPrefix;
+    QElapsedTimer m_batchClock;
+    int m_batchTotal = 0;
+    int m_batchDone = 0;
+    int m_batchFailed = 0;
+    qint64 m_batchBytes = 0;
+    bool m_batchRunning = false;
+    bool m_batchCancelled = false;
+    bool m_registryFetchInFlight = false;
+    bool m_populatingTables = false;
+};
+
+void ElyhorizonManager::openContentManager(BaseInstance* preferredInst, int initialTab)
+{
+    BaseInstance* target = resolveRustInstance(preferredInst);
+    if (m_activeContentDlg) {
+        m_activeContentDlg->selectTab(initialTab);
+        m_activeContentDlg->raise();
+        m_activeContentDlg->activateWindow();
+        return;
+    }
+    auto* dlg = new RustContentManagerDialog(m_window, this, target, initialTab);
+    m_activeContentDlg = dlg;
+    dlg->show();
+}
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -7041,6 +8903,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     QAction* actNewRust = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("new")), tr("New Rust Edition Instance..."));
     QAction* actLaunchRustOffline =
         rustMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
+    QAction* actManageRustContent = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
+                                                        tr("Rust Mods, Shaders & Resource Packs..."));
+    QAction* actRustVersionUpdates = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
+                                                         tr("Rust Version & Engine Updates..."));
     QAction* actPrepRust =
         rustMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup & Prepare Rust Edition..."));
     rustMenu->addSeparator();
@@ -7128,6 +8994,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             horizonMgr->createNewRustInstanceInteractive();
         }
     });
+    connect(actManageRustContent, &QAction::triggered, horizonMgr,
+            [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 3); });
+    connect(actRustVersionUpdates, &QAction::triggered, horizonMgr,
+            [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 4); });
     connect(actPrepRust, &QAction::triggered, horizonMgr,
             [this, horizonMgr]() { horizonMgr->prepareAssetsInteractive(m_selectedInstance); });
     connect(actSignInEly, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->runInteractiveBrowserSignIn(true); });
@@ -7329,6 +9199,10 @@ void MainWindow::updateLaunchButton()
             QAction* actPlayRust = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition"));
             QAction* actPlayRustOffline =
                 launchMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
+            QAction* actRustContent = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
+                                                            tr("Manage Rust Mods, Shaders & Packs..."));
+            QAction* actRustVersions = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
+                                                             tr("Rust Version & Updates..."));
             QAction* actPrepRust =
                 launchMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup & Prepare Rust Edition..."));
             QAction* actElyLogin =
@@ -7340,6 +9214,16 @@ void MainWindow::updateLaunchButton()
             connect(actPlayRustOffline, &QAction::triggered, this, [this]() {
                 if (auto* mgr = findHorizonManager(this); mgr && m_selectedInstance) {
                     mgr->launchInstance(m_selectedInstance, true);
+                }
+            });
+            connect(actRustContent, &QAction::triggered, this, [this]() {
+                if (auto* mgr = findHorizonManager(this); mgr && m_selectedInstance) {
+                    mgr->openContentManager(m_selectedInstance, 0);
+                }
+            });
+            connect(actRustVersions, &QAction::triggered, this, [this]() {
+                if (auto* mgr = findHorizonManager(this); mgr && m_selectedInstance) {
+                    mgr->openContentManager(m_selectedInstance, 4);
                 }
             });
             connect(actPrepRust, &QAction::triggered, this, [this]() {
@@ -8140,6 +10024,13 @@ void MainWindow::on_actionEditInstance_triggered()
 {
     if (!m_selectedInstance)
         return;
+
+    if (isHorizonInstance(m_selectedInstance)) {
+        if (auto* mgr = findHorizonManager(this)) {
+            mgr->openContentManager(m_selectedInstance, 0);
+            return;
+        }
+    }
 
     if (m_selectedInstance->canEdit()) {
         APPLICATION->showInstanceWindow(m_selectedInstance);
