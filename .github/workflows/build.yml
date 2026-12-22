@@ -33,6 +33,8 @@ on:
       - ".github/actions/package/**"
       - ".github/actions/setup-dependencies/**"
   pull_request:
+  release:
+    types: [published]
   workflow_call:
     inputs:
       build-type:
@@ -48,6 +50,11 @@ on:
         description: Type of build (Debug or Release)
         type: string
         default: Release
+      release-tag:
+        description: Optional stable release tag (e.g. v1.0.1) to publish to GitHub Releases for in-app Check Update
+        type: string
+        required: false
+        default: ""
 
 permissions: {}
 
@@ -58,7 +65,7 @@ jobs:
     environment: ${{ inputs.environment || '' }}
 
     permissions:
-      contents: read
+      contents: write
       # Required for Azure Trusted Signing
       id-token: write
       # Required for vcpkg binary cache
@@ -84,23 +91,11 @@ jobs:
             msystem: CLANG64
             vcvars-arch: amd64_x86
 
-          - os: windows-11-arm
-            artifact-name: Windows-MinGW-arm64
-            cmake-preset: windows_mingw
-            msystem: CLANGARM64
-            vcvars-arch: arm64
-
           - os: windows-2022
             artifact-name: Windows-MSVC
             cmake-preset: windows_msvc
             # TODO(@getchoo): This is the default in setup-dependencies/windows. Why isn't it working?!?!
             vcvars-arch: amd64
-            qt-version: 6.10.2
-
-          - os: windows-11-arm
-            artifact-name: Windows-MSVC-arm64
-            cmake-preset: windows_msvc
-            vcvars-arch: arm64
             qt-version: 6.10.2
 
           - os: macos-26
@@ -211,13 +206,20 @@ jobs:
           azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           azure-subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Bundle Elyhorizon (Minecraft Rust Edition)
+
+      - name: Bundle Elyhorizon (Minecraft Rust Edition) & Stamp Updater Metadata
+        id: bundle-aura
         if: ${{ runner.os == 'Windows' && matrix.artifact-name == 'Windows-MSVC' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AURA_EVENT_NAME: ${{ github.event_name }}
+          AURA_RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release-tag || '' }}
+          AURA_SHORT_SHA: ${{ steps.short-version.outputs.version }}
+          AURA_REPOSITORY: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
           $bundleDir = Join-Path $PWD "aura-portable-bundle"
           if (Test-Path $bundleDir) { Remove-Item -Recurse -Force $bundleDir }
           New-Item -ItemType Directory -Path $bundleDir | Out-Null
@@ -308,12 +310,30 @@ jobs:
             }
           }
 
-          # Record bundled release tag for continuous in-app update checks
-          [System.IO.File]::WriteAllText((Join-Path $elyTarget "version.txt"), "$($selectedRelease.tag_name)`n", (New-Object System.Text.UTF8Encoding($false)))
+          # Record bundled Elyhorizon release tag for in-app Rust Edition update checks
+          [System.IO.File]::WriteAllText((Join-Path $elyTarget "version.txt"), "$($selectedRelease.tag_name)`n", $utf8NoBom)
 
           Remove-Item -Force $dlZip
           Remove-Item -Recurse -Force $tmpDir
-          Write-Host "Successfully bundled Elyhorizon $($selectedRelease.tag_name) into $elyTarget"
+
+          # 4. Stamp Aura Launcher version & GitHub repository for continuous zero-data-loss in-app updates
+          $auraVersion = if (-not [string]::IsNullOrWhiteSpace($env:AURA_RELEASE_TAG)) {
+            $env:AURA_RELEASE_TAG.Trim()
+          } else {
+            "dev-$($env:AURA_SHORT_SHA)"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $bundleDir "aura-version.txt"), "$auraVersion`n", $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $bundleDir "aura-repo.txt"), "$($env:AURA_REPOSITORY)`n", $utf8NoBom)
+
+          # 5. Package flat portable release zip for direct GitHub Release attachment & 6x parallel in-app updater
+          $safeVer = ($auraVersion -replace '[^A-Za-z0-9._-]', '_')
+          $releaseZipPath = Join-Path $PWD "AuraLauncher-Windows-MSVC-Portable-$safeVer.zip"
+          if (Test-Path $releaseZipPath) { Remove-Item -Force $releaseZipPath }
+          Compress-Archive -Path (Join-Path $bundleDir "*") -DestinationPath $releaseZipPath -CompressionLevel Optimal
+
+          "release-zip=$releaseZipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "aura-version=$auraVersion"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Successfully bundled Aura Launcher $auraVersion + Elyhorizon $($selectedRelease.tag_name) -> $releaseZipPath"
 
       - name: Upload Aura Launcher Portable (Java + Rust Edition)
         if: ${{ runner.os == 'Windows' && matrix.artifact-name == 'Windows-MSVC' }}
@@ -322,3 +342,38 @@ jobs:
           name: AuraLauncher-${{ matrix.artifact-name }}-Portable-${{ steps.short-version.outputs.version }}-${{ steps.setup-dependencies.outputs.build-type }}
           path: aura-portable-bundle/**
           if-no-files-found: error
+
+      - name: Publish Stable Release Asset to GitHub Releases
+        if: ${{ runner.os == 'Windows' && matrix.artifact-name == 'Windows-MSVC' && (github.event_name == 'release' || inputs.release-tag != '') }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release-tag }}
+          RELEASE_ZIP: ${{ steps.bundle-aura.outputs.release-zip }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:RELEASE_TAG)) {
+            throw "RELEASE_TAG is empty; cannot publish release asset."
+          }
+          if (-not (Test-Path $env:RELEASE_ZIP)) {
+            throw "Portable release zip not found: $($env:RELEASE_ZIP)"
+          }
+
+          $tag = $env:RELEASE_TAG.Trim()
+          Write-Host "Publishing $($env:RELEASE_ZIP) to GitHub Release $tag..."
+
+          # Check if the GitHub Release already exists (e.g. created in web UI)
+          $exists = $false
+          try {
+            gh release view $tag | Out-Null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $tag $env:RELEASE_ZIP --clobber
+          } else {
+            gh release create $tag $env:RELEASE_ZIP --title "Aura Launcher $tag" --generate-notes
+          }
+          Write-Host "Successfully published $tag for continuous in-app Aura Launcher updates!"

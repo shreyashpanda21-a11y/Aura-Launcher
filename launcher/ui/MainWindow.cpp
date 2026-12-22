@@ -9992,6 +9992,498 @@ QString ElyhorizonManager::preferredNativeClientExeForInstance(const QString& in
     return findMatchingClientExe(resourcesDir);
 }
 
+// ============================================================================
+// Aura Launcher Continuous Zero-Data-Loss Self-Updater (6x Parallel GitHub Releases)
+// ============================================================================
+
+class AuraSelfUpdater;
+
+QHash<const MainWindow*, AuraSelfUpdater*>& auraUpdaterRegistry()
+{
+    static QHash<const MainWindow*, AuraSelfUpdater*> s_registry;
+    return s_registry;
+}
+
+AuraSelfUpdater* findAuraUpdater(const MainWindow* window)
+{
+    return window ? auraUpdaterRegistry().value(window, nullptr) : nullptr;
+}
+
+QList<int> parseSemverNumbers(const QString& rawTag)
+{
+    QString s = rawTag.trimmed();
+    if (s.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        s.remove(0, 1);
+    }
+    const int dash = s.indexOf(QLatin1Char('-'));
+    if (dash >= 0) {
+        s = s.left(dash);
+    }
+    QList<int> nums;
+    for (const QString& part : s.split(QLatin1Char('.'), Qt::SkipEmptyParts)) {
+        bool ok = false;
+        const int v = part.toInt(&ok);
+        if (!ok) {
+            return {};
+        }
+        nums.append(v);
+    }
+    return nums;
+}
+
+bool isRemoteAuraReleaseNewer(const QString& localTag, const QString& remoteTag)
+{
+    const QString loc = localTag.trimmed();
+    const QString rem = remoteTag.trimmed();
+    if (rem.isEmpty()) {
+        return false;
+    }
+    if (loc.compare(rem, Qt::CaseInsensitive) == 0) {
+        return false;
+    }
+    if (loc.isEmpty() || loc.startsWith(QLatin1String("dev-"), Qt::CaseInsensitive)) {
+        return true;
+    }
+    const QList<int> lv = parseSemverNumbers(loc);
+    const QList<int> rv = parseSemverNumbers(rem);
+    if (!lv.isEmpty() && !rv.isEmpty()) {
+        const int maxLen = qMax(lv.size(), rv.size());
+        for (int i = 0; i < maxLen; ++i) {
+            const int a = (i < lv.size()) ? lv.at(i) : 0;
+            const int b = (i < rv.size()) ? rv.at(i) : 0;
+            if (b != a) {
+                return b > a;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+class AuraSelfUpdater : public QObject {
+   public:
+    AuraSelfUpdater(MainWindow* window, std::function<void(const QString&)> onBadgeChanged)
+        : QObject(window), m_window(window), m_onBadgeChanged(std::move(onBadgeChanged))
+    {
+        setObjectName(QStringLiteral("auraSelfUpdater"));
+        auraUpdaterRegistry().insert(window, this);
+    }
+
+    ~AuraSelfUpdater() override
+    {
+        if (auraUpdaterRegistry().value(m_window, nullptr) == this) {
+            auraUpdaterRegistry().remove(m_window);
+        }
+        if (m_dl) {
+            m_dl->abort();
+            m_dl->deleteLater();
+        }
+    }
+
+    QString repoSlug() const
+    {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        const QString saved = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-repo.txt")));
+        if (!saved.isEmpty() && saved.contains(QLatin1Char('/'))) {
+            return saved;
+        }
+        return QStringLiteral("shreyashpanda21-a11y/Aura-Launcher");
+    }
+
+    QString installedVersion() const
+    {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        const QString saved = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-version.txt")));
+        return saved.isEmpty() ? QStringLiteral("v1.0.0") : saved;
+    }
+
+    void checkForUpdates(bool silent)
+    {
+        if (m_inFlight) {
+            if (!silent) {
+                QMessageBox::information(m_window, QObject::tr("Update in Progress"),
+                                         QObject::tr("An Aura Launcher update check or download is already running."));
+            }
+            return;
+        }
+        m_inFlight = true;
+
+        const QString repo = repoSlug();
+        QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/%1/releases?per_page=10").arg(repo)));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setRawHeader("Accept", "application/vnd.github+json");
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+
+        QNetworkReply* reply = APPLICATION->network()->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, silent, repo]() {
+            const QByteArray payload = reply->readAll();
+            const QNetworkReply::NetworkError netErr = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            if (netErr != QNetworkReply::NoError) {
+                m_inFlight = false;
+                if (!silent) {
+                    QMessageBox::warning(m_window, QObject::tr("Update Check Failed"),
+                                         QObject::tr("Could not check %1 for updates:\n%2").arg(repo, errStr));
+                }
+                return;
+            }
+
+            const QJsonDocument doc = QJsonDocument::fromJson(payload);
+            if (!doc.isArray()) {
+                m_inFlight = false;
+                if (!silent) {
+                    QMessageBox::warning(m_window, QObject::tr("Update Check Failed"),
+                                         QObject::tr("Unexpected response from GitHub Releases API."));
+                }
+                return;
+            }
+
+            QString remoteTag;
+            QString releasePageUrl;
+            QString releaseNotes;
+            QString downloadUrl;
+            qint64 assetSize = 0;
+
+            for (const QJsonValue& rv : doc.array()) {
+                const QJsonObject rel = rv.toObject();
+                if (rel.value(QStringLiteral("draft")).toBool() || rel.value(QStringLiteral("prerelease")).toBool()) {
+                    continue;
+                }
+                const QString tag = rel.value(QStringLiteral("tag_name")).toString().trimmed();
+                if (tag.isEmpty()) {
+                    continue;
+                }
+
+                QString chosenUrl;
+                qint64 chosenSize = 0;
+                for (const QJsonValue& av : rel.value(QStringLiteral("assets")).toArray()) {
+                    const QJsonObject asset = av.toObject();
+                    const QString lower = asset.value(QStringLiteral("name")).toString().toLower();
+                    if (!lower.endsWith(QLatin1String(".zip"))) {
+                        continue;
+                    }
+                    if (lower.contains(QLatin1String("windows-msvc")) && lower.contains(QLatin1String("portable"))) {
+                        chosenUrl = asset.value(QStringLiteral("browser_download_url")).toString().trimmed();
+                        chosenSize = static_cast<qint64>(asset.value(QStringLiteral("size")).toDouble(0.0));
+                        break;
+                    }
+                    if (chosenUrl.isEmpty() && lower.contains(QLatin1String("windows")) && lower.contains(QLatin1String("portable"))) {
+                        chosenUrl = asset.value(QStringLiteral("browser_download_url")).toString().trimmed();
+                        chosenSize = static_cast<qint64>(asset.value(QStringLiteral("size")).toDouble(0.0));
+                    }
+                }
+
+                if (!chosenUrl.isEmpty()) {
+                    remoteTag = tag;
+                    releasePageUrl = rel.value(QStringLiteral("html_url")).toString().trimmed();
+                    releaseNotes = rel.value(QStringLiteral("body")).toString().trimmed();
+                    downloadUrl = chosenUrl;
+                    assetSize = chosenSize;
+                    break;
+                }
+            }
+
+            if (remoteTag.isEmpty() || downloadUrl.isEmpty()) {
+                m_inFlight = false;
+                if (!silent) {
+                    QMessageBox::information(
+                        m_window, QObject::tr("No Stable Release Published Yet"),
+                        QObject::tr("No stable portable Windows release was found on %1 yet.\n\nCurrent installed version: %2")
+                            .arg(repo, installedVersion()));
+                }
+                return;
+            }
+
+            const QString localVer = installedVersion();
+            if (!isRemoteAuraReleaseNewer(localVer, remoteTag)) {
+                m_inFlight = false;
+                if (m_onBadgeChanged) {
+                    m_onBadgeChanged({});
+                }
+                if (!silent) {
+                    QMessageBox::information(
+                        m_window, QObject::tr("Aura Launcher Is Up to Date"),
+                        QObject::tr("You are already running the latest stable Aura Launcher (%1).").arg(localVer));
+                }
+                return;
+            }
+
+            if (m_onBadgeChanged) {
+                m_onBadgeChanged(remoteTag);
+            }
+            if (silent) {
+                m_inFlight = false;
+                return;
+            }
+
+            const QString sizeStr =
+                assetSize > 0 ? QStringLiteral(" (%1 MB)").arg(assetSize / (1024.0 * 1024.0), 0, 'f', 1) : QString();
+            QString summary = QObject::tr("A new stable Aura Launcher update is available!\n\n"
+                                          "Installed: %1\nLatest Stable: %2%3\n\n"
+                                          "Download with 6x parallel acceleration and update in place now?\n"
+                                          "All your instances, worlds, mods, shaders, resource packs, accounts, and settings will be preserved.")
+                                  .arg(localVer, remoteTag, sizeStr);
+
+            QMessageBox box(m_window);
+            box.setIcon(QMessageBox::Information);
+            box.setWindowTitle(QObject::tr("Aura Launcher Update Available"));
+            box.setText(summary);
+            if (!releaseNotes.isEmpty()) {
+                box.setDetailedText(releaseNotes.left(2000));
+            }
+            QPushButton* updateNowBtn = box.addButton(QObject::tr("Download & Update Safely"), QMessageBox::AcceptRole);
+            QPushButton* openPageBtn = box.addButton(QObject::tr("Open Release Page"), QMessageBox::ActionRole);
+            box.addButton(QMessageBox::Cancel);
+            box.exec();
+
+            if (box.clickedButton() == openPageBtn) {
+                m_inFlight = false;
+                if (!releasePageUrl.isEmpty()) {
+                    DesktopServices::openUrl(QUrl(releasePageUrl));
+                }
+                return;
+            }
+            if (box.clickedButton() != updateNowBtn) {
+                m_inFlight = false;
+                return;
+            }
+
+#ifdef Q_OS_WIN
+            downloadAndApplyWindowsUpdate(remoteTag, QUrl(downloadUrl), assetSize, releasePageUrl);
+#else
+            m_inFlight = false;
+            if (!releasePageUrl.isEmpty()) {
+                DesktopServices::openUrl(QUrl(releasePageUrl));
+            }
+#endif
+        });
+    }
+
+   private:
+#ifdef Q_OS_WIN
+    bool hasAnyRunningInstance() const
+    {
+        if (auto* mgr = findHorizonManager(m_window); mgr && mgr->hasAnyRunning()) {
+            return true;
+        }
+        for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+            if (BaseInstance* inst = APPLICATION->instances()->at(i); inst && inst->isRunning()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void downloadAndApplyWindowsUpdate(const QString& remoteTag,
+                                       const QUrl& url,
+                                       qint64 expectedSize,
+                                       const QString& releasePageUrl)
+    {
+        if (hasAnyRunningInstance()) {
+            m_inFlight = false;
+            QMessageBox::warning(m_window, QObject::tr("Minecraft Is Running"),
+                                 QObject::tr("Please close any running Minecraft Java or Rust Edition game before updating Aura Launcher."));
+            return;
+        }
+
+        const QString appDir = QDir::cleanPath(QCoreApplication::applicationDirPath());
+        const QString appExe = QDir::cleanPath(QCoreApplication::applicationFilePath());
+        if (!isDirectoryWritable(appDir)) {
+            m_inFlight = false;
+            const auto ans = QMessageBox::warning(
+                m_window, QObject::tr("Folder Is Read-Only"),
+                QObject::tr("Aura Launcher cannot write to:\n%1\n\nOpen the GitHub Release page to download %2 manually?")
+                    .arg(QDir::toNativeSeparators(appDir), remoteTag),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
+            if (ans == QMessageBox::Yes && !releasePageUrl.isEmpty()) {
+                DesktopServices::openUrl(QUrl(releasePageUrl));
+            }
+            return;
+        }
+
+        const QString zipPath = QDir(appDir).filePath(QStringLiteral(".aura-launcher-update.zip"));
+        QFile::remove(zipPath);
+
+        auto* dlg = new QProgressDialog(QObject::tr("Downloading Aura Launcher %1 (6x buffered parallel)...").arg(remoteTag),
+                                        QObject::tr("Cancel"), 0, 100, m_window);
+        dlg->setWindowTitle(QObject::tr("Updating Aura Launcher"));
+        dlg->setWindowModality(Qt::WindowModal);
+        dlg->setMinimumDuration(0);
+        dlg->setAutoClose(false);
+        dlg->setAutoReset(false);
+        dlg->setValue(0);
+        dlg->show();
+
+        auto* dl = new ParallelFileDownloader(
+            this, url, zipPath, expectedSize, 6,
+            [dlg, remoteTag](qint64 received, qint64 total, double mbps) {
+                if (total > 0) {
+                    const int pct = qBound(0, static_cast<int>((received * 100) / total), 100);
+                    dlg->setValue(pct);
+                    dlg->setLabelText(QObject::tr("Downloading Aura Launcher %1 (6x parallel: %2 / %3 MB — %4 MB/s)")
+                                          .arg(remoteTag)
+                                          .arg(received / (1024.0 * 1024.0), 0, 'f', 1)
+                                          .arg(total / (1024.0 * 1024.0), 0, 'f', 1)
+                                          .arg(mbps, 0, 'f', 1));
+                } else {
+                    dlg->setMaximum(0);
+                    dlg->setLabelText(QObject::tr("Downloading Aura Launcher %1 (%2 MB — %3 MB/s)")
+                                          .arg(remoteTag)
+                                          .arg(received / (1024.0 * 1024.0), 0, 'f', 1)
+                                          .arg(mbps, 0, 'f', 1));
+                }
+            },
+            [this, dlg, remoteTag, appDir, appExe, zipPath](bool ok, const QString& errStr, bool canceled) {
+                if (m_dl) {
+                    m_dl->deleteLater();
+                    m_dl = nullptr;
+                }
+                if (!ok) {
+                    QFile::remove(zipPath);
+                    dlg->close();
+                    dlg->deleteLater();
+                    m_inFlight = false;
+                    if (!canceled) {
+                        QMessageBox::warning(m_window, QObject::tr("Download Failed"),
+                                             QObject::tr("Failed to download Aura Launcher %1:\n%2").arg(remoteTag, errStr));
+                    }
+                    return;
+                }
+
+                dlg->setCancelButton(nullptr);
+                dlg->setRange(0, 0);
+                dlg->setLabelText(QObject::tr("Extracting & verifying Aura Launcher %1...").arg(remoteTag));
+                QCoreApplication::processEvents();
+
+                const QString stagingDir = QDir(appDir).filePath(QStringLiteral(".aura-update-staging"));
+                QDir(stagingDir).removeRecursively();
+                QDir().mkpath(stagingDir);
+
+                const auto extracted = MMCZip::extractDir(zipPath, stagingDir);
+                QFile::remove(zipPath);
+                if (!extracted.has_value()) {
+                    QDir(stagingDir).removeRecursively();
+                    dlg->close();
+                    dlg->deleteLater();
+                    m_inFlight = false;
+                    QMessageBox::critical(m_window, QObject::tr("Extraction Failed"),
+                                          QObject::tr("Could not extract the downloaded Aura Launcher update archive."));
+                    return;
+                }
+
+                // Locate the root directory containing the launcher executable inside the extracted zip
+                QString stageRoot = stagingDir;
+                const QString exeName = QFileInfo(appExe).fileName();
+                if (!QFileInfo::exists(QDir(stageRoot).filePath(exeName))) {
+                    const QFileInfoList subDirs = QDir(stagingDir).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+                    for (const QFileInfo& sd : subDirs) {
+                        if (QFileInfo::exists(QDir(sd.absoluteFilePath()).filePath(exeName))) {
+                            stageRoot = sd.absoluteFilePath();
+                            break;
+                        }
+                    }
+                }
+
+                // Verify at least one launcher executable exists in stageRoot before touching anything
+                bool hasLauncherExe = QFileInfo::exists(QDir(stageRoot).filePath(exeName));
+                if (!hasLauncherExe) {
+                    for (const QFileInfo& fi : QDir(stageRoot).entryInfoList({ QStringLiteral("*.exe") }, QDir::Files)) {
+                        const QString fn = fi.fileName().toLower();
+                        if (!fn.startsWith(QLatin1String("horizon-"))) {
+                            hasLauncherExe = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasLauncherExe) {
+                    QDir(stagingDir).removeRecursively();
+                    dlg->close();
+                    dlg->deleteLater();
+                    m_inFlight = false;
+                    QMessageBox::critical(
+                        m_window, QObject::tr("Invalid Update Archive"),
+                        QObject::tr("Downloaded archive did not contain the Aura Launcher executable. Update aborted safely."));
+                    return;
+                }
+
+                // Write a clean detached Windows updater script that waits for Aura to exit, swaps ONLY program files
+                // (never touching instances, worlds, mods, shaders, resource packs, accounts, settings, or cached mc263/toolchain),
+                // updates aura-version.txt, cleans up staging, and relaunches Aura Launcher automatically.
+                const qint64 pid = QCoreApplication::applicationPid();
+                const QString scriptPath =
+                    QDir(QDir::tempPath()).filePath(QStringLiteral("aura_apply_update_%1.cmd").arg(pid));
+
+                const QString winStageRoot = QDir::toNativeSeparators(stageRoot);
+                const QString winStagingDir = QDir::toNativeSeparators(stagingDir);
+                const QString winAppDir = QDir::toNativeSeparators(appDir);
+                const QString winAppExe = QDir::toNativeSeparators(appExe);
+
+                const QString scriptText =
+                    QStringLiteral(
+                        "@echo off\r\n"
+                        "setlocal\r\n"
+                        "set \"AURA_PID=%1\"\r\n"
+                        "set \"STAGE_ROOT=%2\"\r\n"
+                        "set \"STAGE_TOP=%3\"\r\n"
+                        "set \"APP_DIR=%4\"\r\n"
+                        "set \"APP_EXE=%5\"\r\n"
+                        "set \"NEW_VER=%6\"\r\n"
+                        "set /a TRIES=0\r\n"
+                        ":waitloop\r\n"
+                        "tasklist /FI \"PID eq %AURA_PID%\" 2>NUL | find /I \"%AURA_PID%\" >NUL\r\n"
+                        "if errorlevel 1 goto apply\r\n"
+                        "set /a TRIES+=1\r\n"
+                        "if %TRIES% GEQ 25 goto apply\r\n"
+                        "timeout /t 1 /nobreak >NUL\r\n"
+                        "goto waitloop\r\n"
+                        ":apply\r\n"
+                        "robocopy \"%STAGE_ROOT%\" \"%APP_DIR%\" /E /R:5 /W:1 /NFL /NDL /NJH /NJS /NP "
+                        "/XD instances meta icons java logs \"elyhorizon\\mc263\" \"elyhorizon\\toolchain\" "
+                        "/XF accounts.json prismlauncher.cfg portable.txt *.log .aura-build-stamp .aura-prepared-path\r\n"
+                        "if %ERRORLEVEL% LSS 8 (\r\n"
+                        "  > \"%APP_DIR%\\aura-version.txt\" echo %NEW_VER%\r\n"
+                        ")\r\n"
+                        "rmdir /S /Q \"%STAGE_TOP%\" >NUL 2>&1\r\n"
+                        "start \"\" \"%APP_EXE%\"\r\n"
+                        "del \"%~f0\" >NUL 2>&1\r\n")
+                        .arg(QString::number(pid), winStageRoot, winStagingDir, winAppDir, winAppExe, remoteTag);
+
+                if (!writeUtf8File(scriptPath, scriptText)) {
+                    QDir(stagingDir).removeRecursively();
+                    dlg->close();
+                    dlg->deleteLater();
+                    m_inFlight = false;
+                    QMessageBox::critical(m_window, QObject::tr("Updater Script Error"),
+                                          QObject::tr("Could not write temporary updater script in %TEMP%."));
+                    return;
+                }
+
+                dlg->setLabelText(QObject::tr("Restarting Aura Launcher to finish updating to %1...").arg(remoteTag));
+                QCoreApplication::processEvents();
+                dlg->close();
+                dlg->deleteLater();
+
+                QProcess::startDetached(QStringLiteral("cmd.exe"), { QStringLiteral("/C"), QDir::toNativeSeparators(scriptPath) },
+                                        QDir::tempPath());
+                QCoreApplication::quit();
+            });
+
+        m_dl = dl;
+        connect(dlg, &QProgressDialog::canceled, dl, [dl]() { dl->abort(); });
+        dl->start();
+    }
+#endif
+
+    MainWindow* m_window = nullptr;
+    std::function<void(const QString&)> m_onBadgeChanged;
+    QPointer<ParallelFileDownloader> m_dl;
+    bool m_inFlight = false;
+};
+
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -10070,7 +10562,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         ui->actionDISCORD->setVisible(!BuildConfig.DISCORD_URL.isEmpty());
         ui->actionREDDIT->setVisible(!BuildConfig.SUBREDDIT_URL.isEmpty());
 
-        ui->actionCheckUpdate->setVisible(APPLICATION->updaterEnabled());
+        ui->actionCheckUpdate->setVisible(true);
 
 #ifndef Q_OS_MAC
         ui->actionAddToPATH->setVisible(false);
@@ -10269,19 +10761,9 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         updateNewsLabel();
     }
 
-    if (APPLICATION->updaterEnabled()) {
-        bool updatesAllowed = APPLICATION->updatesAreAllowed();
-        updatesAllowedChanged(updatesAllowed);
-
-        connect(ui->actionCheckUpdate, &QAction::triggered, this, &MainWindow::checkForUpdates);
-
-        // set up the updater object.
-        auto updater = APPLICATION->updater();
-
-        if (updater) {
-            connect(updater, &ExternalUpdater::canCheckForUpdatesChanged, this, &MainWindow::updatesAllowedChanged);
-        }
-    }
+    ui->actionCheckUpdate->setVisible(true);
+    ui->actionCheckUpdate->setEnabled(true);
+    connect(ui->actionCheckUpdate, &QAction::triggered, this, &MainWindow::checkForUpdates);
 
     connect(ui->actionUndoTrashInstance, &QAction::triggered, this, &MainWindow::undoTrashInstance);
 
@@ -10725,6 +11207,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // Non-blocking background check for newer kkerneldev/Elyhorizon releases after startup settles
     QTimer::singleShot(4000, horizonMgr, [horizonMgr]() { horizonMgr->checkForUpdates(true, false); });
 
+    // Built-in continuous zero-data-loss Aura Launcher updater (GitHub Releases + 6x parallel download)
+    auto* auraUpdater = new AuraSelfUpdater(this, [this](const QString& newTag) {
+        if (newTag.isEmpty()) {
+            ui->actionCheckUpdate->setText(tr("Update"));
+            ui->actionCheckUpdate->setToolTip(tr("Check for Aura Launcher updates (keeps all worlds, mods & settings)"));
+        } else {
+            ui->actionCheckUpdate->setText(tr("Update •"));
+            ui->actionCheckUpdate->setToolTip(
+                tr("Aura Launcher %1 is available! Click to update safely without losing any data.").arg(newTag));
+        }
+    });
+    QTimer::singleShot(5500, auraUpdater, [auraUpdater]() { auraUpdater->checkForUpdates(true); });
+
     for (auto* menu : findChildren<QMenu*>()) {
         glassBackdrop->prepareMenu(menu);
     }
@@ -11082,10 +11577,7 @@ void MainWindow::repopulateAccountsMenu()
 
 void MainWindow::updatesAllowedChanged(bool allowed)
 {
-    if (!APPLICATION->updaterEnabled()) {
-        return;
-    }
-    ui->actionCheckUpdate->setEnabled(allowed);
+    ui->actionCheckUpdate->setEnabled(allowed || findAuraUpdater(this) != nullptr);
 }
 
 /*
@@ -11712,6 +12204,10 @@ void MainWindow::refreshInstances()
 
 void MainWindow::checkForUpdates()
 {
+    if (auto* auraUpdater = findAuraUpdater(this)) {
+        auraUpdater->checkForUpdates(false);
+        return;
+    }
     if (APPLICATION->updaterEnabled()) {
         APPLICATION->triggerUpdateCheck();
     } else {
