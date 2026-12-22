@@ -65,7 +65,6 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
-#include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QCursor>
@@ -4351,6 +4350,10 @@ class ElyhorizonManager : public QObject {
             return;
         }
 
+        if (!checkRustModsBeforeLaunch(inst, forceOffline)) {
+            return;
+        }
+
         QString playerName;
         bool isOfflineOrNone = true;
         resolveAuraAccountForRust(&playerName, &isOfflineOrNone);
@@ -4400,6 +4403,8 @@ class ElyhorizonManager : public QObject {
     }
 
     void openContentManager(BaseInstance* preferredInst, int initialTab = 0);
+    bool checkRustModsBeforeLaunch(BaseInstance* inst, bool forceOffline);
+    QString preferredNativeClientExeForInstance(const QString& instRoot, const QString& resourcesDir) const;
 
     void prepareAssetsInteractive(BaseInstance* preferredInst)
     {
@@ -4495,7 +4500,14 @@ class ElyhorizonManager : public QObject {
         }
 
         const QString resourcesDir = findPreparedResourcesDir();
-        const QString clientExe = findMatchingClientExe(resourcesDir);
+        QString instRootPreview;
+        if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(instId)) {
+            instRootPreview = inst->instanceRoot();
+        }
+        if (instRootPreview.isEmpty()) {
+            instRootPreview = QDir(auraInstancesBaseDir()).filePath(sanitizeInstanceFolderName(displayName));
+        }
+        const QString clientExe = preferredNativeClientExeForInstance(instRootPreview, resourcesDir);
         if (resourcesDir.isEmpty()) {
             const QString msg = QObject::tr("Prepared Rust Edition resources folder (horizon-resources.json) not found in %APPDATA%\\horizon-launcher\\versions.");
             if (onFeedback) {
@@ -6869,6 +6881,731 @@ QList<RustRegistryEntry> parseHorizonRegistryJson(const QByteArray& jsonBytes)
     return entries;
 }
 
+// ============================================================================
+// Rust Mod Manifest Inspector, Compiler Toolchain & Incompatibility Guard
+// ============================================================================
+
+struct RustModManifest {
+    bool valid = false;
+    QString id;
+    QString name;
+    QString version;
+    QString apiVersion;
+    QString side;
+    bool isNative = false;
+    bool isWasm = false;
+    QString pinnedHorizon;
+    QString pinnedMinecraft;
+    QStringList requiredDeps;
+};
+
+struct RustIncompatibleModIssue {
+    QString itemKey;    // kind + "|" + filename.toLower()
+    QString id;
+    QString kind;       // "mod", "native-mod", "legacy-hnmod", "java-jar"
+    QString name;
+    QString filename;
+    QString filePath;
+    QString reason;
+    QString severity;   // "error" or "warning"
+};
+
+struct RustToolchainStatus {
+    QString rustcPath;
+    QString cargoPath;
+    QString rustupPath;
+    QString cargoHorizonModPath;
+    QString linkerPath;
+    QString horizonToolchainDir;
+    QString auraToolchainDir;
+};
+
+QString extractTomlQuotedValue(const QString& rhs)
+{
+    QString v = rhs.trimmed();
+    // Strip trailing inline comments outside quotes
+    if (v.startsWith(QLatin1Char('"'))) {
+        const int endQ = v.indexOf(QLatin1Char('"'), 1);
+        if (endQ > 0) {
+            return v.mid(1, endQ - 1).trimmed();
+        }
+    } else if (v.startsWith(QLatin1Char('\''))) {
+        const int endQ = v.indexOf(QLatin1Char('\''), 1);
+        if (endQ > 0) {
+            return v.mid(1, endQ - 1).trimmed();
+        }
+    }
+    const int hashPos = v.indexOf(QLatin1Char('#'));
+    if (hashPos >= 0) {
+        v = v.left(hashPos).trimmed();
+    }
+    return v;
+}
+
+RustModManifest parseHorizonModToml(const QString& tomlText)
+{
+    RustModManifest m;
+    if (tomlText.trimmed().isEmpty()) {
+        return m;
+    }
+
+    QString section;
+    for (const QString& rawLine : tomlText.split(QLatin1Char('\n'))) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+            section = line.mid(1, line.size() - 2).trimmed().toLower();
+            if (section == QLatin1String("native") || section.startsWith(QLatin1String("native."))) {
+                m.isNative = true;
+            } else if (section == QLatin1String("wasm") || section.startsWith(QLatin1String("wasm."))) {
+                m.isWasm = true;
+            }
+            continue;
+        }
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq <= 0) {
+            continue;
+        }
+        const QString key = line.left(eq).trimmed().toLower();
+        const QString rhs = line.mid(eq + 1).trimmed();
+        const QString val = extractTomlQuotedValue(rhs);
+
+        if (section.isEmpty()) {
+            if (key == QLatin1String("id")) {
+                m.id = val;
+            } else if (key == QLatin1String("name")) {
+                m.name = val;
+            } else if (key == QLatin1String("version")) {
+                m.version = val;
+            } else if (key == QLatin1String("api")) {
+                m.apiVersion = val;
+            } else if (key == QLatin1String("side")) {
+                m.side = val;
+            }
+        } else if (section == QLatin1String("native") || section.startsWith(QLatin1String("native."))) {
+            if (key == QLatin1String("horizon") || key == QLatin1String("horizon_commit") || key == QLatin1String("commit")
+                || key == QLatin1String("build")) {
+                if (m.pinnedHorizon.isEmpty() && !val.isEmpty()) {
+                    m.pinnedHorizon = val;
+                }
+            } else if (key == QLatin1String("minecraft") || key == QLatin1String("game")) {
+                if (m.pinnedMinecraft.isEmpty() && !val.isEmpty()) {
+                    m.pinnedMinecraft = val;
+                }
+            }
+        } else if (section == QLatin1String("dependencies")) {
+            const bool isOptional = rhs.contains(QLatin1String("optional"), Qt::CaseInsensitive)
+                                    && rhs.contains(QLatin1String("true"), Qt::CaseInsensitive);
+            if (!isOptional && !key.isEmpty() && key != QLatin1String("horizon") && key != QLatin1String("minecraft")) {
+                m.requiredDeps.append(key);
+            }
+        }
+    }
+
+    m.valid = !m.id.isEmpty();
+    return m;
+}
+
+RustModManifest inspectRustModArchive(const QString& modPath)
+{
+    const QFileInfo fi(modPath);
+    if (!fi.exists()) {
+        return {};
+    }
+    if (fi.isDir()) {
+        const QString tomlPath = QDir(modPath).filePath(QStringLiteral("horizon-mod.toml"));
+        if (!QFileInfo::exists(tomlPath)) {
+            return {};
+        }
+        return parseHorizonModToml(readTrimmedUtf8File(tomlPath));
+    }
+
+    const QString tmpDir = QDir(QDir::tempPath())
+                               .filePath(QStringLiteral("aura_hmod_%1_%2")
+                                             .arg(QCoreApplication::applicationPid())
+                                             .arg(QDateTime::currentMSecsSinceEpoch()));
+    QDir().mkpath(tmpDir);
+    RustModManifest result;
+    if (MMCZip::extractFile(modPath, QStringLiteral("horizon-mod.toml"), tmpDir)) {
+        const QString extracted = QDir(tmpDir).filePath(QStringLiteral("horizon-mod.toml"));
+        if (QFileInfo::exists(extracted)) {
+            result = parseHorizonModToml(readTrimmedUtf8File(extracted));
+        }
+    }
+    QDir(tmpDir).removeRecursively();
+    return result;
+}
+
+QString extractCommitHashToken(const QString& text)
+{
+    static const QRegularExpression kHexRe(QStringLiteral("(?:^|[-_/\\\\\\s(])([0-9a-f]{7,12})(?:$|[-_/\\\\\\s)])"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatchIterator it = kHexRe.globalMatch(text);
+    QString lastMatch;
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString tok = m.captured(1).toLower();
+        // Skip pure numeric dates like 20261221
+        static const QRegularExpression kDigitsOnly(QStringLiteral("^[0-9]+$"));
+        if (!kDigitsOnly.match(tok).hasMatch()) {
+            lastMatch = tok;
+        }
+    }
+    return lastMatch;
+}
+
+QString detectActiveHorizonCommit(const QString& resourcesDir)
+{
+    if (resourcesDir.isEmpty()) {
+        return {};
+    }
+    // Path looks like: %APPDATA%\horizon-launcher\versions\nightly-2026-12-20-c666da0\.local\horizon-client\26.3
+    const QString clean = QDir::cleanPath(resourcesDir);
+    const QStringList parts = clean.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    for (int i = parts.size() - 1; i >= 0; --i) {
+        const QString p = parts.at(i);
+        if (p.startsWith(QLatin1String("nightly-"), Qt::CaseInsensitive)
+            || p.startsWith(QLatin1String("imported-"), Qt::CaseInsensitive)
+            || p.startsWith(QLatin1String("native-"), Qt::CaseInsensitive)
+            || p.startsWith(QLatin1String("release-"), Qt::CaseInsensitive)) {
+            const QString h = extractCommitHashToken(p);
+            if (!h.isEmpty()) {
+                return h;
+            }
+        }
+    }
+    return extractCommitHashToken(clean);
+}
+
+QJsonObject loadNativeBuildState(const QString& gameDir)
+{
+    QFile f(QDir(gameDir).filePath(QStringLiteral(".aura-native-build-state.json")));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return QJsonDocument::fromJson(f.readAll()).object();
+}
+
+void saveNativeBuildState(const QString& gameDir, const QJsonObject& obj)
+{
+    writeUtf8File(QDir(gameDir).filePath(QStringLiteral(".aura-native-build-state.json")),
+                  QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented)));
+}
+
+void recordFailedNativeMods(const QString& gameDir, const QHash<QString, QString>& failedReasons)
+{
+    QJsonObject state = loadNativeBuildState(gameDir);
+    QJsonObject failedObj = state.value(QStringLiteral("failedMods")).toObject();
+    for (auto it = failedReasons.cbegin(); it != failedReasons.cend(); ++it) {
+        failedObj.insert(it.key().toLower(), it.value());
+    }
+    state.insert(QStringLiteral("failedMods"), failedObj);
+    saveNativeBuildState(gameDir, state);
+}
+
+void clearFailedNativeModRecord(const QString& gameDir, const QString& modId)
+{
+    QJsonObject state = loadNativeBuildState(gameDir);
+    QJsonObject failedObj = state.value(QStringLiteral("failedMods")).toObject();
+    if (failedObj.contains(modId.toLower())) {
+        failedObj.remove(modId.toLower());
+        state.insert(QStringLiteral("failedMods"), failedObj);
+        saveNativeBuildState(gameDir, state);
+    }
+}
+
+QString findExecutableInDirs(const QString& exeName, const QStringList& extraDirs)
+{
+    for (const QString& dir : extraDirs) {
+        if (dir.isEmpty()) {
+            continue;
+        }
+        const QString p = QDir(dir).filePath(exeName);
+        if (QFileInfo::exists(p)) {
+            return QDir::cleanPath(p);
+        }
+    }
+    const QString inPath = QStandardPaths::findExecutable(exeName);
+    if (!inPath.isEmpty()) {
+        return QDir::cleanPath(inPath);
+    }
+    return {};
+}
+
+RustToolchainStatus detectRustToolchain(const QString& elyDir)
+{
+    RustToolchainStatus st;
+    st.auraToolchainDir = QDir(elyDir).filePath(QStringLiteral("toolchain"));
+
+    const QString home = QDir::homePath();
+    const QString appData = qEnvironmentVariable("APPDATA");
+    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+
+    QStringList rustDirs;
+    rustDirs << QDir(st.auraToolchainDir).filePath(QStringLiteral("cargo/bin"));
+    rustDirs << QDir(home).filePath(QStringLiteral(".cargo/bin"));
+    if (!appData.isEmpty()) {
+        const QString hBase = QDir(appData).filePath(QStringLiteral("horizon-launcher"));
+        for (const QString& sub : { QStringLiteral("toolchains"), QStringLiteral("native-cache"), QStringLiteral("mod-tools") }) {
+            const QString cand = QDir(hBase).filePath(sub);
+            if (QDir(cand).exists()) {
+                st.horizonToolchainDir = QDir::cleanPath(cand);
+                rustDirs << cand;
+                rustDirs << QDir(cand).filePath(QStringLiteral("bin"));
+                rustDirs << QDir(cand).filePath(QStringLiteral("cargo/bin"));
+            }
+        }
+    }
+
+#ifdef Q_OS_WIN
+    const QString rustcName = QStringLiteral("rustc.exe");
+    const QString cargoName = QStringLiteral("cargo.exe");
+    const QString rustupName = QStringLiteral("rustup.exe");
+    const QString hmodCliName = QStringLiteral("cargo-horizon-mod.exe");
+#else
+    const QString rustcName = QStringLiteral("rustc");
+    const QString cargoName = QStringLiteral("cargo");
+    const QString rustupName = QStringLiteral("rustup");
+    const QString hmodCliName = QStringLiteral("cargo-horizon-mod");
+#endif
+
+    st.rustcPath = findExecutableInDirs(rustcName, rustDirs);
+    st.cargoPath = findExecutableInDirs(cargoName, rustDirs);
+    st.rustupPath = findExecutableInDirs(rustupName, rustDirs);
+    st.cargoHorizonModPath = findExecutableInDirs(hmodCliName, rustDirs);
+
+    QStringList linkerDirs;
+    linkerDirs << QDir(st.auraToolchainDir).filePath(QStringLiteral("llvm-mingw/bin"));
+    if (!st.horizonToolchainDir.isEmpty()) {
+        linkerDirs << QDir(st.horizonToolchainDir).filePath(QStringLiteral("mingw/bin"));
+        linkerDirs << QDir(st.horizonToolchainDir).filePath(QStringLiteral("llvm-mingw/bin"));
+    }
+    if (!localAppData.isEmpty()) {
+        linkerDirs << QDir(localAppData).filePath(QStringLiteral("Programs/llvm-mingw/bin"));
+    }
+#ifdef Q_OS_WIN
+    for (const QString& tool : { QStringLiteral("clang.exe"), QStringLiteral("gcc.exe"), QStringLiteral("lld-link.exe"),
+                                 QStringLiteral("link.exe") }) {
+        st.linkerPath = findExecutableInDirs(tool, linkerDirs);
+        if (!st.linkerPath.isEmpty()) {
+            break;
+        }
+    }
+#else
+    for (const QString& tool : { QStringLiteral("cc"), QStringLiteral("clang"), QStringLiteral("gcc") }) {
+        st.linkerPath = findExecutableInDirs(tool, linkerDirs);
+        if (!st.linkerPath.isEmpty()) {
+            break;
+        }
+    }
+#endif
+    return st;
+}
+
+QProcessEnvironment buildRustCompilerEnvironment(const RustToolchainStatus& tc)
+{
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    QStringList prependBins;
+    if (!tc.cargoPath.isEmpty()) {
+        prependBins << QDir::toNativeSeparators(QFileInfo(tc.cargoPath).absolutePath());
+    }
+    if (!tc.linkerPath.isEmpty()) {
+        prependBins << QDir::toNativeSeparators(QFileInfo(tc.linkerPath).absolutePath());
+    }
+    const QString auraCargoBin = QDir(tc.auraToolchainDir).filePath(QStringLiteral("cargo/bin"));
+    if (QDir(auraCargoBin).exists()) {
+        prependBins << QDir::toNativeSeparators(auraCargoBin);
+    }
+    const QString auraMingwBin = QDir(tc.auraToolchainDir).filePath(QStringLiteral("llvm-mingw/bin"));
+    if (QDir(auraMingwBin).exists()) {
+        prependBins << QDir::toNativeSeparators(auraMingwBin);
+    }
+    if (!prependBins.isEmpty()) {
+#ifdef Q_OS_WIN
+        const QString sep = QStringLiteral(";");
+#else
+        const QString sep = QStringLiteral(":");
+#endif
+        const QString curPath = env.value(QStringLiteral("PATH"));
+        env.insert(QStringLiteral("PATH"), prependBins.join(sep) + sep + curPath);
+    }
+    // Resilient network settings to prevent Cargo / mod-tools `os error 10060` timeouts on slower connections
+    env.insert(QStringLiteral("CARGO_HTTP_MULTIPLEXING"), QStringLiteral("true"));
+    env.insert(QStringLiteral("CARGO_HTTP_TIMEOUT"), QStringLiteral("120"));
+    env.insert(QStringLiteral("CARGO_NET_RETRY"), QStringLiteral("5"));
+    return env;
+}
+
+QList<RustIncompatibleModIssue> analyzeRustModCompatibility(const QString& gameDir,
+                                                            const QString& resourcesDir,
+                                                            const QList<RustRegistryEntry>& registryCache,
+                                                            bool checkUnbuiltNative)
+{
+    QList<RustIncompatibleModIssue> issues;
+    const QString activeCommit = detectActiveHorizonCommit(resourcesDir);
+    const QJsonObject buildState = loadNativeBuildState(gameDir);
+    const QJsonObject failedMods = buildState.value(QStringLiteral("failedMods")).toObject();
+    const QString builtCommit = buildState.value(QStringLiteral("builtCommit")).toString();
+    const QString builtClientPath = buildState.value(QStringLiteral("builtClientExe")).toString();
+    QSet<QString> builtModSet;
+    for (const QJsonValue& v : buildState.value(QStringLiteral("builtModIds")).toArray()) {
+        builtModSet.insert(v.toString().toLower());
+    }
+
+    QHash<QString, RustRegistryEntry> regById;
+    for (const RustRegistryEntry& e : registryCache) {
+        regById.insert(e.id.toLower(), e);
+    }
+
+    // 1. Scan mod folders for unsupported .jar or legacy .hnmod files (not disabled)
+    for (const QString& kind : { QStringLiteral("mod"), QStringLiteral("native-mod") }) {
+        const QDir dir(rustContentSubdir(gameDir, kind));
+        if (!dir.exists()) {
+            continue;
+        }
+        for (const QFileInfo& fi : dir.entryInfoList(QDir::Files | QDir::NoDotAndDotDot, QDir::Name)) {
+            const QString fn = fi.fileName();
+            if (fn.endsWith(QLatin1String(".disabled"), Qt::CaseInsensitive) || fn.startsWith(QLatin1Char('.'))) {
+                continue;
+            }
+            if (fn.endsWith(QLatin1String(".jar"), Qt::CaseInsensitive)) {
+                RustIncompatibleModIssue iss;
+                iss.itemKey = kind + QLatin1Char('|') + fn.toLower();
+                iss.id = fi.completeBaseName().toLower();
+                iss.kind = kind;
+                iss.name = fi.completeBaseName();
+                iss.filename = fn;
+                iss.filePath = fi.absoluteFilePath();
+                iss.reason = QObject::tr("Java mod (.jar) cannot run in Minecraft Rust Edition (Horizon uses .hmod).");
+                iss.severity = QStringLiteral("error");
+                issues.append(iss);
+            } else if (fn.endsWith(QLatin1String(".hnmod"), Qt::CaseInsensitive)) {
+                RustIncompatibleModIssue iss;
+                iss.itemKey = kind + QLatin1Char('|') + fn.toLower();
+                iss.id = fi.completeBaseName().toLower();
+                iss.kind = kind;
+                iss.name = fi.completeBaseName();
+                iss.filename = fn;
+                iss.filePath = fi.absoluteFilePath();
+                iss.reason = QObject::tr("Legacy .hnmod format is no longer supported by current Horizon builds (must be republished as .hmod).");
+                iss.severity = QStringLiteral("error");
+                issues.append(iss);
+            }
+        }
+    }
+
+    // 2. Inspect every enabled .hmod mod (content, wasm, and native)
+    const QList<RustInstalledItem> installed = loadInstalledRustContent(gameDir);
+    QSet<QString> enabledModIds;
+    QHash<QString, RustModManifest> manifestsByKey;
+
+    for (const RustInstalledItem& it : installed) {
+        if (!it.enabled) {
+            continue;
+        }
+        if (it.kind != QLatin1String("mod") && it.kind != QLatin1String("native-mod")) {
+            continue;
+        }
+        const QString fullPath = QDir(rustContentSubdir(gameDir, it.kind)).filePath(it.filename);
+        const RustModManifest man = inspectRustModArchive(fullPath);
+        const QString key = it.kind + QLatin1Char('|') + it.filename.toLower();
+        manifestsByKey.insert(key, man);
+        enabledModIds.insert(it.id.toLower());
+        if (man.valid) {
+            enabledModIds.insert(man.id.toLower());
+        }
+    }
+
+    for (const RustInstalledItem& it : installed) {
+        if (!it.enabled) {
+            continue;
+        }
+        if (it.kind != QLatin1String("mod") && it.kind != QLatin1String("native-mod")) {
+            continue;
+        }
+        const QString key = it.kind + QLatin1Char('|') + it.filename.toLower();
+        const QString fullPath = QDir(rustContentSubdir(gameDir, it.kind)).filePath(it.filename);
+        const RustModManifest man = manifestsByKey.value(key);
+        const QString effId = man.valid ? man.id.toLower() : it.id.toLower();
+        const QString effName = (man.valid && !man.name.isEmpty()) ? man.name : it.name;
+
+        QStringList reasons;
+        QString severity = QStringLiteral("error");
+
+        if (!man.valid) {
+            reasons.append(QObject::tr("Missing or corrupt horizon-mod.toml manifest inside .hmod archive."));
+        } else {
+            if (!man.apiVersion.isEmpty() && man.apiVersion != QLatin1String("0.2")) {
+                reasons.append(QObject::tr("Targets unsupported Horizon Mod API \"%1\" (expected \"0.2\").").arg(man.apiVersion));
+            }
+            if (man.isNative && it.kind == QLatin1String("mod")) {
+                reasons.append(QObject::tr("Native Rust mod placed in horizon-mods/ instead of horizon-native-mods/ (requires compiling)."));
+            }
+            if (!man.pinnedMinecraft.isEmpty() && !man.pinnedMinecraft.startsWith(QLatin1String("26.3"))) {
+                reasons.append(QObject::tr("Made for Minecraft %1 instead of 26.3.").arg(man.pinnedMinecraft));
+            }
+            if ((man.isNative || it.kind == QLatin1String("native-mod")) && !man.pinnedHorizon.isEmpty() && !activeCommit.isEmpty()) {
+                const QString modCommit = extractCommitHashToken(man.pinnedHorizon);
+                if (!modCommit.isEmpty() && !activeCommit.startsWith(modCommit) && !modCommit.startsWith(activeCommit)) {
+                    reasons.append(QObject::tr("Pinned to Horizon build %1, which mismatches your active build %2 (likely Block/API incompatibility).")
+                                       .arg(modCommit, activeCommit));
+                }
+            }
+            for (const QString& dep : man.requiredDeps) {
+                if (!enabledModIds.contains(dep.toLower())) {
+                    reasons.append(QObject::tr("Missing required dependency mod \"%1\".").arg(dep));
+                }
+            }
+        }
+
+        if (regById.contains(effId) && regById.value(effId).revoked) {
+            reasons.append(QObject::tr("Revoked by Horizon Registry: %1").arg(regById.value(effId).revokedReason));
+        }
+
+        if (failedMods.contains(effId)) {
+            reasons.append(QObject::tr("Failed previous native build: %1").arg(failedMods.value(effId).toString()));
+        } else if (checkUnbuiltNative && (it.kind == QLatin1String("native-mod") || man.isNative)) {
+            const bool isCompiled = !builtClientPath.isEmpty() && QFileInfo::exists(builtClientPath)
+                                    && builtModSet.contains(effId)
+                                    && (activeCommit.isEmpty() || builtCommit.isEmpty() || builtCommit == activeCommit);
+            if (!isCompiled && reasons.isEmpty()) {
+                reasons.append(QObject::tr("Native Rust mod is not compiled into your current Horizon build yet (compile it in Mod Builder or turn it off to launch safely)."));
+                severity = QStringLiteral("warning");
+            }
+        }
+
+        if (!reasons.isEmpty()) {
+            RustIncompatibleModIssue iss;
+            iss.itemKey = key;
+            iss.id = effId;
+            iss.kind = it.kind;
+            iss.name = effName;
+            iss.filename = it.filename;
+            iss.filePath = fullPath;
+            iss.reason = reasons.join(QStringLiteral(" "));
+            iss.severity = severity;
+            issues.append(iss);
+        }
+    }
+
+    return issues;
+}
+
+void disableIncompatibleRustMods(const QString& gameDir, const QList<RustIncompatibleModIssue>& toDisable)
+{
+    if (toDisable.isEmpty()) {
+        return;
+    }
+    QList<RustInstalledItem> installed = loadInstalledRustContent(gameDir);
+    QSet<QString> disabledKeys;
+
+    for (const RustIncompatibleModIssue& iss : toDisable) {
+        disabledKeys.insert(iss.itemKey);
+        if (!iss.id.isEmpty()) {
+            writeHorizonModToggle(gameDir, iss.id, false);
+        }
+        // Also rename incompatible / native / broken files to .disabled so Elyhorizon's scanner ignores them completely!
+        if (!iss.filePath.isEmpty() && QFileInfo::exists(iss.filePath)
+            && !iss.filePath.endsWith(QLatin1String(".disabled"), Qt::CaseInsensitive)) {
+            const QString dst = iss.filePath + QStringLiteral(".disabled");
+            if (QFileInfo::exists(dst)) {
+                QFile::remove(dst);
+            }
+            QFile::rename(iss.filePath, dst);
+        }
+    }
+
+    for (RustInstalledItem& it : installed) {
+        const QString k = it.kind + QLatin1Char('|') + it.filename.toLower();
+        if (disabledKeys.contains(k)) {
+            it.enabled = false;
+        }
+    }
+    saveInstalledRustContent(gameDir, installed);
+}
+
+QList<RustIncompatibleModIssue> parseBuildLogIncompatibleMods(const QString& buildOutput,
+                                                              const QList<RustInstalledItem>& enabledNativeMods,
+                                                              const QString& gameDir)
+{
+    QList<RustIncompatibleModIssue> detected;
+    const QString cleaned = stripAnsiEscapes(buildOutput);
+    const QStringList lines = cleaned.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+
+    QHash<QString, QString> modReasons;
+    for (const QString& rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        const QString low = line.toLower();
+        const bool looksBad = low.contains(QLatin1String("excluded")) || low.contains(QLatin1String("incompatible"))
+                              || low.contains(QLatin1String("error[e")) || low.contains(QLatin1String("could not compile"))
+                              || low.contains(QLatin1String("failed to compile")) || low.contains(QLatin1String("pin mismatch"))
+                              || low.contains(QLatin1String("mismatch")) || low.contains(QLatin1String("block"))
+                              || low.contains(QLatin1String("skipped"));
+        if (!looksBad) {
+            continue;
+        }
+        for (const RustInstalledItem& mod : enabledNativeMods) {
+            const QString idLow = mod.id.toLower();
+            const QString nameLow = mod.name.toLower();
+            const QString fileLow = mod.filename.toLower();
+            if ((!idLow.isEmpty() && low.contains(idLow)) || (!nameLow.isEmpty() && low.contains(nameLow))
+                || (!fileLow.isEmpty() && low.contains(fileLow))) {
+                if (!modReasons.contains(idLow)) {
+                    modReasons.insert(idLow, line.left(180));
+                }
+            }
+        }
+    }
+
+    for (const RustInstalledItem& mod : enabledNativeMods) {
+        const QString idLow = mod.id.toLower();
+        if (modReasons.contains(idLow)) {
+            RustIncompatibleModIssue iss;
+            iss.itemKey = mod.kind + QLatin1Char('|') + mod.filename.toLower();
+            iss.id = idLow;
+            iss.kind = mod.kind;
+            iss.name = mod.name;
+            iss.filename = mod.filename;
+            iss.filePath = QDir(rustContentSubdir(gameDir, mod.kind)).filePath(mod.filename);
+            iss.reason = QObject::tr("Build error / excluded: %1").arg(modReasons.value(idLow));
+            iss.severity = QStringLiteral("error");
+            detected.append(iss);
+        }
+    }
+    return detected;
+}
+
+class RustIncompatibleModsDialog : public QDialog {
+   public:
+    enum ActionResult {
+        Canceled = 0,
+        DisableAndContinue = 1,
+        OpenModBuilder = 2,
+        ContinueAnyway = 3,
+    };
+
+    RustIncompatibleModsDialog(QWidget* parent,
+                               const QString& title,
+                               const QString& headerMsg,
+                               const QString& primaryActionLabel,
+                               bool showBuilderButton,
+                               bool showContinueAnywayButton,
+                               const QList<RustIncompatibleModIssue>& issues)
+        : QDialog(parent), m_issues(issues)
+    {
+        setWindowTitle(title);
+        resize(760, 440);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(16, 14, 16, 14);
+        root->setSpacing(10);
+
+        auto* headerLbl = new QLabel(headerMsg, this);
+        QFont hf = headerLbl->font();
+        hf.setBold(true);
+        headerLbl->setFont(hf);
+        headerLbl->setWordWrap(true);
+        root->addWidget(headerLbl);
+
+        auto* subLbl = new QLabel(
+            QObject::tr("Checked mods below will be turned off cleanly (horizon-mods.txt + .disabled) so Minecraft Rust Edition runs without crashes or malfunctions:"),
+            this);
+        subLbl->setWordWrap(true);
+        root->addWidget(subLbl);
+
+        m_table = new QTableWidget(0, 4, this);
+        m_table->setHorizontalHeaderLabels(
+            { QObject::tr("Turn Off"), QObject::tr("Mod"), QObject::tr("File"), QObject::tr("Incompatibility Reason") });
+        m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_table->verticalHeader()->setVisible(false);
+        m_table->horizontalHeader()->setStretchLastSection(true);
+        m_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+        m_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
+        m_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
+        m_table->setColumnWidth(1, 155);
+        m_table->setColumnWidth(2, 160);
+
+        for (const RustIncompatibleModIssue& iss : m_issues) {
+            const int row = m_table->rowCount();
+            m_table->insertRow(row);
+
+            auto* chk = new QTableWidgetItem();
+            chk->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+            chk->setCheckState(Qt::Checked);
+            m_table->setItem(row, 0, chk);
+
+            auto* nameItem = new QTableWidgetItem(iss.name);
+            nameItem->setForeground(QBrush(iss.severity == QLatin1String("warning") ? QColor(255, 224, 128) : QColor(255, 138, 138)));
+            m_table->setItem(row, 1, nameItem);
+            m_table->setItem(row, 2, new QTableWidgetItem(iss.filename));
+            m_table->setItem(row, 3, new QTableWidgetItem(iss.reason));
+        }
+        root->addWidget(m_table, 1);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+
+        auto* btnDisable = new QPushButton(QIcon::fromTheme(QStringLiteral("launch")), primaryActionLabel, this);
+        btnDisable->setDefault(true);
+        btnRow->addWidget(btnDisable);
+
+        if (showBuilderButton) {
+            auto* btnBuilder =
+                new QPushButton(QIcon::fromTheme(QStringLiteral("settings")), QObject::tr("Open Rust Mod Builder"), this);
+            btnRow->addWidget(btnBuilder);
+            connect(btnBuilder, &QPushButton::clicked, this, [this]() {
+                m_action = OpenModBuilder;
+                accept();
+            });
+        }
+
+        if (showContinueAnywayButton) {
+            auto* btnAnyway = new QPushButton(QObject::tr("Continue Anyway (Risky)"), this);
+            btnRow->addWidget(btnAnyway);
+            connect(btnAnyway, &QPushButton::clicked, this, [this]() {
+                m_action = ContinueAnyway;
+                accept();
+            });
+        }
+
+        btnRow->addStretch(1);
+        auto* btnCancel = new QPushButton(QObject::tr("Cancel"), this);
+        btnRow->addWidget(btnCancel);
+        root->addLayout(btnRow);
+
+        connect(btnDisable, &QPushButton::clicked, this, [this]() {
+            m_action = DisableAndContinue;
+            accept();
+        });
+        connect(btnCancel, &QPushButton::clicked, this, [this]() {
+            m_action = Canceled;
+            reject();
+        });
+    }
+
+    ActionResult chosenAction() const { return m_action; }
+
+    QList<RustIncompatibleModIssue> checkedIssues() const
+    {
+        QList<RustIncompatibleModIssue> picked;
+        for (int r = 0; r < m_table->rowCount() && r < m_issues.size(); ++r) {
+            QTableWidgetItem* chk = m_table->item(r, 0);
+            if (chk && chk->checkState() == Qt::Checked) {
+                picked.append(m_issues.at(r));
+            }
+        }
+        return picked;
+    }
+
+   private:
+    QList<RustIncompatibleModIssue> m_issues;
+    QTableWidget* m_table = nullptr;
+    ActionResult m_action = Canceled;
+};
+
 class RustContentManagerDialog : public QDialog {
    public:
     RustContentManagerDialog(QWidget* parent, ElyhorizonManager* mgr, BaseInstance* inst, int initialTab = 0)
@@ -6908,6 +7645,7 @@ class RustContentManagerDialog : public QDialog {
                           QObject::tr("Standard Minecraft .zip resource packs in resourcepacks/. Enable installed packs in-game under Options -> Resource Packs."),
                           &m_packsTable, &m_packsUpdateAllBtn);
         buildBrowseTab();
+        buildModBuilderTab();
         buildVersionTab();
 
         m_statusLabel = new QLabel(QObject::tr("Ready — Official Horizon Registry + Modrinth Shaders & Resource Packs"), this);
@@ -6954,6 +7692,7 @@ class RustContentManagerDialog : public QDialog {
         m_tabs->setCurrentIndex(qBound(0, initialTab, m_tabs->count() - 1));
 
         reloadInstalledFromDisk();
+        refreshToolchainStatus();
         refreshVersionStatus();
 
         QPointer<RustContentManagerDialog> self(this);
@@ -6982,6 +7721,13 @@ class RustContentManagerDialog : public QDialog {
             m_versionProc->waitForFinished(500);
             if (m_versionProc && m_versionProc->state() != QProcess::NotRunning) {
                 m_versionProc->kill();
+            }
+        }
+        if (m_builderProc && m_builderProc->state() != QProcess::NotRunning) {
+            m_builderProc->terminate();
+            m_builderProc->waitForFinished(500);
+            if (m_builderProc && m_builderProc->state() != QProcess::NotRunning) {
+                m_builderProc->kill();
             }
         }
         QDialog::closeEvent(event);
@@ -7024,6 +7770,14 @@ class RustContentManagerDialog : public QDialog {
         topRow->addWidget(btnBrowse);
         topRow->addWidget(btnCheck);
         topRow->addWidget(btnUpdateAll);
+        if (tabKind == QLatin1String("mod")) {
+            auto* btnCompat = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Build / Check Compat"), page);
+            topRow->addWidget(btnCompat);
+            connect(btnCompat, &QPushButton::clicked, this, [this]() {
+                m_tabs->setCurrentIndex(4);
+                runCompatibilityAuditInteractive();
+            });
+        }
         topRow->addWidget(btnAddLocal);
         topRow->addWidget(btnRemove);
         topRow->addStretch(1);
@@ -7151,8 +7905,8 @@ class RustContentManagerDialog : public QDialog {
         actRow->addWidget(m_browseInfoLbl, 1);
         layout->addLayout(actRow);
 
-        connect(m_browseSourceCombo, &QComboBox::currentIndexChanged, this, [this]() { refreshBrowseView(true); });
-        connect(m_browseKindCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        connect(m_browseSourceCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() { refreshBrowseView(true); });
+        connect(m_browseKindCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
             if (m_browseSourceCombo->currentData().toString() == QLatin1String("modrinth")) {
                 fetchModrinthCatalogue();
             } else {
@@ -7170,6 +7924,889 @@ class RustContentManagerDialog : public QDialog {
         connect(installSelectedBtn, &QPushButton::clicked, this, [this]() { installFromBrowseTable(true); });
 
         m_tabs->addTab(page, QObject::tr("Browse & Install"));
+    }
+
+    void buildModBuilderTab()
+    {
+        auto* page = new QWidget(m_tabs);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(9);
+
+        // 1. Compiler & Toolchain Download Card
+        auto* tcBox = new QGroupBox(QObject::tr("Rust Mod Compiler & Linker Toolchain (Required for Native & Wasm Mods)"), page);
+        auto* tcLayout = new QVBoxLayout(tcBox);
+        tcLayout->setSpacing(6);
+
+        m_rustCompilerLbl = new QLabel(QObject::tr("Rust Compiler (rustc / cargo): checking..."), tcBox);
+        m_linkerLbl = new QLabel(QObject::tr("C/C++ Native Linker (LLVM-MinGW / GCC / MSVC): checking..."), tcBox);
+        m_horizonModCliLbl = new QLabel(QObject::tr("Horizon Mod Tool (cargo-horizon-mod): checking..."), tcBox);
+        m_nativeBuildStatusLbl = new QLabel(QObject::tr("Compiled Native Mod Build: checking..."), tcBox);
+        m_nativeBuildStatusLbl->setWordWrap(true);
+
+        tcLayout->addWidget(m_rustCompilerLbl);
+        tcLayout->addWidget(m_linkerLbl);
+        tcLayout->addWidget(m_horizonModCliLbl);
+        tcLayout->addWidget(m_nativeBuildStatusLbl);
+
+        auto* tcBtnRow = new QHBoxLayout();
+        tcBtnRow->setSpacing(6);
+        auto* btnDlRust = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
+                                          QObject::tr("Download Rust Compiler (6x Parallel)"), tcBox);
+        auto* btnDlMingw = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
+                                           QObject::tr("Download LLVM-MinGW Linker (6x Parallel)"), tcBox);
+        auto* btnInstHmodCli =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Install cargo-horizon-mod"), tcBox);
+        auto* btnRefreshTc = new QPushButton(QObject::tr("Re-Scan"), tcBox);
+
+        tcBtnRow->addWidget(btnDlRust);
+        tcBtnRow->addWidget(btnDlMingw);
+        tcBtnRow->addWidget(btnInstHmodCli);
+        tcBtnRow->addWidget(btnRefreshTc);
+        tcBtnRow->addStretch(1);
+        tcLayout->addLayout(tcBtnRow);
+        layout->addWidget(tcBox);
+
+        // 2. Mod Building & Incompatibility Guard Actions Card
+        auto* buildBox = new QGroupBox(QObject::tr("Rust Mod Builder & Incompatibility Protection"), page);
+        auto* buildLayout = new QVBoxLayout(buildBox);
+        buildLayout->setSpacing(6);
+
+        auto* buildBtnRow = new QHBoxLayout();
+        buildBtnRow->setSpacing(6);
+        m_buildNativeBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")),
+                                           QObject::tr("Build Enabled Native Mods"), buildBox);
+        m_buildNativeBtn->setDefault(true);
+        auto* btnCompatAudit =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Check Mod Compatibility"), buildBox);
+        auto* btnBuildLocal =
+            new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Build Local Mod Folder..."), buildBox);
+        auto* btnClearFailCache = new QPushButton(QObject::tr("Reset Failed Flags"), buildBox);
+
+        buildBtnRow->addWidget(m_buildNativeBtn);
+        buildBtnRow->addWidget(btnCompatAudit);
+        buildBtnRow->addWidget(btnBuildLocal);
+        buildBtnRow->addWidget(btnClearFailCache);
+        buildBtnRow->addStretch(1);
+        buildLayout->addLayout(buildBtnRow);
+
+        auto* noteLbl = new QLabel(
+            QObject::tr("Aura automatically checks horizon-mod.toml pins, dependencies, legacy .hnmod / Java .jar files, and live compiler errors. If any mod is incompatible, you get a one-click warning dialog to turn it off safely."),
+            buildBox);
+        noteLbl->setWordWrap(true);
+        buildLayout->addWidget(noteLbl);
+        layout->addWidget(buildBox);
+
+        // 3. Live Compiler & Mod Build Log
+        m_builderLog = new QPlainTextEdit(page);
+        m_builderLog->setReadOnly(true);
+        m_builderLog->setMaximumBlockCount(600);
+        m_builderLog->setPlaceholderText(QObject::tr("Rust compiler downloads, compatibility scans & native mod build output will appear here..."));
+        layout->addWidget(m_builderLog, 1);
+
+        connect(btnDlRust, &QPushButton::clicked, this, [this]() { downloadAndInstallRustCompiler(); });
+        connect(btnDlMingw, &QPushButton::clicked, this, [this]() { downloadAndInstallLlvmMingw(); });
+        connect(btnInstHmodCli, &QPushButton::clicked, this, [this]() { installCargoHorizonModTool(); });
+        connect(btnRefreshTc, &QPushButton::clicked, this, [this]() { refreshToolchainStatus(); });
+        connect(m_buildNativeBtn, &QPushButton::clicked, this, [this]() { startNativeModsBuildPipeline(false); });
+        connect(btnCompatAudit, &QPushButton::clicked, this, [this]() { runCompatibilityAuditInteractive(); });
+        connect(btnBuildLocal, &QPushButton::clicked, this, [this]() { buildLocalRustModProjectInteractive(); });
+        connect(btnClearFailCache, &QPushButton::clicked, this, [this]() {
+            QJsonObject st = loadNativeBuildState(m_gameDir);
+            st.remove(QStringLiteral("failedMods"));
+            saveNativeBuildState(m_gameDir, st);
+            m_builderLog->appendPlainText(QObject::tr("Cleared cached failed-mod flags."));
+            refreshToolchainStatus();
+        });
+
+        m_tabs->addTab(page, QObject::tr("Mod Builder & Compiler"));
+    }
+
+    void logBuilder(const QString& line)
+    {
+        if (m_builderLog && !line.trimmed().isEmpty()) {
+            m_builderLog->appendPlainText(line.trimmed());
+        }
+    }
+
+    void refreshToolchainStatus()
+    {
+        if (!m_mgr || !m_rustCompilerLbl) {
+            return;
+        }
+        const QString elyDir = m_mgr->preferredInstallDir();
+        const RustToolchainStatus tc = detectRustToolchain(elyDir);
+        const QString resDir = m_mgr->findPreparedResourcesDir();
+        const QString activeCommit = detectActiveHorizonCommit(resDir);
+
+        if (!tc.rustcPath.isEmpty() && !tc.cargoPath.isEmpty()) {
+            m_rustCompilerLbl->setText(QObject::tr("Rust Compiler (rustc / cargo): Installed (%1)")
+                                           .arg(QDir::toNativeSeparators(QFileInfo(tc.rustcPath).absolutePath())));
+        } else if (!tc.horizonToolchainDir.isEmpty()) {
+            m_rustCompilerLbl->setText(QObject::tr("Rust Compiler: Managed by Horizon (%1) — or click Download Rust Compiler for local Wasm/Cargo builds")
+                                           .arg(QDir::toNativeSeparators(tc.horizonToolchainDir)));
+        } else {
+            m_rustCompilerLbl->setText(
+                QObject::tr("Rust Compiler (rustc / cargo): Not found — click 'Download Rust Compiler (6x Parallel)' (or Horizon will download its own on first native build)"));
+        }
+
+        if (!tc.linkerPath.isEmpty()) {
+            m_linkerLbl->setText(QObject::tr("C/C++ Native Linker: Ready (%1)").arg(QDir::toNativeSeparators(tc.linkerPath)));
+        } else {
+            m_linkerLbl->setText(
+                QObject::tr("C/C++ Native Linker: Not detected — click 'Download LLVM-MinGW Linker (6x Parallel)' if native linking fails"));
+        }
+
+        if (!tc.cargoHorizonModPath.isEmpty()) {
+            m_horizonModCliLbl->setText(QObject::tr("Horizon Mod Tool (cargo-horizon-mod): Installed (%1)")
+                                            .arg(QDir::toNativeSeparators(tc.cargoHorizonModPath)));
+        } else {
+            m_horizonModCliLbl->setText(
+                QObject::tr("Horizon Mod Tool (cargo-horizon-mod): Optional (needed only for building local Wasm/Content .hmod folders)"));
+        }
+
+        const QJsonObject bState = loadNativeBuildState(m_gameDir);
+        const QString builtClient = bState.value(QStringLiteral("builtClientExe")).toString();
+        const QJsonArray builtIds = bState.value(QStringLiteral("builtModIds")).toArray();
+        const QString commitLabel = activeCommit.isEmpty() ? QObject::tr("unknown") : activeCommit;
+        if (!builtClient.isEmpty() && QFileInfo::exists(builtClient) && !builtIds.isEmpty()) {
+            QStringList names;
+            for (const QJsonValue& v : builtIds) {
+                names.append(v.toString());
+            }
+            m_nativeBuildStatusLbl->setText(QObject::tr("Compiled Native Mod Build: Ready (Active Horizon %1 | Compiled mods: %2)")
+                                                .arg(commitLabel, names.join(QStringLiteral(", "))));
+        } else {
+            m_nativeBuildStatusLbl->setText(
+                QObject::tr("Compiled Native Mod Build: Standard unmodded client (Active Horizon %1)").arg(commitLabel));
+        }
+    }
+
+    void downloadAndInstallRustCompiler()
+    {
+        if (!m_mgr || m_compilerDl || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            m_statusLabel->setText(QObject::tr("Another compiler download or mod build is already running."));
+            return;
+        }
+        const QString elyDir = m_mgr->preferredInstallDir();
+        const QString tcDir = QDir(elyDir).filePath(QStringLiteral("toolchain"));
+        QDir().mkpath(tcDir);
+
+#ifdef Q_OS_WIN
+        const QUrl rustupUrl(QStringLiteral("https://win.rustup.rs/x86_64"));
+        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.exe"));
+#else
+        const QUrl rustupUrl(QStringLiteral("https://sh.rustup.rs"));
+        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.sh"));
+#endif
+
+        logBuilder(QObject::tr("Downloading official Rust compiler installer (rustup-init) via 6x parallel stream..."));
+        m_statusLabel->setText(QObject::tr("Downloading official Rust compiler (rustup-init)..."));
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 100);
+        m_progressBar->setValue(0);
+        m_cancelDlBtn->show();
+
+        auto* dl = new ParallelFileDownloader(
+            this, rustupUrl, installerPath, 0, 6,
+            [this](qint64 rec, qint64 tot, double mbps) {
+                if (tot > 0) {
+                    m_progressBar->setRange(0, 100);
+                    m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
+                    m_statusLabel->setText(QObject::tr("Downloading Rust compiler installer (%1 / %2 MB @ %3 MB/s)...")
+                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(mbps, 0, 'f', 1));
+                } else {
+                    m_progressBar->setRange(0, 0);
+                    m_statusLabel->setText(QObject::tr("Downloading Rust compiler installer (%1 MB @ %2 MB/s)...")
+                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(mbps, 0, 'f', 1));
+                }
+            },
+            [this, installerPath, tcDir](bool ok, const QString& errStr, bool canceled) {
+                if (m_compilerDl) {
+                    m_compilerDl->deleteLater();
+                    m_compilerDl = nullptr;
+                }
+                m_cancelDlBtn->hide();
+                if (canceled) {
+                    m_statusLabel->setText(QObject::tr("Rust compiler download canceled."));
+                    return;
+                }
+                if (!ok) {
+                    m_statusLabel->setText(QObject::tr("Rust compiler download failed: %1").arg(errStr));
+                    logBuilder(QObject::tr("ERROR: Failed to download rustup-init: %1").arg(errStr));
+                    return;
+                }
+
+                logBuilder(QObject::tr("Running rustup-init silently to install Rust stable + wasm32-unknown-unknown target..."));
+                m_statusLabel->setText(QObject::tr("Installing Rust compiler & WebAssembly target (1–3 min)..."));
+                m_progressBar->setRange(0, 0);
+
+                auto* proc = new QProcess(this);
+                m_builderProc = proc;
+                configureSilentCliProcess(proc);
+                proc->setWorkingDirectory(tcDir);
+                proc->setProcessChannelMode(QProcess::MergedChannels);
+
+                connect(proc, &QProcess::readyRead, this,
+                        [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+                connect(proc, &QProcess::finished, this, [this, proc, installerPath](int code, QProcess::ExitStatus st) {
+                    logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+                    proc->deleteLater();
+                    QFile::remove(installerPath);
+                    m_progressBar->setRange(0, 100);
+                    m_progressBar->setValue(code == 0 ? 100 : 0);
+                    if (st == QProcess::NormalExit && code == 0) {
+                        m_statusLabel->setText(QObject::tr("Rust compiler (rustc + cargo + wasm32) installed successfully!"));
+                        logBuilder(QObject::tr("Rust compiler installation complete!"));
+                    } else {
+                        m_statusLabel->setText(QObject::tr("Rust installer exited with code %1. Check log.").arg(code));
+                    }
+                    refreshToolchainStatus();
+                });
+                connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+                    logBuilder(QObject::tr("Rust installer error: %1").arg(proc->errorString()));
+                    proc->deleteLater();
+                    m_progressBar->setRange(0, 100);
+                    m_progressBar->setValue(0);
+                });
+
+#ifdef Q_OS_WIN
+                proc->start(installerPath, { QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                                             QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                                             QStringLiteral("wasm32-unknown-unknown"), QStringLiteral("--no-modify-path") });
+#else
+                proc->start(QStringLiteral("sh"),
+                            { installerPath, QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                              QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                              QStringLiteral("wasm32-unknown-unknown") });
+#endif
+            });
+
+        m_compilerDl = dl;
+        dl->start();
+    }
+
+    void downloadAndInstallLlvmMingw()
+    {
+        if (!m_mgr || m_compilerDl || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            m_statusLabel->setText(QObject::tr("Another compiler download or mod build is already running."));
+            return;
+        }
+        m_statusLabel->setText(QObject::tr("Finding latest portable LLVM-MinGW x86_64 compiler on GitHub..."));
+        logBuilder(QObject::tr("Querying latest mstorsjo/llvm-mingw portable Windows x86_64 zip..."));
+
+        QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest")));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setRawHeader("Accept", "application/vnd.github+json");
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+
+        QNetworkReply* rep = nextPoolNam()->get(req);
+        m_activeReplies.append(rep);
+
+        connect(rep, &QNetworkReply::finished, this, [this, rep]() {
+            m_activeReplies.removeAll(rep);
+            const QByteArray data = rep->readAll();
+            const QNetworkReply::NetworkError err = rep->error();
+            const QString errStr = rep->errorString();
+            rep->deleteLater();
+
+            if (err != QNetworkReply::NoError) {
+                m_statusLabel->setText(QObject::tr("Could not query llvm-mingw releases: %1").arg(errStr));
+                logBuilder(QObject::tr("ERROR: %1").arg(errStr));
+                return;
+            }
+
+            QString dlUrl;
+            QString assetName;
+            qint64 assetSize = 0;
+            const QJsonObject rel = QJsonDocument::fromJson(data).object();
+            for (const QJsonValue& av : rel.value(QStringLiteral("assets")).toArray()) {
+                const QJsonObject ao = av.toObject();
+                const QString n = ao.value(QStringLiteral("name")).toString();
+                const QString nl = n.toLower();
+                if (nl.contains(QLatin1String("ucrt")) && nl.contains(QLatin1String("x86_64")) && nl.endsWith(QLatin1String(".zip"))) {
+                    dlUrl = ao.value(QStringLiteral("browser_download_url")).toString();
+                    assetName = n;
+                    assetSize = static_cast<qint64>(ao.value(QStringLiteral("size")).toDouble(0.0));
+                    break;
+                }
+            }
+            if (dlUrl.isEmpty()) {
+                m_statusLabel->setText(QObject::tr("Could not locate llvm-mingw UCRT x86_64 zip asset."));
+                return;
+            }
+
+            const QString tcDir = QDir(m_mgr->preferredInstallDir()).filePath(QStringLiteral("toolchain"));
+            QDir().mkpath(tcDir);
+            const QString zipPath = QDir(tcDir).filePath(QStringLiteral(".llvm-mingw.zip"));
+            QFile::remove(zipPath);
+
+            logBuilder(QObject::tr("Downloading %1 (%2) via 6x buffered parallel stream...").arg(assetName, formatByteSize(assetSize)));
+            m_progressBar->setVisible(true);
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(0);
+            m_cancelDlBtn->show();
+
+            auto* dl = new ParallelFileDownloader(
+                this, QUrl(dlUrl), zipPath, assetSize, 6,
+                [this, assetName](qint64 rec, qint64 tot, double mbps) {
+                    if (tot > 0) {
+                        m_progressBar->setRange(0, 100);
+                        m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
+                        m_statusLabel->setText(QObject::tr("Downloading %1 (6x parallel: %2 / %3 MB @ %4 MB/s)...")
+                                                   .arg(assetName)
+                                                   .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                                   .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                                   .arg(mbps, 0, 'f', 1));
+                    }
+                },
+                [this, tcDir, zipPath](bool ok, const QString& dlErr, bool canceled) {
+                    if (m_compilerDl) {
+                        m_compilerDl->deleteLater();
+                        m_compilerDl = nullptr;
+                    }
+                    m_cancelDlBtn->hide();
+                    if (canceled) {
+                        QFile::remove(zipPath);
+                        m_statusLabel->setText(QObject::tr("LLVM-MinGW download canceled."));
+                        return;
+                    }
+                    if (!ok) {
+                        QFile::remove(zipPath);
+                        m_statusLabel->setText(QObject::tr("LLVM-MinGW download failed: %1").arg(dlErr));
+                        return;
+                    }
+
+                    m_progressBar->setRange(0, 0);
+                    m_statusLabel->setText(QObject::tr("Extracting LLVM-MinGW toolchain..."));
+                    logBuilder(QObject::tr("Extracting LLVM-MinGW archive into toolchain/llvm-mingw..."));
+                    QCoreApplication::processEvents();
+
+                    const QString stage = QDir(tcDir).filePath(QStringLiteral(".mingw-stage"));
+                    const QString finalDir = QDir(tcDir).filePath(QStringLiteral("llvm-mingw"));
+                    QDir(stage).removeRecursively();
+                    QDir().mkpath(stage);
+
+                    const auto extracted = MMCZip::extractDir(zipPath, stage);
+                    QFile::remove(zipPath);
+                    if (!extracted.has_value()) {
+                        QDir(stage).removeRecursively();
+                        m_progressBar->setRange(0, 100);
+                        m_progressBar->setValue(0);
+                        m_statusLabel->setText(QObject::tr("Failed to extract LLVM-MinGW zip."));
+                        return;
+                    }
+
+                    // Flatten single top-level directory inside the zip into toolchain/llvm-mingw
+                    QString rootToMove = stage;
+                    const QFileInfoList subDirs = QDir(stage).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+                    if (subDirs.size() == 1 && QDir(subDirs.first().absoluteFilePath()).exists(QStringLiteral("bin"))) {
+                        rootToMove = subDirs.first().absoluteFilePath();
+                    }
+                    QDir(finalDir).removeRecursively();
+                    if (!QDir().rename(rootToMove, finalDir)) {
+                        QDir().rename(stage, finalDir);
+                    }
+                    QDir(stage).removeRecursively();
+
+                    m_progressBar->setRange(0, 100);
+                    m_progressBar->setValue(100);
+                    m_statusLabel->setText(QObject::tr("LLVM-MinGW native C/C++ linker installed successfully!"));
+                    logBuilder(QObject::tr("Installed LLVM-MinGW at: %1").arg(QDir::toNativeSeparators(finalDir)));
+                    refreshToolchainStatus();
+                });
+
+            m_compilerDl = dl;
+            dl->start();
+        });
+    }
+
+    void installCargoHorizonModTool()
+    {
+        if (!m_mgr || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            return;
+        }
+        const RustToolchainStatus tc = detectRustToolchain(m_mgr->preferredInstallDir());
+        if (tc.cargoPath.isEmpty()) {
+            if (QMessageBox::question(this, QObject::tr("Rust Compiler Required"),
+                                      QObject::tr("cargo is not installed yet. Download & install the Rust compiler now?"),
+                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+                == QMessageBox::Yes) {
+                downloadAndInstallRustCompiler();
+            }
+            return;
+        }
+
+        m_statusLabel->setText(QObject::tr("Installing cargo-horizon-mod via cargo (may take 2–5 min)..."));
+        logBuilder(QObject::tr("Running: cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod"));
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+
+        auto* proc = new QProcess(this);
+        m_builderProc = proc;
+        configureSilentCliProcess(proc);
+        proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        connect(proc, &QProcess::readyRead, this,
+                [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+        connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus st) {
+            logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+            proc->deleteLater();
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(code == 0 ? 100 : 0);
+            m_statusLabel->setText((st == QProcess::NormalExit && code == 0)
+                                       ? QObject::tr("Installed cargo-horizon-mod successfully!")
+                                       : QObject::tr("cargo-horizon-mod install exited with code %1.").arg(code));
+            refreshToolchainStatus();
+        });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+            logBuilder(proc->errorString());
+            proc->deleteLater();
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(0);
+        });
+
+        proc->start(tc.cargoPath, { QStringLiteral("install"), QStringLiteral("--locked"), QStringLiteral("--git"),
+                                    QStringLiteral("https://github.com/horizon-rust/horizon"), QStringLiteral("cargo-horizon-mod") });
+    }
+
+    void runCompatibilityAuditInteractive()
+    {
+        if (!m_mgr) {
+            return;
+        }
+        const QString resDir = m_mgr->findPreparedResourcesDir();
+        const QList<RustIncompatibleModIssue> issues = analyzeRustModCompatibility(m_gameDir, resDir, m_horizonRegistry, false);
+        if (issues.isEmpty()) {
+            logBuilder(QObject::tr("Compatibility check passed: all enabled Rust mods look compatible with your active Horizon build!"));
+            m_statusLabel->setText(QObject::tr("All enabled Rust mods passed compatibility checks."));
+            QMessageBox::information(this, QObject::tr("All Mods Compatible"),
+                                     QObject::tr("No incompatible mods, missing dependencies, legacy .hnmod files, or Java .jar files were found."));
+            return;
+        }
+
+        RustIncompatibleModsDialog dlg(
+            this, QObject::tr("Incompatible Rust Mods Detected"),
+            QObject::tr("Found %1 incompatible or problematic mod(s) in \"%2\".").arg(issues.size()).arg(m_instName),
+            QObject::tr("Turn Off Checked Incompatible Mods"), false, false, issues);
+        if (dlg.exec() == QDialog::Accepted && dlg.chosenAction() == RustIncompatibleModsDialog::DisableAndContinue) {
+            const auto picked = dlg.checkedIssues();
+            disableIncompatibleRustMods(m_gameDir, picked);
+            reloadInstalledFromDisk();
+            refreshToolchainStatus();
+            logBuilder(QObject::tr("Disabled %1 incompatible mod(s) cleanly.").arg(picked.size()));
+            m_statusLabel->setText(QObject::tr("Turned off %1 incompatible mod(s). Ready to build or play cleanly!").arg(picked.size()));
+        }
+    }
+
+    void startNativeModsBuildPipeline(bool skipTrustPrompt)
+    {
+        if (!m_mgr || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            m_statusLabel->setText(QObject::tr("A Rust mod build is already running."));
+            return;
+        }
+        const QString launcherExe = m_mgr->findLauncherExe();
+        if (launcherExe.isEmpty()) {
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            m_mgr->prepareAssetsInteractive(target);
+            return;
+        }
+
+        reloadInstalledFromDisk();
+
+        // 1. Pre-build incompatibility scan so broken/mismatched mods don't ruin a 10-minute compile!
+        const QString resDir = m_mgr->findPreparedResourcesDir();
+        const QList<RustIncompatibleModIssue> preIssues = analyzeRustModCompatibility(m_gameDir, resDir, m_horizonRegistry, false);
+        if (!preIssues.isEmpty()) {
+            RustIncompatibleModsDialog dlg(
+                this, QObject::tr("Incompatible Mods Found Before Build"),
+                QObject::tr("Found %1 mod(s) that are likely to break compilation or cause malfunctions.").arg(preIssues.size()),
+                QObject::tr("Turn Off Incompatible Mods & Build"), false, true, preIssues);
+            dlg.exec();
+            if (dlg.chosenAction() == RustIncompatibleModsDialog::Canceled) {
+                return;
+            }
+            if (dlg.chosenAction() == RustIncompatibleModsDialog::DisableAndContinue) {
+                const auto picked = dlg.checkedIssues();
+                disableIncompatibleRustMods(m_gameDir, picked);
+                reloadInstalledFromDisk();
+                logBuilder(QObject::tr("Disabled %1 incompatible mod(s) before building.").arg(picked.size()));
+            }
+        }
+
+        // Collect all currently enabled native Rust mods
+        QList<RustInstalledItem> enabledNative;
+        QStringList nativeNames;
+        for (const RustInstalledItem& it : m_installed) {
+            if (it.enabled && it.kind == QLatin1String("native-mod")) {
+                enabledNative.append(it);
+                nativeNames.append(QStringLiteral("• %1 (%2)").arg(it.name, it.filename));
+            }
+        }
+
+        if (enabledNative.isEmpty()) {
+            m_statusLabel->setText(QObject::tr("No enabled Native Rust mods to compile (Content & Wasm .hmod mods load automatically!)."));
+            logBuilder(QObject::tr("No enabled native-mod files in horizon-native-mods/. Content & WebAssembly .hmod mods don't require compiling."));
+            return;
+        }
+
+        // 2. Native-code security confirmation (required by Horizon's --trust-native-code policy)
+        if (!skipTrustPrompt) {
+            const QString msg = QObject::tr(
+                                    "You are about to compile %1 native Rust mod(s) into Minecraft Rust Edition:\n\n%2\n\n"
+                                    "Native Rust mods are NOT sandboxed and run with your computer's permissions. "
+                                    "The first build downloads Horizon's pinned Rust compiler/SDK and may take several minutes.\n\n"
+                                    "Proceed with native mod build?")
+                                    .arg(enabledNative.size())
+                                    .arg(nativeNames.join(QLatin1Char('\n')));
+            if (QMessageBox::warning(this, QObject::tr("Confirm Native Rust Mod Build"), msg, QMessageBox::Yes | QMessageBox::No,
+                                     QMessageBox::Yes)
+                != QMessageBox::Yes) {
+                return;
+            }
+        }
+
+        // 3. Unpack enabled native .hmod archive(s) into an ASCII staging dir so Windows paths never break Cargo/LLVM
+        const QString elyDir = QFileInfo(launcherExe).absolutePath();
+        const QString stageRoot = QDir(elyDir).filePath(QStringLiteral(".aura-native-stage"));
+        QDir(stageRoot).removeRecursively();
+        QDir().mkpath(stageRoot);
+
+        QStringList stagedModDirs;
+        for (const RustInstalledItem& mod : enabledNative) {
+            const QString srcPath = QDir(rustContentSubdir(m_gameDir, mod.kind)).filePath(mod.filename);
+            const QString safeId = sanitizeHorizonPlayerName(mod.id);
+            const QString modStageDir = QDir(stageRoot).filePath(safeId);
+            QDir().mkpath(modStageDir);
+            if (QFileInfo(srcPath).isDir()) {
+                stagedModDirs.append(srcPath);
+            } else if (MMCZip::extractDir(srcPath, modStageDir).has_value()) {
+                stagedModDirs.append(modStageDir);
+            } else {
+                logBuilder(QObject::tr("ERROR: Failed to extract %1").arg(mod.filename));
+            }
+        }
+
+        if (stagedModDirs.isEmpty()) {
+            m_statusLabel->setText(QObject::tr("Could not unpack any native .hmod archives for compilation."));
+            return;
+        }
+
+        QString horizonInstName = m_instName;
+        if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(m_instId)) {
+            horizonInstName = horizonInstanceName(inst);
+        }
+
+        const RustToolchainStatus tc = detectRustToolchain(elyDir);
+        const QString activeCommit = detectActiveHorizonCommit(resDir);
+
+        m_buildNativeBtn->setEnabled(false);
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+        m_statusLabel->setText(QObject::tr("Compiling %1 native Rust mod(s) with Horizon compiler/SDK...").arg(enabledNative.size()));
+
+        // Run `horizon-launcher native-build <modDir> --instance "<name>" --trust-native-code`
+        // (for multiple native mods, pass the first unpacked source dir alongside --instance where all horizon-native-mods live)
+        QStringList args;
+        args << QStringLiteral("native-build") << stagedModDirs.first() << QStringLiteral("--instance") << horizonInstName
+             << QStringLiteral("--trust-native-code");
+
+        logBuilder(QObject::tr("Running: horizon-launcher.exe %1").arg(args.join(QLatin1Char(' '))));
+
+        auto* proc = new QProcess(this);
+        m_builderProc = proc;
+        configureSilentCliProcess(proc);
+        proc->setWorkingDirectory(elyDir);
+        proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        auto fullLog = std::make_shared<QByteArray>();
+        connect(proc, &QProcess::readyRead, this, [this, proc, fullLog]() {
+            const QByteArray chunk = proc->readAll();
+            fullLog->append(chunk);
+            if (fullLog->size() > 65536) {
+                *fullLog = fullLog->right(65536);
+            }
+            logBuilder(stripAnsiEscapes(QString::fromUtf8(chunk)));
+        });
+
+        connect(proc, &QProcess::finished, this,
+                [this, proc, fullLog, enabledNative, activeCommit, resDir](int exitCode, QProcess::ExitStatus st) {
+                    const QByteArray tail = proc->readAll();
+                    fullLog->append(tail);
+                    logBuilder(stripAnsiEscapes(QString::fromUtf8(tail)));
+                    proc->deleteLater();
+                    m_buildNativeBtn->setEnabled(true);
+                    m_progressBar->setRange(0, 100);
+
+                    const QString logText = stripAnsiEscapes(QString::fromUtf8(*fullLog));
+                    const QString logLow = logText.toLower();
+                    const QList<RustIncompatibleModIssue> logIssues =
+                        parseBuildLogIncompatibleMods(logText, enabledNative, m_gameDir);
+
+                    if (st == QProcess::NormalExit && exitCode == 0 && logIssues.isEmpty()) {
+                        m_progressBar->setValue(100);
+                        // Locate newly built native horizon-client.exe if produced under %APPDATA%\horizon-launcher\versions\native-*
+                        QString builtClientExe;
+                        const QString appData = qEnvironmentVariable("APPDATA");
+                        if (!appData.isEmpty()) {
+                            const QDir versDir(QDir(appData).filePath(QStringLiteral("horizon-launcher/versions")));
+                            qint64 newestMt = -1;
+                            for (const QFileInfo& fi : versDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                                if (!fi.fileName().startsWith(QLatin1String("native-"), Qt::CaseInsensitive)) {
+                                    continue;
+                                }
+                                const QString cli = QDir(fi.absoluteFilePath()).filePath(QStringLiteral("horizon-client.exe"));
+                                if (QFileInfo::exists(cli)) {
+                                    const qint64 mt = QFileInfo(cli).lastModified().toMSecsSinceEpoch();
+                                    if (mt > newestMt) {
+                                        newestMt = mt;
+                                        builtClientExe = QDir::cleanPath(cli);
+                                    }
+                                }
+                            }
+                        }
+                        if (builtClientExe.isEmpty() && m_mgr) {
+                            builtClientExe = m_mgr->findMatchingClientExe(resDir);
+                        }
+
+                        QJsonObject state = loadNativeBuildState(m_gameDir);
+                        state.insert(QStringLiteral("builtCommit"), activeCommit);
+                        state.insert(QStringLiteral("builtClientExe"), builtClientExe);
+                        QJsonArray builtIds;
+                        for (const RustInstalledItem& mod : enabledNative) {
+                            builtIds.append(mod.id.toLower());
+                            clearFailedNativeModRecord(m_gameDir, mod.id);
+                        }
+                        state.insert(QStringLiteral("builtModIds"), builtIds);
+                        saveNativeBuildState(m_gameDir, state);
+
+                        m_statusLabel->setText(
+                            QObject::tr("Successfully built %1 native Rust mod(s)! Click Launch Rust Offline to play.").arg(enabledNative.size()));
+                        refreshToolchainStatus();
+                        return;
+                    }
+
+                    m_progressBar->setValue(0);
+
+                    // Distinguish network download timeouts (os error 10060) from actual mod incompatibilities!
+                    const bool isNetworkTimeout = logLow.contains(QLatin1String("10060"))
+                                                  || logLow.contains(QLatin1String("timed out"))
+                                                  || logLow.contains(QLatin1String("failed to download"));
+                    if (isNetworkTimeout && logIssues.isEmpty()) {
+                        m_statusLabel->setText(
+                            QObject::tr("Compiler / mod-tools download timed out (network error 10060). Click Retry or download Rust/LLVM-MinGW above first."));
+                        if (QMessageBox::warning(
+                                this, QObject::tr("Compiler Download Timed Out"),
+                                QObject::tr("Horizon's mod tools download timed out (os error 10060). Your mods may still be fine!\n\nRetry the build now?"),
+                                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+                            == QMessageBox::Yes) {
+                            startNativeModsBuildPipeline(true);
+                        }
+                        return;
+                    }
+
+                    // Build failed or excluded incompatible mods! Show the interactive incompatibility warning dialog!
+                    QList<RustIncompatibleModIssue> dialogIssues = logIssues;
+                    if (dialogIssues.isEmpty()) {
+                        // Compiler errored without naming a specific mod -> list all enabled native mods so user can turn off the culprit
+                        for (const RustInstalledItem& mod : enabledNative) {
+                            RustIncompatibleModIssue iss;
+                            iss.itemKey = mod.kind + QLatin1Char('|') + mod.filename.toLower();
+                            iss.id = mod.id.toLower();
+                            iss.kind = mod.kind;
+                            iss.name = mod.name;
+                            iss.filename = mod.filename;
+                            iss.filePath = QDir(rustContentSubdir(m_gameDir, mod.kind)).filePath(mod.filename);
+                            iss.reason = QObject::tr("Native build failed with exit code %1 (check build log for Rust compiler error).").arg(exitCode);
+                            iss.severity = QStringLiteral("error");
+                            dialogIssues.append(iss);
+                        }
+                    } else {
+                        QHash<QString, QString> failMap;
+                        for (const RustIncompatibleModIssue& iss : dialogIssues) {
+                            failMap.insert(iss.id, iss.reason);
+                        }
+                        recordFailedNativeMods(m_gameDir, failMap);
+                    }
+
+                    m_statusLabel->setText(
+                        QObject::tr("Native mod build reported %1 incompatible mod(s) (exit code %2).").arg(dialogIssues.size()).arg(exitCode));
+
+                    RustIncompatibleModsDialog dlg(
+                        this, QObject::tr("Incompatible Rust Mods Broke Build"),
+                        QObject::tr("The Rust mod compiler failed or excluded %1 incompatible mod(s). Turn them off below to rebuild cleanly or play without malfunctions.")
+                            .arg(dialogIssues.size()),
+                        QObject::tr("Turn Off Incompatible Mods & Rebuild"), false, false, dialogIssues);
+                    if (dlg.exec() == QDialog::Accepted && dlg.chosenAction() == RustIncompatibleModsDialog::DisableAndContinue) {
+                        const auto picked = dlg.checkedIssues();
+                        disableIncompatibleRustMods(m_gameDir, picked);
+                        reloadInstalledFromDisk();
+                        refreshToolchainStatus();
+                        logBuilder(QObject::tr("Disabled %1 incompatible mod(s).").arg(picked.size()));
+                        // If any compatible native mods remain, rebuild them automatically!
+                        bool anyNativeLeft = false;
+                        for (const RustInstalledItem& it : m_installed) {
+                            if (it.enabled && it.kind == QLatin1String("native-mod")) {
+                                anyNativeLeft = true;
+                                break;
+                            }
+                        }
+                        if (anyNativeLeft) {
+                            logBuilder(QObject::tr("Rebuilding remaining compatible native mod(s)..."));
+                            startNativeModsBuildPipeline(true);
+                        } else {
+                            m_statusLabel->setText(QObject::tr("Incompatible native mods turned off — you can launch Minecraft Rust Edition cleanly now!"));
+                        }
+                    }
+                });
+
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+            logBuilder(QObject::tr("Failed to start native-build: %1").arg(proc->errorString()));
+            proc->deleteLater();
+            m_buildNativeBtn->setEnabled(true);
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(0);
+        });
+
+        proc->start(launcherExe, args);
+    }
+
+    void buildLocalRustModProjectInteractive()
+    {
+        if (!m_mgr || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            return;
+        }
+        const QString projDir = QFileDialog::getExistingDirectory(this, QObject::tr("Select Local Rust Mod Folder (containing horizon-mod.toml)"));
+        if (projDir.isEmpty()) {
+            return;
+        }
+        const QString tomlPath = QDir(projDir).filePath(QStringLiteral("horizon-mod.toml"));
+        if (!QFileInfo::exists(tomlPath)) {
+            QMessageBox::warning(this, QObject::tr("Not a Horizon Mod Folder"),
+                                 QObject::tr("horizon-mod.toml was not found in:\n%1").arg(QDir::toNativeSeparators(projDir)));
+            return;
+        }
+
+        const RustModManifest man = parseHorizonModToml(readTrimmedUtf8File(tomlPath));
+        const QString elyDir = m_mgr->preferredInstallDir();
+        const RustToolchainStatus tc = detectRustToolchain(elyDir);
+
+        if (man.isNative) {
+            const QString launcherExe = m_mgr->findLauncherExe();
+            if (launcherExe.isEmpty()) {
+                QMessageBox::warning(this, QObject::tr("Elyhorizon Not Installed"),
+                                     QObject::tr("Run Auto Setup first to install Elyhorizon before compiling a local native mod."));
+                return;
+            }
+            if (QMessageBox::warning(
+                    this, QObject::tr("Build Local Native Mod"),
+                    QObject::tr("Compile local native Rust mod \"%1\" from:\n%2\n\nNative code runs unsandboxed. Proceed?")
+                        .arg(man.name.isEmpty() ? man.id : man.name, QDir::toNativeSeparators(projDir)),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
+                != QMessageBox::Yes) {
+                return;
+            }
+
+            QString horizonInstName = m_instName;
+            if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(m_instId)) {
+                horizonInstName = horizonInstanceName(inst);
+            }
+
+            m_progressBar->setVisible(true);
+            m_progressBar->setRange(0, 0);
+            m_statusLabel->setText(QObject::tr("Compiling local native mod \"%1\"...").arg(man.id));
+            logBuilder(QObject::tr("Running: horizon-launcher.exe native-build \"%1\" --instance \"%2\" --trust-native-code")
+                           .arg(QDir::toNativeSeparators(projDir), horizonInstName));
+
+            auto* proc = new QProcess(this);
+            m_builderProc = proc;
+            configureSilentCliProcess(proc);
+            proc->setWorkingDirectory(elyDir);
+            proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+            proc->setProcessChannelMode(QProcess::MergedChannels);
+            connect(proc, &QProcess::readyRead, this,
+                    [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+            connect(proc, &QProcess::finished, this, [this, proc, man](int code, QProcess::ExitStatus st) {
+                logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+                proc->deleteLater();
+                m_progressBar->setRange(0, 100);
+                m_progressBar->setValue(code == 0 ? 100 : 0);
+                m_statusLabel->setText((st == QProcess::NormalExit && code == 0)
+                                           ? QObject::tr("Compiled local native mod \"%1\" successfully!").arg(man.id)
+                                           : QObject::tr("Local native mod build failed with exit code %1.").arg(code));
+                refreshToolchainStatus();
+            });
+            connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+                logBuilder(proc->errorString());
+                proc->deleteLater();
+            });
+            proc->start(launcherExe, { QStringLiteral("native-build"), projDir, QStringLiteral("--instance"), horizonInstName,
+                                       QStringLiteral("--trust-native-code") });
+            return;
+        }
+
+        // WebAssembly or Content .hmod project -> build with `cargo horizon-mod build --wasm` and copy into horizon-mods/
+        if (tc.cargoPath.isEmpty() || tc.cargoHorizonModPath.isEmpty()) {
+            QMessageBox::information(
+                this, QObject::tr("Compiler Tools Needed"),
+                QObject::tr("Building a local WebAssembly/Content .hmod project needs Rust (cargo) and cargo-horizon-mod.\n\n"
+                            "Use the 'Download Rust Compiler (6x Parallel)' and 'Install cargo-horizon-mod' buttons above first."));
+            return;
+        }
+
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+        m_statusLabel->setText(QObject::tr("Building local .hmod \"%1\" (WebAssembly)...").arg(man.id));
+        logBuilder(QObject::tr("Running: cargo horizon-mod build --wasm in %1").arg(QDir::toNativeSeparators(projDir)));
+
+        auto* proc = new QProcess(this);
+        m_builderProc = proc;
+        configureSilentCliProcess(proc);
+        proc->setWorkingDirectory(projDir);
+        proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+        connect(proc, &QProcess::readyRead, this,
+                [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+        connect(proc, &QProcess::finished, this, [this, proc, projDir, man](int code, QProcess::ExitStatus st) {
+            logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+            proc->deleteLater();
+            m_progressBar->setRange(0, 100);
+            if (st == QProcess::NormalExit && code == 0) {
+                const QDir outDir(QDir(projDir).filePath(QStringLiteral("target/horizon-mod")));
+                const QString destModsDir = rustContentSubdir(m_gameDir, QStringLiteral("mod"));
+                QDir().mkpath(destModsDir);
+                int installedCnt = 0;
+                for (const QFileInfo& fi : outDir.entryInfoList({ QStringLiteral("*.hmod") }, QDir::Files)) {
+                    const QString dst = QDir(destModsDir).filePath(fi.fileName());
+                    if (QFileInfo::exists(dst)) {
+                        QFile::remove(dst);
+                    }
+                    if (QFile::copy(fi.absoluteFilePath(), dst)) {
+                        ++installedCnt;
+                        if (!man.id.isEmpty()) {
+                            writeHorizonModToggle(m_gameDir, man.id, true);
+                        }
+                    }
+                }
+                m_progressBar->setValue(100);
+                reloadInstalledFromDisk();
+                m_statusLabel->setText(QObject::tr("Built and installed %1 .hmod file(s) into horizon-mods/!").arg(installedCnt));
+            } else {
+                m_progressBar->setValue(0);
+                m_statusLabel->setText(QObject::tr("cargo horizon-mod build exited with code %1.").arg(code));
+            }
+        });
+        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+            logBuilder(proc->errorString());
+            proc->deleteLater();
+        });
+        proc->start(tc.cargoPath, { QStringLiteral("horizon-mod"), QStringLiteral("build"), QStringLiteral("--wasm") });
     }
 
     void buildVersionTab()
@@ -7247,7 +8884,7 @@ class RustContentManagerDialog : public QDialog {
             BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
             m_mgr->prepareAssetsInteractive(target);
         });
-        connect(m_speedCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        connect(m_speedCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
             const int val = m_speedCombo->currentData().toInt();
             if (val >= 8) {
                 APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), val);
@@ -7310,7 +8947,7 @@ class RustContentManagerDialog : public QDialog {
             }
             auto* statusItem = new QTableWidgetItem(statusText);
             if (it.updateAvailable) {
-                statusItem->setForeground(QColor(115, 255, 185));
+                statusItem->setForeground(QBrush(QColor(115, 255, 185)));
             }
             table->setItem(row, 4, statusItem);
 
@@ -7361,7 +8998,7 @@ class RustContentManagerDialog : public QDialog {
         if (!table) {
             return;
         }
-        const auto rows = table->selectionModel()->selectedRows();
+        const auto rows = table->selectionModel() ? table->selectionModel()->selectedRows() : QModelIndexList{};
         if (rows.isEmpty()) {
             return;
         }
@@ -7620,7 +9257,7 @@ class RustContentManagerDialog : public QDialog {
             const bool alreadyInstalled = installedIds.contains(e.kind + QLatin1Char('|') + e.id.toLower());
             auto* nameItem = new QTableWidgetItem(alreadyInstalled ? QObject::tr("%1 [Installed]").arg(e.name) : e.name);
             if (alreadyInstalled) {
-                nameItem->setForeground(QColor(135, 255, 200));
+                nameItem->setForeground(QBrush(QColor(135, 255, 200)));
             }
             m_browseTable->setItem(row, 1, nameItem);
             m_browseTable->setItem(row, 2, new QTableWidgetItem(rustKindDisplayName(e.kind)));
@@ -7757,7 +9394,8 @@ class RustContentManagerDialog : public QDialog {
         }
         QList<RustRegistryEntry> picked;
         if (useHighlighted) {
-            for (const QModelIndex& idx : m_browseTable->selectionModel()->selectedRows()) {
+            const auto selRows = m_browseTable->selectionModel() ? m_browseTable->selectionModel()->selectedRows() : QModelIndexList{};
+            for (const QModelIndex& idx : selRows) {
                 if (idx.row() >= 0 && idx.row() < m_visibleBrowseEntries.size()) {
                     picked.append(m_visibleBrowseEntries.at(idx.row()));
                 }
@@ -8095,6 +9733,11 @@ class RustContentManagerDialog : public QDialog {
             m_activeLargeDl->deleteLater();
             m_activeLargeDl = nullptr;
         }
+        if (m_compilerDl) {
+            m_compilerDl->abort();
+            m_compilerDl->deleteLater();
+            m_compilerDl = nullptr;
+        }
         for (const QPointer<QNetworkReply>& r : m_batchActiveReplies) {
             if (r) {
                 r->abort();
@@ -8146,7 +9789,7 @@ class RustContentManagerDialog : public QDialog {
         connect(proc, &QProcess::finished, this, [this, proc, outBuf](int, QProcess::ExitStatus) {
             outBuf->append(proc->readAll());
             proc->deleteLater();
-            const QString out = stripAnsiEscapes(QString::fromUtf8(*outBuf)).trimmed();
+            QString out = stripAnsiEscapes(QString::fromUtf8(*outBuf)).trimmed();
             m_horizonInstalledLbl->setText(
                 QObject::tr("Installed Horizon Game Versions: %1")
                     .arg(out.isEmpty() ? QObject::tr("None installed yet") : out.replace(QLatin1Char('\n'), QStringLiteral(" | "))));
@@ -8233,6 +9876,15 @@ class RustContentManagerDialog : public QDialog {
     QPushButton* m_installCheckedBtn = nullptr;
     QLabel* m_browseInfoLbl = nullptr;
 
+    QLabel* m_rustCompilerLbl = nullptr;
+    QLabel* m_linkerLbl = nullptr;
+    QLabel* m_horizonModCliLbl = nullptr;
+    QLabel* m_nativeBuildStatusLbl = nullptr;
+    QPushButton* m_buildNativeBtn = nullptr;
+    QPlainTextEdit* m_builderLog = nullptr;
+    QPointer<QProcess> m_builderProc;
+    QPointer<ParallelFileDownloader> m_compilerDl;
+
     QLabel* m_elyVersionLbl = nullptr;
     QLabel* m_horizonInstalledLbl = nullptr;
     QLabel* m_preparedDirLbl = nullptr;
@@ -8281,6 +9933,63 @@ void ElyhorizonManager::openContentManager(BaseInstance* preferredInst, int init
     auto* dlg = new RustContentManagerDialog(m_window, this, target, initialTab);
     m_activeContentDlg = dlg;
     dlg->show();
+}
+
+bool ElyhorizonManager::checkRustModsBeforeLaunch(BaseInstance* inst, bool forceOffline)
+{
+    Q_UNUSED(forceOffline);
+    if (!inst) {
+        return true;
+    }
+    const QString gameDir = QDir(inst->instanceRoot()).filePath(QStringLiteral(".minecraft"));
+    const QString resDir = findPreparedResourcesDir();
+    const QList<RustIncompatibleModIssue> issues = analyzeRustModCompatibility(gameDir, resDir, {}, true);
+    if (issues.isEmpty()) {
+        return true;
+    }
+
+    RustIncompatibleModsDialog dlg(
+        m_window, QObject::tr("Incompatible Rust Mods Warning"),
+        QObject::tr("Aura Launcher detected %1 incompatible or uncompiled mod(s) in \"%2\". "
+                    "Launching with them enabled may cause crashes or malfunctions.")
+            .arg(issues.size())
+            .arg(inst->name()),
+        QObject::tr("Turn Off Incompatible Mods & Play"), true, true, issues);
+    dlg.exec();
+
+    const auto choice = dlg.chosenAction();
+    if (choice == RustIncompatibleModsDialog::DisableAndContinue) {
+        disableIncompatibleRustMods(gameDir, dlg.checkedIssues());
+        return true;
+    }
+    if (choice == RustIncompatibleModsDialog::OpenModBuilder) {
+        openContentManager(inst, 4);
+        return false;
+    }
+    if (choice == RustIncompatibleModsDialog::ContinueAnyway) {
+        return true;
+    }
+    return false;
+}
+
+QString ElyhorizonManager::preferredNativeClientExeForInstance(const QString& instRoot, const QString& resourcesDir) const
+{
+    const QString gameDir = QDir(instRoot).filePath(QStringLiteral(".minecraft"));
+    bool hasEnabledNative = false;
+    for (const RustInstalledItem& it : loadInstalledRustContent(gameDir)) {
+        if (it.enabled && it.kind == QLatin1String("native-mod")) {
+            hasEnabledNative = true;
+            break;
+        }
+    }
+    if (hasEnabledNative) {
+        const QJsonObject bState = loadNativeBuildState(gameDir);
+        const QString builtClient = bState.value(QStringLiteral("builtClientExe")).toString();
+        if (!builtClient.isEmpty() && QFileInfo::exists(builtClient)) {
+            return QDir::cleanPath(builtClient);
+        }
+    }
+    return findMatchingClientExe(resourcesDir);
 }
 
 }  // namespace
@@ -8905,6 +10614,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         rustMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
     QAction* actManageRustContent = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
                                                         tr("Rust Mods, Shaders & Resource Packs..."));
+    QAction* actRustModBuilder = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("flame")),
+                                                     tr("Rust Mod Builder & Compiler..."));
     QAction* actRustVersionUpdates = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
                                                          tr("Rust Version & Engine Updates..."));
     QAction* actPrepRust =
@@ -8996,8 +10707,10 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     });
     connect(actManageRustContent, &QAction::triggered, horizonMgr,
             [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 3); });
-    connect(actRustVersionUpdates, &QAction::triggered, horizonMgr,
+    connect(actRustModBuilder, &QAction::triggered, horizonMgr,
             [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 4); });
+    connect(actRustVersionUpdates, &QAction::triggered, horizonMgr,
+            [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 5); });
     connect(actPrepRust, &QAction::triggered, horizonMgr,
             [this, horizonMgr]() { horizonMgr->prepareAssetsInteractive(m_selectedInstance); });
     connect(actSignInEly, &QAction::triggered, horizonMgr, [horizonMgr]() { horizonMgr->runInteractiveBrowserSignIn(true); });
@@ -9201,6 +10914,8 @@ void MainWindow::updateLaunchButton()
                 launchMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
             QAction* actRustContent = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
                                                             tr("Manage Rust Mods, Shaders & Packs..."));
+            QAction* actRustBuilder = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("flame")),
+                                                            tr("Rust Mod Builder & Compiler..."));
             QAction* actRustVersions = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
                                                              tr("Rust Version & Updates..."));
             QAction* actPrepRust =
@@ -9221,9 +10936,14 @@ void MainWindow::updateLaunchButton()
                     mgr->openContentManager(m_selectedInstance, 0);
                 }
             });
-            connect(actRustVersions, &QAction::triggered, this, [this]() {
+            connect(actRustBuilder, &QAction::triggered, this, [this]() {
                 if (auto* mgr = findHorizonManager(this); mgr && m_selectedInstance) {
                     mgr->openContentManager(m_selectedInstance, 4);
+                }
+            });
+            connect(actRustVersions, &QAction::triggered, this, [this]() {
+                if (auto* mgr = findHorizonManager(this); mgr && m_selectedInstance) {
+                    mgr->openContentManager(m_selectedInstance, 5);
                 }
             });
             connect(actPrepRust, &QAction::triggered, this, [this]() {
