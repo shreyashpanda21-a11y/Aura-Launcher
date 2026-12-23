@@ -6666,6 +6666,7 @@ struct RustRegistryEntry {
     QString gameVersion;
     QString filename;
     QUrl downloadUrl;
+    QUrl iconUrl;
     QString sha256;
     qint64 fileSize = 0;
     bool revoked = false;
@@ -6680,6 +6681,7 @@ struct RustInstalledItem {
     QString version;
     QString filename;  // active filename without ".disabled"
     QString sha256;
+    QUrl iconUrl;
     bool enabled = true;
     QString latestVersion;
     bool updateAvailable = false;
@@ -6697,6 +6699,7 @@ struct RustBatchInstallTask {
     QString version;
     QString filename;
     QUrl url;
+    QUrl iconUrl;
     QString sha256;
     qint64 expectedSize = 0;
     QString oldFilename;  // removed after successful update if filename changed
@@ -6871,6 +6874,7 @@ QList<RustInstalledItem> loadInstalledRustContent(const QString& gameDir)
             it.version = o.value(QStringLiteral("version")).toString();
             it.filename = o.value(QStringLiteral("filename")).toString();
             it.sha256 = o.value(QStringLiteral("sha256")).toString();
+            it.iconUrl = QUrl(o.value(QStringLiteral("iconUrl")).toString().trimmed());
             it.enabled = o.value(QStringLiteral("enabled")).toBool(true);
             if (!it.kind.isEmpty() && !it.filename.isEmpty()) {
                 byKey.insert(it.kind + QLatin1Char('|') + it.filename.toLower(), it);
@@ -6960,6 +6964,9 @@ void saveInstalledRustContent(const QString& gameDir, const QList<RustInstalledI
         o.insert(QStringLiteral("version"), it.version);
         o.insert(QStringLiteral("filename"), it.filename);
         o.insert(QStringLiteral("sha256"), it.sha256);
+        if (it.iconUrl.isValid()) {
+            o.insert(QStringLiteral("iconUrl"), it.iconUrl.toString());
+        }
         o.insert(QStringLiteral("enabled"), it.enabled);
         arr.append(o);
     }
@@ -7034,6 +7041,18 @@ QList<RustRegistryEntry> parseHorizonRegistryJson(const QByteArray& jsonBytes)
             }
         }
         e.authors = authors.join(QStringLiteral(", "));
+
+        QString iconRaw = po.value(QStringLiteral("icon")).toString().trimmed();
+        if (iconRaw.isEmpty()) {
+            iconRaw = po.value(QStringLiteral("icon_url")).toString().trimmed();
+        }
+        if (!iconRaw.isEmpty()) {
+            static const QUrl kHorizonRegistryBase(QStringLiteral("https://horizon-rust.github.io/horizon-mods/"));
+            e.iconUrl = iconRaw.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)
+                                || iconRaw.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+                            ? QUrl(iconRaw)
+                            : kHorizonRegistryBase.resolved(QUrl(iconRaw));
+        }
 
         if (revokedProjectReasons.contains(id)) {
             e.revoked = true;
@@ -7816,6 +7835,267 @@ class RustIncompatibleModsDialog : public QDialog {
     ActionResult m_action = Canceled;
 };
 
+QIcon makeRoundedIconFromImage(const QImage& src, int sizePx = 28)
+{
+    if (src.isNull()) {
+        return {};
+    }
+    QImage scaled = src.scaled(sizePx, sizePx, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+    if (scaled.width() != sizePx || scaled.height() != sizePx) {
+        const int sx = qMax(0, (scaled.width() - sizePx) / 2);
+        const int sy = qMax(0, (scaled.height() - sizePx) / 2);
+        scaled = scaled.copy(sx, sy, sizePx, sizePx);
+    }
+    QPixmap out(sizePx, sizePx);
+    out.fill(Qt::transparent);
+    QPainter p(&out);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(0.5, 0.5, sizePx - 1.0, sizePx - 1.0), 6.0, 6.0);
+    p.setClipPath(clip);
+    p.drawImage(0, 0, scaled);
+    p.setClipping(false);
+    p.setPen(QPen(QColor(185, 255, 228, 70), 1.0));
+    p.drawRoundedRect(QRectF(0.5, 0.5, sizePx - 1.0, sizePx - 1.0), 6.0, 6.0);
+    return QIcon(out);
+}
+
+QIcon makeCategoryFallbackIcon(const QString& kind, const QString& displayName, int sizePx = 28)
+{
+    QPixmap pm(sizePx, sizePx);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    QColor cTop(34, 156, 104, 215);
+    QColor cBot(18, 92, 68, 225);
+    QColor cBorder(145, 255, 208, 130);
+    if (kind == QLatin1String("native-mod")) {
+        cTop = QColor(198, 102, 42, 220);
+        cBot = QColor(124, 54, 22, 230);
+        cBorder = QColor(255, 198, 138, 145);
+    } else if (kind == QLatin1String("shader")) {
+        cTop = QColor(36, 146, 196, 220);
+        cBot = QColor(18, 78, 126, 230);
+        cBorder = QColor(145, 230, 255, 145);
+    } else if (kind == QLatin1String("resourcepack")) {
+        cTop = QColor(118, 92, 196, 220);
+        cBot = QColor(68, 48, 128, 230);
+        cBorder = QColor(206, 185, 255, 145);
+    }
+
+    const QRectF r(0.5, 0.5, sizePx - 1.0, sizePx - 1.0);
+    QLinearGradient grad(r.topLeft(), r.bottomRight());
+    grad.setColorAt(0.0, cTop);
+    grad.setColorAt(1.0, cBot);
+    p.setBrush(grad);
+    p.setPen(QPen(cBorder, 1.0));
+    p.drawRoundedRect(r, 6.5, 6.5);
+
+    QString glyph = QStringLiteral("M");
+    const QString trimmed = displayName.trimmed();
+    if (!trimmed.isEmpty()) {
+        glyph = trimmed.left(1).toUpper();
+    } else if (kind == QLatin1String("shader")) {
+        glyph = QStringLiteral("S");
+    } else if (kind == QLatin1String("resourcepack")) {
+        glyph = QStringLiteral("R");
+    }
+
+    QFont f = p.font();
+    f.setBold(true);
+    f.setPixelSize(13);
+    p.setFont(f);
+    p.setPen(QColor(242, 255, 248));
+    p.drawText(r, Qt::AlignCenter, glyph);
+    return QIcon(pm);
+}
+
+QString extractArchiveEmbeddedIconToCache(const QString& archivePath, const QString& cachePngPath)
+{
+    if (archivePath.isEmpty() || !QFileInfo::exists(archivePath)) {
+        return {};
+    }
+    if (QFileInfo::exists(cachePngPath)) {
+        return cachePngPath;
+    }
+
+    const QFileInfo afi(archivePath);
+    if (afi.isDir()) {
+        for (const QString& rel : { QStringLiteral("pack.png"), QStringLiteral("icon.png"), QStringLiteral("logo.png") }) {
+            const QString cand = QDir(archivePath).filePath(rel);
+            if (QFileInfo::exists(cand)) {
+                QImage img(cand);
+                if (!img.isNull()) {
+                    QDir().mkpath(QFileInfo(cachePngPath).absolutePath());
+                    img.scaled(48, 48, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation).save(cachePngPath, "PNG");
+                    return cachePngPath;
+                }
+            }
+        }
+        return {};
+    }
+
+    const QString tmpDir = QDir(QDir::tempPath())
+                               .filePath(QStringLiteral("aura_icon_%1_%2")
+                                             .arg(QCoreApplication::applicationPid())
+                                             .arg(QDateTime::currentMSecsSinceEpoch()));
+    QDir().mkpath(tmpDir);
+    QString foundPath;
+    for (const QString& entryName : { QStringLiteral("pack.png"), QStringLiteral("icon.png"), QStringLiteral("logo.png") }) {
+        if (MMCZip::extractFile(archivePath, entryName, tmpDir)) {
+            const QString extPath = QDir(tmpDir).filePath(entryName);
+            QImage img(extPath);
+            if (!img.isNull()) {
+                QDir().mkpath(QFileInfo(cachePngPath).absolutePath());
+                img.scaled(48, 48, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation).save(cachePngPath, "PNG");
+                foundPath = cachePngPath;
+                break;
+            }
+        }
+    }
+    QDir(tmpDir).removeRecursively();
+    return foundPath;
+}
+
+// Compact, minimalist clickable Liquid Glass card button for the top Rust Edition Tools & Updates strip.
+class RustActionCard : public QPushButton {
+   public:
+    RustActionCard(const QIcon& icon,
+                   const QString& title,
+                   const QString& description,
+                   const QString& initialBadge,
+                   bool emeraldPrimary,
+                   QWidget* parent = nullptr)
+        : QPushButton(parent)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setMinimumHeight(68);
+        setMaximumHeight(74);
+
+        if (emeraldPrimary) {
+            setStyleSheet(QStringLiteral(R"(
+                QPushButton {
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba(22, 92, 66, 198),
+                        stop:1 rgba(13, 52, 42, 206));
+                    border: 1.2px solid rgba(94, 240, 174, 155);
+                    border-radius: 12px;
+                    padding: 0px;
+                    text-align: left;
+                }
+                QPushButton:hover {
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba(30, 118, 84, 222),
+                        stop:1 rgba(16, 68, 54, 224));
+                    border: 1.2px solid rgba(150, 255, 208, 215);
+                }
+                QPushButton:pressed {
+                    background-color: rgba(26, 134, 88, 225);
+                }
+                QPushButton:disabled {
+                    background-color: rgba(16, 38, 34, 125);
+                    border: 1px solid rgba(130, 220, 185, 55);
+                }
+            )"));
+        } else {
+            setStyleSheet(QStringLiteral(R"(
+                QPushButton {
+                    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                        stop:0 rgba(20, 36, 48, 172),
+                        stop:1 rgba(11, 22, 32, 186));
+                    border: 1px solid rgba(185, 255, 228, 66);
+                    border-radius: 12px;
+                    padding: 0px;
+                    text-align: left;
+                }
+                QPushButton:hover {
+                    background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                        stop:0 rgba(28, 50, 66, 198),
+                        stop:1 rgba(15, 30, 42, 206));
+                    border: 1px solid rgba(145, 252, 204, 145);
+                }
+                QPushButton:pressed {
+                    background-color: rgba(34, 152, 102, 115);
+                    border: 1px solid rgba(130, 252, 196, 185);
+                }
+                QPushButton:disabled {
+                    background-color: rgba(12, 22, 30, 115);
+                    border: 1px solid rgba(165, 230, 205, 34);
+                }
+            )"));
+        }
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(13, 9, 13, 9);
+        root->setSpacing(4);
+
+        auto* topRow = new QHBoxLayout();
+        topRow->setContentsMargins(0, 0, 0, 0);
+        topRow->setSpacing(7);
+
+        auto* iconLbl = new QLabel(this);
+        iconLbl->setPixmap(icon.pixmap(18, 18));
+        iconLbl->setFixedSize(18, 18);
+        iconLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        iconLbl->setStyleSheet(QStringLiteral("background: transparent; border: none;"));
+        topRow->addWidget(iconLbl);
+
+        m_titleLbl = new QLabel(title, this);
+        QFont tf = m_titleLbl->font();
+        tf.setBold(true);
+        tf.setPointSize(tf.pointSize() + 1);
+        m_titleLbl->setFont(tf);
+        m_titleLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_titleLbl->setStyleSheet(QStringLiteral("background: transparent; border: none; color: #f2fff8;"));
+        topRow->addWidget(m_titleLbl);
+
+        topRow->addStretch(1);
+
+        m_badgeLbl = new QLabel(initialBadge, this);
+        m_badgeLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_badgeLbl->setVisible(!initialBadge.isEmpty());
+        setBadge(initialBadge, emeraldPrimary);
+        topRow->addWidget(m_badgeLbl);
+
+        root->addLayout(topRow);
+
+        m_descLbl = new QLabel(description, this);
+        m_descLbl->setWordWrap(true);
+        QFont df = m_descLbl->font();
+        df.setPointSize(qMax(8, df.pointSize() - 1));
+        m_descLbl->setFont(df);
+        m_descLbl->setAttribute(Qt::WA_TransparentForMouseEvents);
+        m_descLbl->setStyleSheet(QStringLiteral("background: transparent; border: none; color: rgba(210, 238, 226, 188);"));
+        root->addWidget(m_descLbl);
+    }
+
+    void setBadge(const QString& text, bool highlightOk = true)
+    {
+        if (!m_badgeLbl) {
+            return;
+        }
+        m_badgeLbl->setText(text);
+        m_badgeLbl->setVisible(!text.isEmpty());
+        if (highlightOk) {
+            m_badgeLbl->setStyleSheet(QStringLiteral(
+                "background-color: rgba(34, 178, 108, 66); border: 1px solid rgba(125, 252, 192, 118); "
+                "border-radius: 7px; padding: 1px 7px; color: #b8ffe0; font-size: 11px; font-weight: 600;"));
+        } else {
+            m_badgeLbl->setStyleSheet(QStringLiteral(
+                "background-color: rgba(235, 168, 48, 52); border: 1px solid rgba(255, 212, 118, 125); "
+                "border-radius: 7px; padding: 1px 7px; color: #ffe8a8; font-size: 11px; font-weight: 600;"));
+        }
+    }
+
+
+   private:
+    QLabel* m_titleLbl = nullptr;
+    QLabel* m_badgeLbl = nullptr;
+    QLabel* m_descLbl = nullptr;
+};
+
 class RustContentManagerDialog : public QDialog {
    public:
     RustContentManagerDialog(QWidget* parent, ElyhorizonManager* mgr, BaseInstance* inst, int initialTab = 0)
@@ -7833,14 +8113,19 @@ class RustContentManagerDialog : public QDialog {
             m_instRoot = QDir(auraInstancesBaseDir()).filePath(m_instName);
         }
         m_gameDir = QDir(m_instRoot).filePath(QStringLiteral(".minecraft"));
+        m_iconCacheDir = QDir(m_gameDir).filePath(QStringLiteral(".aura-icon-cache"));
         QDir().mkpath(m_gameDir);
+        QDir().mkpath(m_iconCacheDir);
 
         setWindowTitle(QObject::tr("%1 — Rust Mods, Shaders, Resource Packs & Updates").arg(m_instName));
-        resize(960, 640);
+        resize(980, 680);
 
         auto* root = new QVBoxLayout(this);
-        root->setContentsMargins(14, 12, 14, 12);
-        root->setSpacing(10);
+        root->setContentsMargins(14, 10, 14, 12);
+        root->setSpacing(9);
+
+        // Compact minimalist top bar: 3 unified action cards (Update All Rust Edition | Download & Install Toolchain | Re-Scan)
+        buildTopToolsStrip(root);
 
         m_tabs = new QTabWidget(this);
         root->addWidget(m_tabs, 1);
@@ -7908,7 +8193,7 @@ class RustContentManagerDialog : public QDialog {
         QPointer<RustContentManagerDialog> self(this);
         QTimer::singleShot(50, this, [self]() {
             if (self) {
-                self->fetchHorizonRegistry(true);
+                self->fetchHorizonRegistry(true, nullptr);
             }
         });
     }
@@ -7955,6 +8240,157 @@ class RustContentManagerDialog : public QDialog {
         return nam;
     }
 
+    // ------------------------------------------------------------------------
+    // Minimalist Top Strip: Update All (RUST EDITION) | Download & Install Toolchain | Re-Scan
+    // ------------------------------------------------------------------------
+    void buildTopToolsStrip(QVBoxLayout* root)
+    {
+        auto* stripHeader = new QLabel(QObject::tr("Rust Edition Tools & Updates"), this);
+        QFont hf = stripHeader->font();
+        hf.setBold(true);
+        stripHeader->setFont(hf);
+        stripHeader->setStyleSheet(QStringLiteral("color: #9beec9; background: transparent; padding-left: 2px;"));
+        root->addWidget(stripHeader);
+
+        auto* cardRow = new QHBoxLayout();
+        cardRow->setContentsMargins(0, 0, 0, 0);
+        cardRow->setSpacing(9);
+
+        m_cardUpdateAll = new RustActionCard(
+            QIcon::fromTheme(QStringLiteral("checkupdate")),
+            QObject::tr("Update All (RUST EDITION)"),
+            QObject::tr("Checks and updates Rust, Elyhorizon, and latest Nightly (if available)"),
+            QObject::tr("Ready"),
+            true,
+            this);
+
+        m_cardToolchain = new RustActionCard(
+            QIcon::fromTheme(QStringLiteral("settings")),
+            QObject::tr("Download & Install Toolchain"),
+            QObject::tr("Checks, downloads, and installs LLVM Linker, Rust Compiler, and Cargo Horizon"),
+            QObject::tr("Checking..."),
+            false,
+            this);
+
+        m_cardRescan = new RustActionCard(
+            QIcon::fromTheme(QStringLiteral("refresh")),
+            QObject::tr("Re-Scan"),
+            QObject::tr("Rescan for errors, updates etc."),
+            QString(),
+            false,
+            this);
+
+        cardRow->addWidget(m_cardUpdateAll, 4);
+        cardRow->addWidget(m_cardToolchain, 4);
+        cardRow->addWidget(m_cardRescan, 2);
+        root->addLayout(cardRow);
+
+        connect(m_cardUpdateAll, &QPushButton::clicked, this, [this]() { runUpdateAllRustEdition(); });
+        connect(m_cardToolchain, &QPushButton::clicked, this, [this]() { runUnifiedToolchainPipeline(false); });
+        connect(m_cardRescan, &QPushButton::clicked, this, [this]() { runFullRescanAndAutoUpdate(); });
+    }
+
+    // ------------------------------------------------------------------------
+    // Icon Resolution & Async Parallel Caching (for Mods, Shaders & Resource Packs)
+    // ------------------------------------------------------------------------
+    QString iconCacheKeyFor(const QString& kind, const QString& id, const QString& filename) const
+    {
+        const QString base = !id.isEmpty() ? id.toLower() : filename.toLower();
+        return sanitizeInstanceFolderName(kind + QLatin1Char('_') + base);
+    }
+
+    QIcon resolveContentIcon(const QString& kind,
+                             const QString& id,
+                             const QString& name,
+                             const QString& filename,
+                             const QUrl& remoteIconUrl,
+                             const QString& localArchivePath)
+    {
+        const QString cacheKey = iconCacheKeyFor(kind, id, filename);
+        auto memIt = m_iconMemCache.constFind(cacheKey);
+        if (memIt != m_iconMemCache.cend()) {
+            return memIt.value();
+        }
+
+        const QString diskPng = QDir(m_iconCacheDir).filePath(cacheKey + QStringLiteral(".png"));
+        if (QFileInfo::exists(diskPng)) {
+            QImage img(diskPng);
+            if (!img.isNull()) {
+                const QIcon ic = makeRoundedIconFromImage(img, 28);
+                m_iconMemCache.insert(cacheKey, ic);
+                return ic;
+            }
+        }
+
+        if (!localArchivePath.isEmpty() && !m_localIconTried.contains(cacheKey)) {
+            m_localIconTried.insert(cacheKey);
+            const QString extracted = extractArchiveEmbeddedIconToCache(localArchivePath, diskPng);
+            if (!extracted.isEmpty()) {
+                QImage img(extracted);
+                if (!img.isNull()) {
+                    const QIcon ic = makeRoundedIconFromImage(img, 28);
+                    m_iconMemCache.insert(cacheKey, ic);
+                    return ic;
+                }
+            }
+        }
+
+        if (remoteIconUrl.isValid() && !m_iconFetchInFlight.contains(cacheKey)) {
+            m_iconFetchInFlight.insert(cacheKey);
+            QNetworkRequest req(remoteIconUrl);
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+            req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
+            req.setTransferTimeout(15000);
+
+            QNetworkReply* rep = nextPoolNam()->get(req);
+            m_activeReplies.append(rep);
+            connect(rep, &QNetworkReply::finished, this, [this, rep, cacheKey, diskPng]() {
+                m_activeReplies.removeAll(rep);
+                const QByteArray data = (rep->error() == QNetworkReply::NoError) ? rep->readAll() : QByteArray();
+                rep->deleteLater();
+                if (data.isEmpty()) {
+                    return;
+                }
+                QImage img;
+                if (img.loadFromData(data) && !img.isNull()) {
+                    QDir().mkpath(m_iconCacheDir);
+                    img.scaled(48, 48, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation).save(diskPng, "PNG");
+                    const QIcon ic = makeRoundedIconFromImage(img, 28);
+                    m_iconMemCache.insert(cacheKey, ic);
+                    applyResolvedIconToAllTables(cacheKey, ic);
+                }
+            });
+        }
+
+        return makeCategoryFallbackIcon(kind, name, 28);
+    }
+
+    void applyResolvedIconToAllTables(const QString& cacheKey, const QIcon& icon)
+    {
+        auto patchTable = [&](QTableWidget* tbl) {
+            if (!tbl) {
+                return;
+            }
+            for (int r = 0; r < tbl->rowCount(); ++r) {
+                if (QTableWidgetItem* icCell = tbl->item(r, 1)) {
+                    if (icCell->data(Qt::UserRole).toString() == cacheKey) {
+                        icCell->setIcon(icon);
+                    }
+                }
+            }
+        };
+        m_populatingTables = true;
+        patchTable(m_modsTable);
+        patchTable(m_shadersTable);
+        patchTable(m_packsTable);
+        patchTable(m_browseTable);
+        m_populatingTables = false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Installed Content Tabs (Mods .hmod, Shaders, Resource Packs) with Icons
+    // ------------------------------------------------------------------------
     void buildInstalledTab(const QString& tabKind,
                            const QString& title,
                            const QString& hintText,
@@ -7967,48 +8403,44 @@ class RustContentManagerDialog : public QDialog {
         layout->setSpacing(8);
 
         auto* topRow = new QHBoxLayout();
-        topRow->setSpacing(6);
-        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("new")), QObject::tr("Browse More"), page);
+        topRow->setSpacing(7);
+        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("new")), QObject::tr("Download More"), page);
         auto* btnCheck = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Check Updates"), page);
         auto* btnUpdateAll =
             new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")), QObject::tr("Update All"), page);
-        btnUpdateAll->setEnabled(false);
-        auto* btnAddLocal = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Local"), page);
-        auto* btnRemove = new QPushButton(QObject::tr("Remove"), page);
-        auto* btnFolder = new QPushButton(QObject::tr("Folder"), page);
+        btnUpdateAll->setVisible(false);
+        auto* btnAddLocal = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Local File..."), page);
+        auto* btnRemove = new QPushButton(QObject::tr("Remove Selected"), page);
+        auto* btnFolder = new QPushButton(QObject::tr("Open Folder"), page);
 
         topRow->addWidget(btnBrowse);
         topRow->addWidget(btnCheck);
         topRow->addWidget(btnUpdateAll);
-        if (tabKind == QLatin1String("mod")) {
-            auto* btnCompat = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Compat / Build"), page);
-            topRow->addWidget(btnCompat);
-            connect(btnCompat, &QPushButton::clicked, this, [this]() {
-                m_tabs->setCurrentIndex(4);
-                runCompatibilityAuditInteractive();
-            });
-        }
         topRow->addWidget(btnAddLocal);
         topRow->addWidget(btnRemove);
         topRow->addStretch(1);
         topRow->addWidget(btnFolder);
         layout->addLayout(topRow);
 
-        auto* table = new QTableWidget(0, 6, page);
-        table->setHorizontalHeaderLabels({ QObject::tr("On"), QObject::tr("Name"), QObject::tr("Type"), QObject::tr("Version"),
-                                           QObject::tr("Update Status"), QObject::tr("File") });
+        auto* table = new QTableWidget(0, 7, page);
+        table->setHorizontalHeaderLabels({ QObject::tr("On"), QObject::tr("Icon"), QObject::tr("Name"), QObject::tr("Type"),
+                                           QObject::tr("Version"), QObject::tr("Update Status"), QObject::tr("File") });
         table->setSelectionBehavior(QAbstractItemView::SelectRows);
         table->setSelectionMode(QAbstractItemView::ExtendedSelection);
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setIconSize(QSize(26, 26));
         table->verticalHeader()->setVisible(false);
+        table->verticalHeader()->setDefaultSectionSize(36);
         table->horizontalHeader()->setStretchLastSection(true);
         table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
-        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+        table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
         table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
-        table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Interactive);
-        table->setColumnWidth(1, 210);
-        table->setColumnWidth(4, 175);
+        table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Interactive);
+        table->setColumnWidth(1, 44);
+        table->setColumnWidth(2, 220);
+        table->setColumnWidth(5, 145);
         layout->addWidget(table, 1);
 
         auto* hintLbl = new QLabel(hintText, page);
@@ -8027,7 +8459,7 @@ class RustContentManagerDialog : public QDialog {
             }
             m_tabs->setCurrentIndex(3);
         });
-        connect(btnCheck, &QPushButton::clicked, this, [this]() { checkAllInstalledUpdates(); });
+        connect(btnCheck, &QPushButton::clicked, this, [this]() { checkAllInstalledUpdates(false, nullptr); });
         connect(btnUpdateAll, &QPushButton::clicked, this, [this, tabKind]() { updateInstalledCategory(tabKind); });
         connect(btnAddLocal, &QPushButton::clicked, this, [this, tabKind]() { addLocalContentFile(tabKind); });
         connect(btnRemove, &QPushButton::clicked, this, [this, table]() { removeSelectedFromTable(table); });
@@ -8041,7 +8473,7 @@ class RustContentManagerDialog : public QDialog {
                 return;
             }
             const int row = cell->row();
-            QTableWidgetItem* nameCell = table->item(row, 1);
+            QTableWidgetItem* nameCell = table->item(row, 2);
             if (!nameCell) {
                 return;
             }
@@ -8053,6 +8485,9 @@ class RustContentManagerDialog : public QDialog {
         m_tabs->addTab(page, title);
     }
 
+    // ------------------------------------------------------------------------
+    // Browse & Install Tab (with Mod/Shader/Pack Icons right after Checkmark)
+    // ------------------------------------------------------------------------
     void buildBrowseTab()
     {
         auto* page = new QWidget(m_tabs);
@@ -8085,20 +8520,25 @@ class RustContentManagerDialog : public QDialog {
         filterRow->addWidget(searchBtn);
         layout->addLayout(filterRow);
 
-        m_browseTable = new QTableWidget(0, 6, page);
-        m_browseTable->setHorizontalHeaderLabels({ QObject::tr("Pick"), QObject::tr("Name"), QObject::tr("Category"),
-                                                   QObject::tr("Version"), QObject::tr("Size"), QObject::tr("Description") });
+        m_browseTable = new QTableWidget(0, 7, page);
+        m_browseTable->setHorizontalHeaderLabels({ QObject::tr("Pick"), QObject::tr("Icon"), QObject::tr("Name"),
+                                                   QObject::tr("Category"), QObject::tr("Version"), QObject::tr("Size"),
+                                                   QObject::tr("Description") });
         m_browseTable->setSelectionBehavior(QAbstractItemView::SelectRows);
         m_browseTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
         m_browseTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        m_browseTable->setIconSize(QSize(26, 26));
         m_browseTable->verticalHeader()->setVisible(false);
+        m_browseTable->verticalHeader()->setDefaultSectionSize(36);
         m_browseTable->horizontalHeader()->setStretchLastSection(true);
         m_browseTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-        m_browseTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Interactive);
-        m_browseTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Interactive);
         m_browseTable->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
         m_browseTable->horizontalHeader()->setSectionResizeMode(4, QHeaderView::ResizeToContents);
-        m_browseTable->setColumnWidth(1, 200);
+        m_browseTable->horizontalHeader()->setSectionResizeMode(5, QHeaderView::ResizeToContents);
+        m_browseTable->setColumnWidth(1, 44);
+        m_browseTable->setColumnWidth(2, 210);
         layout->addWidget(m_browseTable, 1);
 
         auto* actRow = new QHBoxLayout();
@@ -8136,6 +8576,9 @@ class RustContentManagerDialog : public QDialog {
         m_tabs->addTab(page, QObject::tr("Browse && Install"));
     }
 
+    // ------------------------------------------------------------------------
+    // Minimalist Mod Builder & Compiler Tab (Toolchain installs handled by top card!)
+    // ------------------------------------------------------------------------
     void buildModBuilderTab()
     {
         auto* page = new QWidget(m_tabs);
@@ -8143,14 +8586,13 @@ class RustContentManagerDialog : public QDialog {
         layout->setContentsMargins(8, 8, 8, 8);
         layout->setSpacing(9);
 
-        // 1. Compiler & Toolchain Download Card
-        auto* tcBox = new QGroupBox(QObject::tr("Rust Mod Compiler & Linker Toolchain (Required for Native & Wasm Mods)"), page);
+        auto* tcBox = new QGroupBox(QObject::tr("Detected Toolchain & Native Mod Build Status"), page);
         auto* tcLayout = new QVBoxLayout(tcBox);
-        tcLayout->setSpacing(6);
+        tcLayout->setSpacing(5);
 
         m_rustCompilerLbl = new QLabel(QObject::tr("Rust Compiler (rustc / cargo): checking..."), tcBox);
         m_linkerLbl = new QLabel(QObject::tr("C/C++ Native Linker (LLVM-MinGW / GCC / MSVC): checking..."), tcBox);
-        m_horizonModCliLbl = new QLabel(QObject::tr("Horizon Mod Tool (cargo-horizon-mod): checking..."), tcBox);
+        m_horizonModCliLbl = new QLabel(QObject::tr("Cargo Horizon (cargo-horizon-mod): checking..."), tcBox);
         m_nativeBuildStatusLbl = new QLabel(QObject::tr("Compiled Native Mod Build: checking..."), tcBox);
         m_nativeBuildStatusLbl->setWordWrap(true);
 
@@ -8158,32 +8600,14 @@ class RustContentManagerDialog : public QDialog {
         tcLayout->addWidget(m_linkerLbl);
         tcLayout->addWidget(m_horizonModCliLbl);
         tcLayout->addWidget(m_nativeBuildStatusLbl);
-
-        auto* tcBtnRow = new QHBoxLayout();
-        tcBtnRow->setSpacing(6);
-        auto* btnDlRust = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
-                                          QObject::tr("Download Rust Compiler (6x Parallel)"), tcBox);
-        auto* btnDlMingw = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
-                                           QObject::tr("Download LLVM-MinGW Linker (6x Parallel)"), tcBox);
-        auto* btnInstHmodCli =
-            new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Install cargo-horizon-mod"), tcBox);
-        auto* btnRefreshTc = new QPushButton(QObject::tr("Re-Scan"), tcBox);
-
-        tcBtnRow->addWidget(btnDlRust);
-        tcBtnRow->addWidget(btnDlMingw);
-        tcBtnRow->addWidget(btnInstHmodCli);
-        tcBtnRow->addWidget(btnRefreshTc);
-        tcBtnRow->addStretch(1);
-        tcLayout->addLayout(tcBtnRow);
         layout->addWidget(tcBox);
 
-        // 2. Mod Building & Incompatibility Guard Actions Card
         auto* buildBox = new QGroupBox(QObject::tr("Rust Mod Builder & Incompatibility Protection"), page);
         auto* buildLayout = new QVBoxLayout(buildBox);
         buildLayout->setSpacing(6);
 
         auto* buildBtnRow = new QHBoxLayout();
-        buildBtnRow->setSpacing(6);
+        buildBtnRow->setSpacing(7);
         m_buildNativeBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")),
                                            QObject::tr("Build Enabled Native Mods"), buildBox);
         m_buildNativeBtn->setDefault(true);
@@ -8201,23 +8625,18 @@ class RustContentManagerDialog : public QDialog {
         buildLayout->addLayout(buildBtnRow);
 
         auto* noteLbl = new QLabel(
-            QObject::tr("Aura automatically checks horizon-mod.toml pins, dependencies, legacy .hnmod / Java .jar files, and live compiler errors. If any mod is incompatible, you get a one-click warning dialog to turn it off safely."),
+            QObject::tr("Use 'Download & Install Toolchain' above to auto-install Rust, LLVM Linker & Cargo Horizon, or 'Re-Scan' to check errors and auto-update everything."),
             buildBox);
         noteLbl->setWordWrap(true);
         buildLayout->addWidget(noteLbl);
         layout->addWidget(buildBox);
 
-        // 3. Live Compiler & Mod Build Log
         m_builderLog = new QPlainTextEdit(page);
         m_builderLog->setReadOnly(true);
         m_builderLog->setMaximumBlockCount(600);
-        m_builderLog->setPlaceholderText(QObject::tr("Rust compiler downloads, compatibility scans & native mod build output will appear here..."));
+        m_builderLog->setPlaceholderText(QObject::tr("Toolchain installs, compatibility checks & native mod build logs will appear here..."));
         layout->addWidget(m_builderLog, 1);
 
-        connect(btnDlRust, &QPushButton::clicked, this, [this]() { downloadAndInstallRustCompiler(); });
-        connect(btnDlMingw, &QPushButton::clicked, this, [this]() { downloadAndInstallLlvmMingw(); });
-        connect(btnInstHmodCli, &QPushButton::clicked, this, [this]() { installCargoHorizonModTool(); });
-        connect(btnRefreshTc, &QPushButton::clicked, this, [this]() { refreshToolchainStatus(); });
         connect(m_buildNativeBtn, &QPushButton::clicked, this, [this]() { startNativeModsBuildPipeline(false); });
         connect(btnCompatAudit, &QPushButton::clicked, this, [this]() { runCompatibilityAuditInteractive(); });
         connect(btnBuildLocal, &QPushButton::clicked, this, [this]() { buildLocalRustModProjectInteractive(); });
@@ -8232,11 +8651,720 @@ class RustContentManagerDialog : public QDialog {
         m_tabs->addTab(page, QObject::tr("Mod Builder && Compiler"));
     }
 
+    // ------------------------------------------------------------------------
+    // Minimalist Rust Version & Updates Tab (Unified Update All is in top card!)
+    // ------------------------------------------------------------------------
+    void buildVersionTab()
+    {
+        auto* page = new QWidget(m_tabs);
+        auto* layout = new QVBoxLayout(page);
+        layout->setContentsMargins(8, 8, 8, 8);
+        layout->setSpacing(9);
+
+        auto* engineBox = new QGroupBox(QObject::tr("Minecraft Rust Edition Engine Status & Parallel Speed"), page);
+        auto* engineLayout = new QVBoxLayout(engineBox);
+        engineLayout->setSpacing(6);
+
+        m_elyVersionLbl = new QLabel(QObject::tr("Elyhorizon Launcher: checking..."), engineBox);
+        m_horizonInstalledLbl = new QLabel(QObject::tr("Installed Horizon Game Versions: checking..."), engineBox);
+        m_horizonInstalledLbl->setWordWrap(true);
+        m_preparedDirLbl = new QLabel(QObject::tr("Prepared 26.3 Resources: checking..."), engineBox);
+        m_preparedDirLbl->setWordWrap(true);
+
+        engineLayout->addWidget(m_elyVersionLbl);
+        engineLayout->addWidget(m_horizonInstalledLbl);
+        engineLayout->addWidget(m_preparedDirLbl);
+
+        auto* ctrlRow = new QHBoxLayout();
+        ctrlRow->setSpacing(8);
+        auto* btnRePrep = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")),
+                                          QObject::tr("Prepare 26.3 Resources"), engineBox);
+        ctrlRow->addWidget(btnRePrep);
+        ctrlRow->addSpacing(12);
+        ctrlRow->addWidget(new QLabel(QObject::tr("Parallel Downloads:"), engineBox));
+        m_speedCombo = new QComboBox(engineBox);
+        m_speedCombo->addItem(QObject::tr("12 Parallel (Balanced)"), 12);
+        m_speedCombo->addItem(QObject::tr("16 Parallel (Fast — Recommended)"), 16);
+        m_speedCombo->addItem(QObject::tr("24 Parallel (Turbo)"), 24);
+        const int curDl = configuredParallelDownloads();
+        const int sIdx = m_speedCombo->findData(curDl);
+        m_speedCombo->setCurrentIndex(sIdx >= 0 ? sIdx : 1);
+        ctrlRow->addWidget(m_speedCombo);
+        ctrlRow->addStretch(1);
+        engineLayout->addLayout(ctrlRow);
+
+        layout->addWidget(engineBox);
+
+        m_versionLog = new QPlainTextEdit(page);
+        m_versionLog->setReadOnly(true);
+        m_versionLog->setMaximumBlockCount(400);
+        m_versionLog->setPlaceholderText(QObject::tr("Rust Edition, Elyhorizon & Nightly update logs will appear here..."));
+        layout->addWidget(m_versionLog, 1);
+
+        connect(btnRePrep, &QPushButton::clicked, this, [this]() {
+            if (!m_mgr) {
+                return;
+            }
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            m_mgr->prepareAssetsInteractive(target);
+        });
+        connect(m_speedCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
+            const int val = m_speedCombo->currentData().toInt();
+            if (val >= 8) {
+                APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), val);
+                m_statusLabel->setText(QObject::tr("Parallel download speed updated to %1 connections.").arg(val));
+            }
+        });
+
+        m_tabs->addTab(page, QObject::tr("Rust Version && Updates"));
+    }
+
     void logBuilder(const QString& line)
     {
         if (m_builderLog && !line.trimmed().isEmpty()) {
             m_builderLog->appendPlainText(line.trimmed());
         }
+    }
+
+    void logVersion(const QString& line)
+    {
+        if (m_versionLog && !line.trimmed().isEmpty()) {
+            m_versionLog->appendPlainText(line.trimmed());
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // CARD 1 ACTION: Update All (RUST EDITION)
+    // Checks & updates Elyhorizon (6x parallel) -> Horizon Latest -> Horizon Nightly (if available)
+    // ------------------------------------------------------------------------
+    void runUpdateAllRustEdition()
+    {
+        if (!m_mgr || m_updateAllInFlight) {
+            m_statusLabel->setText(QObject::tr("A Rust Edition update is already running..."));
+            return;
+        }
+        if (m_mgr->hasAnyRunning()) {
+            QMessageBox::warning(this, QObject::tr("Rust Edition Running"),
+                                 QObject::tr("Please close Minecraft Rust Edition before updating."));
+            return;
+        }
+        const QString exe = m_mgr->findLauncherExe();
+        if (exe.isEmpty()) {
+            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
+            m_mgr->prepareAssetsInteractive(target);
+            return;
+        }
+
+        m_updateAllInFlight = true;
+        m_cardUpdateAll->setEnabled(false);
+        m_cardUpdateAll->setBadge(QObject::tr("Checking..."), false);
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+        m_statusLabel->setText(QObject::tr("Checking Elyhorizon, Rust Edition & latest Nightly for updates..."));
+        logVersion(QObject::tr("=== Update All (RUST EDITION) started ==="));
+
+        QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setRawHeader("Accept", "application/vnd.github+json");
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+
+        QNetworkReply* reply = nextPoolNam()->get(req);
+        m_activeReplies.append(reply);
+
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            m_activeReplies.removeAll(reply);
+            const QByteArray payload = reply->readAll();
+            const QNetworkReply::NetworkError netErr = reply->error();
+            const QString errStr = reply->errorString();
+            reply->deleteLater();
+
+            auto continueToHorizonChannels = [this]() {
+                m_cardUpdateAll->setBadge(QObject::tr("Updating Rust..."), false);
+                runHorizonVersionInstall(QStringLiteral("latest"), [this](bool okLatest) {
+                    logVersion(okLatest ? QObject::tr("Horizon latest check/update finished.")
+                                        : QObject::tr("Horizon latest returned non-zero (checking nightly next)..."));
+                    runHorizonVersionInstall(QStringLiteral("nightly"), [this, okLatest](bool okNightly) {
+                        m_updateAllInFlight = false;
+                        m_cardUpdateAll->setEnabled(true);
+                        m_progressBar->setRange(0, 100);
+                        m_progressBar->setValue((okLatest || okNightly) ? 100 : 0);
+                        m_cardUpdateAll->setBadge((okLatest || okNightly) ? QObject::tr("Up to date") : QObject::tr("Check log"),
+                                                  (okLatest || okNightly));
+                        m_statusLabel->setText(
+                            (okLatest || okNightly)
+                                ? QObject::tr("Rust Edition, Elyhorizon & latest Nightly are up to date!")
+                                : QObject::tr("Rust Edition update finished with warnings — see Rust Version & Updates log."));
+                        refreshVersionStatus();
+                    });
+                });
+            };
+
+            if (netErr != QNetworkReply::NoError) {
+                logVersion(QObject::tr("Could not reach kkerneldev/Elyhorizon (%1) — continuing with Horizon engine check...").arg(errStr));
+                continueToHorizonChannels();
+                return;
+            }
+
+            QString remoteTag;
+            QString downloadUrl;
+            qint64 assetSize = 0;
+            const QJsonDocument doc = QJsonDocument::fromJson(payload);
+            for (const QJsonValue& val : doc.array()) {
+                const QJsonObject rel = val.toObject();
+                if (rel.value(QStringLiteral("draft")).toBool()) {
+                    continue;
+                }
+                for (const QJsonValue& aVal : rel.value(QStringLiteral("assets")).toArray()) {
+                    const QJsonObject asset = aVal.toObject();
+                    const QString lower = asset.value(QStringLiteral("name")).toString().toLower();
+                    if (lower.endsWith(QLatin1String("windows-x64.zip")) && !lower.contains(QLatin1String("setup"))) {
+                        remoteTag = rel.value(QStringLiteral("tag_name")).toString().trimmed();
+                        downloadUrl = asset.value(QStringLiteral("browser_download_url")).toString().trimmed();
+                        assetSize = static_cast<qint64>(asset.value(QStringLiteral("size")).toDouble(0.0));
+                        break;
+                    }
+                }
+                if (!downloadUrl.isEmpty()) {
+                    break;
+                }
+            }
+
+            const QString localTag = m_mgr ? m_mgr->installedVersionTag() : QString();
+            if (remoteTag.isEmpty() || downloadUrl.isEmpty() || localTag == remoteTag) {
+                logVersion(QObject::tr("Elyhorizon is already up to date (%1).").arg(localTag.isEmpty() ? remoteTag : localTag));
+                continueToHorizonChannels();
+                return;
+            }
+
+            // Download & apply newer Elyhorizon in-place via 6x parallel stream!
+            const QString targetDir = m_mgr->preferredInstallDir();
+            QDir().mkpath(targetDir);
+            const QString zipPath = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-update-all.zip"));
+            QFile::remove(zipPath);
+
+            m_cardUpdateAll->setBadge(QObject::tr("Elyhorizon..."), false);
+            m_cancelDlBtn->show();
+            logVersion(QObject::tr("Updating Elyhorizon %1 -> %2 (6x parallel)...").arg(localTag, remoteTag));
+
+            auto* dl = new ParallelFileDownloader(
+                this, QUrl(downloadUrl), zipPath, assetSize, 6,
+                [this, remoteTag](qint64 rec, qint64 tot, double mbps) {
+                    if (tot > 0) {
+                        m_progressBar->setRange(0, 100);
+                        m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
+                        m_statusLabel->setText(QObject::tr("Updating Elyhorizon %1 (6x parallel: %2 / %3 MB @ %4 MB/s)...")
+                                                   .arg(remoteTag)
+                                                   .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                                   .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                                   .arg(mbps, 0, 'f', 1));
+                    }
+                },
+                [this, targetDir, zipPath, remoteTag, continueToHorizonChannels](bool ok, const QString& errMsg, bool canceled) {
+                    if (m_compilerDl) {
+                        m_compilerDl->deleteLater();
+                        m_compilerDl = nullptr;
+                    }
+                    m_cancelDlBtn->hide();
+                    if (canceled) {
+                        QFile::remove(zipPath);
+                        m_updateAllInFlight = false;
+                        m_cardUpdateAll->setEnabled(true);
+                        m_cardUpdateAll->setBadge(QObject::tr("Canceled"), false);
+                        m_statusLabel->setText(QObject::tr("Rust Edition update canceled."));
+                        return;
+                    }
+                    if (!ok) {
+                        QFile::remove(zipPath);
+                        logVersion(QObject::tr("Elyhorizon download failed (%1) — continuing with Horizon channels...").arg(errMsg));
+                        continueToHorizonChannels();
+                        return;
+                    }
+
+                    const QString stageDir = QDir(targetDir).filePath(QStringLiteral(".elyhorizon-stage-all"));
+                    QDir(stageDir).removeRecursively();
+                    QDir().mkpath(stageDir);
+                    const auto extracted = MMCZip::extractDir(zipPath, stageDir);
+                    QFile::remove(zipPath);
+                    if (extracted.has_value()) {
+                        QString srcL, srcC;
+                        QDirIterator it(stageDir, QDir::Files, QDirIterator::Subdirectories);
+                        while (it.hasNext()) {
+                            const QString p = it.next();
+                            const QString fn = QFileInfo(p).fileName().toLower();
+                            if (fn == QLatin1String("horizon-launcher.exe")) {
+                                srcL = p;
+                            } else if (fn == QLatin1String("horizon-client.exe")) {
+                                srcC = p;
+                            }
+                        }
+                        auto replaceFile = [](const QString& s, const QString& d) {
+                            if (QFileInfo::exists(d)) {
+                                QFile::remove(d);
+                            }
+                            return QFile::rename(s, d) || QFile::copy(s, d);
+                        };
+                        if (!srcL.isEmpty() && !srcC.isEmpty()) {
+                            const QString dstL = QDir(targetDir).filePath(QStringLiteral("horizon-launcher.exe"));
+                            const QString dstC = QDir(targetDir).filePath(QStringLiteral("horizon-client.exe"));
+                            if (replaceFile(srcL, dstL) && replaceFile(srcC, dstC)) {
+                                writeUtf8File(QDir(targetDir).filePath(QStringLiteral("version.txt")), remoteTag + QLatin1Char('\n'));
+                                logVersion(QObject::tr("Updated Elyhorizon to %1!").arg(remoteTag));
+                                if (m_mgr) {
+                                    m_mgr->notifyUpdateBadge({});
+                                }
+                            }
+                        }
+                    }
+                    QDir(stageDir).removeRecursively();
+                    continueToHorizonChannels();
+                });
+
+            m_compilerDl = dl;
+            dl->start();
+        });
+    }
+
+    // ------------------------------------------------------------------------
+    // CARD 2 ACTION: Unified Download & Install Toolchain
+    // Checks, downloads, and installs Rust Compiler, LLVM-MinGW Linker, and Cargo Horizon in one click!
+    // ------------------------------------------------------------------------
+    void runUnifiedToolchainPipeline(bool updateIfNewerAvailable, std::function<void(int updatedCount)> onDone = nullptr)
+    {
+        if (!m_mgr) {
+            if (onDone) {
+                onDone(0);
+            }
+            return;
+        }
+        if (m_toolchainPipelineInFlight || m_compilerDl || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
+            m_statusLabel->setText(QObject::tr("Toolchain check / installation is already running..."));
+            if (onDone) {
+                onDone(0);
+            }
+            return;
+        }
+
+        m_toolchainPipelineInFlight = true;
+        m_cardToolchain->setEnabled(false);
+        m_cardToolchain->setBadge(updateIfNewerAvailable ? QObject::tr("Updating...") : QObject::tr("Installing..."), false);
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+
+        auto updatedCounter = std::make_shared<int>(0);
+        auto finishAll = [this, updatedCounter, onDone]() {
+            m_toolchainPipelineInFlight = false;
+            m_cardToolchain->setEnabled(true);
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(100);
+            refreshToolchainStatus();
+            if (*updatedCounter > 0) {
+                m_statusLabel->setText(
+                    QObject::tr("Toolchain ready — installed / updated %1 component(s)!").arg(*updatedCounter));
+            } else {
+                m_statusLabel->setText(QObject::tr("All 3 Rust toolchains (Rust Compiler, LLVM Linker, Cargo Horizon) are ready!"));
+            }
+            if (onDone) {
+                onDone(*updatedCounter);
+            }
+        };
+
+        auto step3CargoHorizon = [this, updateIfNewerAvailable, updatedCounter, finishAll]() {
+            const RustToolchainStatus tc = detectRustToolchain(m_mgr->preferredInstallDir());
+            if (tc.cargoPath.isEmpty()) {
+                logBuilder(QObject::tr("Skipping cargo-horizon-mod: cargo not available."));
+                finishAll();
+                return;
+            }
+            const QString shaStampPath = QDir(tc.auraToolchainDir).filePath(QStringLiteral(".cargo-horizon-mod-sha.txt"));
+            const bool installed = !tc.cargoHorizonModPath.isEmpty();
+
+            auto doInstallHmod = [this, tc, shaStampPath, updatedCounter, finishAll](const QString& latestSha) {
+                logBuilder(QObject::tr("Installing / updating cargo-horizon-mod via cargo..."));
+                m_statusLabel->setText(QObject::tr("Installing / updating Cargo Horizon (cargo-horizon-mod)..."));
+                m_progressBar->setRange(0, 0);
+
+                auto* proc = new QProcess(this);
+                m_builderProc = proc;
+                configureSilentCliProcess(proc);
+                proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+                proc->setProcessChannelMode(QProcess::MergedChannels);
+                connect(proc, &QProcess::readyRead, this,
+                        [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+                connect(proc, &QProcess::finished, this,
+                        [this, proc, shaStampPath, latestSha, updatedCounter, finishAll](int code, QProcess::ExitStatus st) {
+                            logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+                            proc->deleteLater();
+                            if (st == QProcess::NormalExit && code == 0) {
+                                ++(*updatedCounter);
+                                if (!latestSha.isEmpty()) {
+                                    writeUtf8File(shaStampPath, latestSha + QLatin1Char('\n'));
+                                }
+                                logBuilder(QObject::tr("cargo-horizon-mod installed / updated successfully!"));
+                            } else {
+                                logBuilder(QObject::tr("cargo-horizon-mod exited with code %1.").arg(code));
+                            }
+                            finishAll();
+                        });
+                connect(proc, &QProcess::errorOccurred, this, [this, proc, finishAll](QProcess::ProcessError) {
+                    logBuilder(proc->errorString());
+                    proc->deleteLater();
+                    finishAll();
+                });
+                proc->start(tc.cargoPath,
+                            { QStringLiteral("install"), QStringLiteral("--locked"), QStringLiteral("--git"),
+                              QStringLiteral("https://github.com/horizon-rust/horizon"), QStringLiteral("cargo-horizon-mod") });
+            };
+
+            if (!installed) {
+                doInstallHmod({});
+                return;
+            }
+            if (!updateIfNewerAvailable) {
+                logBuilder(QObject::tr("Cargo Horizon (cargo-horizon-mod) already installed."));
+                finishAll();
+                return;
+            }
+
+            // Check GitHub for newer commit SHA so we ONLY recompile cargo-horizon-mod if an update actually exists!
+            QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/horizon-rust/horizon/commits/main")));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setRawHeader("Accept", "application/vnd.github+json");
+            req.setTransferTimeout(15000);
+            QNetworkReply* rep = nextPoolNam()->get(req);
+            m_activeReplies.append(rep);
+            connect(rep, &QNetworkReply::finished, this,
+                    [this, rep, shaStampPath, doInstallHmod, finishAll]() {
+                        m_activeReplies.removeAll(rep);
+                        const QByteArray bytes = (rep->error() == QNetworkReply::NoError) ? rep->readAll() : QByteArray();
+                        rep->deleteLater();
+                        const QString remoteSha = QJsonDocument::fromJson(bytes).object().value(QStringLiteral("sha")).toString().trimmed();
+                        const QString localSha = readTrimmedUtf8File(shaStampPath);
+                        if (!remoteSha.isEmpty() && !localSha.isEmpty() && remoteSha != localSha) {
+                            logBuilder(QObject::tr("New Cargo Horizon update found (%1 -> %2)!").arg(localSha.left(7), remoteSha.left(7)));
+                            doInstallHmod(remoteSha);
+                        } else {
+                            if (!remoteSha.isEmpty() && localSha.isEmpty()) {
+                                writeUtf8File(shaStampPath, remoteSha + QLatin1Char('\n'));
+                            }
+                            logBuilder(QObject::tr("Cargo Horizon is already up to date."));
+                            finishAll();
+                        }
+                    });
+        };
+
+        auto step2LlvmMingw = [this, updateIfNewerAvailable, updatedCounter, step3CargoHorizon]() {
+            const RustToolchainStatus tc = detectRustToolchain(m_mgr->preferredInstallDir());
+            const QString verStampPath = QDir(tc.auraToolchainDir).filePath(QStringLiteral("llvm-mingw/.version.txt"));
+            const QString localTag = readTrimmedUtf8File(verStampPath);
+            const bool hasLinker = !tc.linkerPath.isEmpty();
+
+            if (hasLinker && !updateIfNewerAvailable) {
+                logBuilder(QObject::tr("C/C++ Native Linker already installed (%1).").arg(QDir::toNativeSeparators(tc.linkerPath)));
+                step3CargoHorizon();
+                return;
+            }
+
+            m_statusLabel->setText(QObject::tr("Checking portable LLVM-MinGW C/C++ linker on GitHub..."));
+            QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest")));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setRawHeader("Accept", "application/vnd.github+json");
+            req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+            req.setTransferTimeout(20000);
+
+            QNetworkReply* rep = nextPoolNam()->get(req);
+            m_activeReplies.append(rep);
+            connect(rep, &QNetworkReply::finished, this,
+                    [this, rep, hasLinker, localTag, verStampPath, updatedCounter, step3CargoHorizon]() {
+                        m_activeReplies.removeAll(rep);
+                        const QByteArray data = rep->readAll();
+                        const QNetworkReply::NetworkError err = rep->error();
+                        rep->deleteLater();
+
+                        if (err != QNetworkReply::NoError) {
+                            logBuilder(QObject::tr("Could not check llvm-mingw release — continuing..."));
+                            step3CargoHorizon();
+                            return;
+                        }
+                        const QJsonObject rel = QJsonDocument::fromJson(data).object();
+                        const QString remoteTag = rel.value(QStringLiteral("tag_name")).toString().trimmed();
+                        if (hasLinker && (remoteTag.isEmpty() || localTag == remoteTag || localTag.isEmpty())) {
+                            if (!remoteTag.isEmpty() && localTag.isEmpty() && QDir(QFileInfo(verStampPath).absolutePath()).exists()) {
+                                writeUtf8File(verStampPath, remoteTag + QLatin1Char('\n'));
+                            }
+                            logBuilder(QObject::tr("C/C++ Native Linker is up to date."));
+                            step3CargoHorizon();
+                            return;
+                        }
+
+                        QString dlUrl, assetName;
+                        qint64 assetSize = 0;
+                        for (const QJsonValue& av : rel.value(QStringLiteral("assets")).toArray()) {
+                            const QJsonObject ao = av.toObject();
+                            const QString n = ao.value(QStringLiteral("name")).toString();
+                            const QString nl = n.toLower();
+                            if (nl.contains(QLatin1String("ucrt")) && nl.contains(QLatin1String("x86_64"))
+                                && nl.endsWith(QLatin1String(".zip"))) {
+                                dlUrl = ao.value(QStringLiteral("browser_download_url")).toString();
+                                assetName = n;
+                                assetSize = static_cast<qint64>(ao.value(QStringLiteral("size")).toDouble(0.0));
+                                break;
+                            }
+                        }
+                        if (dlUrl.isEmpty()) {
+                            step3CargoHorizon();
+                            return;
+                        }
+
+                        const QString tcDir = QDir(m_mgr->preferredInstallDir()).filePath(QStringLiteral("toolchain"));
+                        QDir().mkpath(tcDir);
+                        const QString zipPath = QDir(tcDir).filePath(QStringLiteral(".llvm-mingw.zip"));
+                        QFile::remove(zipPath);
+
+                        logBuilder(QObject::tr("Downloading LLVM-MinGW %1 (%2) via 6x parallel...").arg(remoteTag, formatByteSize(assetSize)));
+                        m_cancelDlBtn->show();
+                        auto* dl = new ParallelFileDownloader(
+                            this, QUrl(dlUrl), zipPath, assetSize, 6,
+                            [this, assetName](qint64 rec, qint64 tot, double mbps) {
+                                if (tot > 0) {
+                                    m_progressBar->setRange(0, 100);
+                                    m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
+                                    m_statusLabel->setText(QObject::tr("Downloading %1 (6x parallel: %2 / %3 MB @ %4 MB/s)...")
+                                                               .arg(assetName)
+                                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                                               .arg(mbps, 0, 'f', 1));
+                                }
+                            },
+                            [this, tcDir, zipPath, remoteTag, verStampPath, updatedCounter, step3CargoHorizon](
+                                bool ok, const QString&, bool canceled) {
+                                if (m_compilerDl) {
+                                    m_compilerDl->deleteLater();
+                                    m_compilerDl = nullptr;
+                                }
+                                m_cancelDlBtn->hide();
+                                if (canceled || !ok) {
+                                    QFile::remove(zipPath);
+                                    step3CargoHorizon();
+                                    return;
+                                }
+                                m_progressBar->setRange(0, 0);
+                                m_statusLabel->setText(QObject::tr("Extracting LLVM-MinGW linker..."));
+                                QCoreApplication::processEvents();
+                                const QString stage = QDir(tcDir).filePath(QStringLiteral(".mingw-stage"));
+                                const QString finalDir = QDir(tcDir).filePath(QStringLiteral("llvm-mingw"));
+                                QDir(stage).removeRecursively();
+                                QDir().mkpath(stage);
+                                const auto extracted = MMCZip::extractDir(zipPath, stage);
+                                QFile::remove(zipPath);
+                                if (extracted.has_value()) {
+                                    QString rootToMove = stage;
+                                    const QFileInfoList subDirs = QDir(stage).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+                                    if (subDirs.size() == 1 && QDir(subDirs.first().absoluteFilePath()).exists(QStringLiteral("bin"))) {
+                                        rootToMove = subDirs.first().absoluteFilePath();
+                                    }
+                                    QDir(finalDir).removeRecursively();
+                                    if (!QDir().rename(rootToMove, finalDir)) {
+                                        QDir().rename(stage, finalDir);
+                                    }
+                                    if (!remoteTag.isEmpty()) {
+                                        writeUtf8File(verStampPath, remoteTag + QLatin1Char('\n'));
+                                    }
+                                    ++(*updatedCounter);
+                                    logBuilder(QObject::tr("Installed / updated LLVM-MinGW %1!").arg(remoteTag));
+                                }
+                                QDir(stage).removeRecursively();
+                                step3CargoHorizon();
+                            });
+                        m_compilerDl = dl;
+                        dl->start();
+                    });
+        };
+
+        // Step 1: Rust Compiler (install if missing, or `rustup update stable` if updateIfNewerAvailable)
+        const RustToolchainStatus tc = detectRustToolchain(m_mgr->preferredInstallDir());
+        if (!tc.rustcPath.isEmpty() && !tc.cargoPath.isEmpty()) {
+            if (updateIfNewerAvailable && !tc.rustupPath.isEmpty()) {
+                logBuilder(QObject::tr("Checking Rust compiler updates via rustup..."));
+                m_statusLabel->setText(QObject::tr("Checking Rust compiler updates (rustup)..."));
+                auto* proc = new QProcess(this);
+                m_builderProc = proc;
+                configureSilentCliProcess(proc);
+                proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
+                proc->setProcessChannelMode(QProcess::MergedChannels);
+                auto buf = std::make_shared<QByteArray>();
+                connect(proc, &QProcess::readyRead, this, [this, proc, buf]() {
+                    const QByteArray c = proc->readAll();
+                    buf->append(c);
+                    logBuilder(stripAnsiEscapes(QString::fromUtf8(c)));
+                });
+                connect(proc, &QProcess::finished, this,
+                        [this, proc, buf, updatedCounter, step2LlvmMingw](int code, QProcess::ExitStatus st) {
+                            const QByteArray tail = proc->readAll();
+                            buf->append(tail);
+                            logBuilder(stripAnsiEscapes(QString::fromUtf8(tail)));
+                            proc->deleteLater();
+                            const QString outLow = QString::fromUtf8(*buf).toLower();
+                            if (st == QProcess::NormalExit && code == 0 && outLow.contains(QLatin1String("updated"))) {
+                                ++(*updatedCounter);
+                            }
+                            step2LlvmMingw();
+                        });
+                connect(proc, &QProcess::errorOccurred, this, [proc, step2LlvmMingw](QProcess::ProcessError) {
+                    proc->deleteLater();
+                    step2LlvmMingw();
+                });
+                proc->start(tc.rustupPath, { QStringLiteral("update"), QStringLiteral("stable") });
+            } else {
+                logBuilder(QObject::tr("Rust compiler already installed (%1).")
+                               .arg(QDir::toNativeSeparators(QFileInfo(tc.rustcPath).absolutePath())));
+                step2LlvmMingw();
+            }
+            return;
+        }
+
+        // Rust compiler is missing -> download rustup-init via 6x parallel & install stable + wasm32
+        const QString tcDir = QDir(m_mgr->preferredInstallDir()).filePath(QStringLiteral("toolchain"));
+        QDir().mkpath(tcDir);
+#ifdef Q_OS_WIN
+        const QUrl rustupUrl(QStringLiteral("https://win.rustup.rs/x86_64"));
+        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.exe"));
+#else
+        const QUrl rustupUrl(QStringLiteral("https://sh.rustup.rs"));
+        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.sh"));
+#endif
+        logBuilder(QObject::tr("Downloading Rust compiler (rustup-init) via 6x parallel..."));
+        m_cancelDlBtn->show();
+        auto* dl = new ParallelFileDownloader(
+            this, rustupUrl, installerPath, 0, 6,
+            [this](qint64 rec, qint64 tot, double mbps) {
+                if (tot > 0) {
+                    m_progressBar->setRange(0, 100);
+                    m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
+                    m_statusLabel->setText(QObject::tr("Downloading Rust compiler (%1 / %2 MB @ %3 MB/s)...")
+                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
+                                               .arg(mbps, 0, 'f', 1));
+                }
+            },
+            [this, installerPath, tcDir, updatedCounter, step2LlvmMingw](bool ok, const QString& errStr, bool canceled) {
+                if (m_compilerDl) {
+                    m_compilerDl->deleteLater();
+                    m_compilerDl = nullptr;
+                }
+                m_cancelDlBtn->hide();
+                if (canceled || !ok) {
+                    QFile::remove(installerPath);
+                    logBuilder(QObject::tr("Rust compiler download skipped: %1").arg(errStr));
+                    step2LlvmMingw();
+                    return;
+                }
+                logBuilder(QObject::tr("Installing Rust stable + wasm32-unknown-unknown target..."));
+                m_statusLabel->setText(QObject::tr("Installing Rust compiler & WebAssembly target..."));
+                m_progressBar->setRange(0, 0);
+                auto* proc = new QProcess(this);
+                m_builderProc = proc;
+                configureSilentCliProcess(proc);
+                proc->setWorkingDirectory(tcDir);
+                proc->setProcessChannelMode(QProcess::MergedChannels);
+                connect(proc, &QProcess::readyRead, this,
+                        [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+                connect(proc, &QProcess::finished, this,
+                        [this, proc, installerPath, updatedCounter, step2LlvmMingw](int code, QProcess::ExitStatus st) {
+                            logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
+                            proc->deleteLater();
+                            QFile::remove(installerPath);
+                            if (st == QProcess::NormalExit && code == 0) {
+                                ++(*updatedCounter);
+                                logBuilder(QObject::tr("Rust compiler installed successfully!"));
+                            }
+                            step2LlvmMingw();
+                        });
+                connect(proc, &QProcess::errorOccurred, this, [proc, installerPath, step2LlvmMingw](QProcess::ProcessError) {
+                    proc->deleteLater();
+                    QFile::remove(installerPath);
+                    step2LlvmMingw();
+                });
+#ifdef Q_OS_WIN
+                proc->start(installerPath, { QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                                             QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                                             QStringLiteral("wasm32-unknown-unknown"), QStringLiteral("--no-modify-path") });
+#else
+                proc->start(QStringLiteral("sh"),
+                            { installerPath, QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                              QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                              QStringLiteral("wasm32-unknown-unknown") });
+#endif
+            });
+        m_compilerDl = dl;
+        dl->start();
+    }
+
+    // ------------------------------------------------------------------------
+    // CARD 3 ACTION: Re-Scan ("Rescan for errors, updates etc.")
+    // Rescans BOTH mods/shaders/resourcepacks AND toolchains (Rust compiler, LLVM linker, Cargo Horizon),
+    // reports any errors/incompatibilities, and auto-updates all items & toolchains that actually have updates!
+    // ------------------------------------------------------------------------
+    void runFullRescanAndAutoUpdate()
+    {
+        if (!m_mgr || m_rescanInFlight) {
+            m_statusLabel->setText(QObject::tr("Full Re-Scan is already running..."));
+            return;
+        }
+        m_rescanInFlight = true;
+        m_cardRescan->setEnabled(false);
+        m_cardRescan->setBadge(QObject::tr("Scanning..."), false);
+        m_progressBar->setVisible(true);
+        m_progressBar->setRange(0, 0);
+        m_statusLabel->setText(QObject::tr("Re-scanning mods, shaders, resource packs & toolchains for errors and updates..."));
+        logBuilder(QObject::tr("=== Full Re-Scan started (Mods, Shaders, Resource Packs & Toolchains) ==="));
+
+        // 1. Reload from disk & check for incompatible mods / errors
+        reloadInstalledFromDisk();
+        const QString resDir = m_mgr->findPreparedResourcesDir();
+        const QList<RustIncompatibleModIssue> issues = analyzeRustModCompatibility(m_gameDir, resDir, m_horizonRegistry, false);
+        if (!issues.isEmpty()) {
+            logBuilder(QObject::tr("Re-Scan found %1 incompatible mod / error issue(s).").arg(issues.size()));
+            RustIncompatibleModsDialog dlg(
+                this, QObject::tr("Re-Scan Found Incompatible Rust Mods"),
+                QObject::tr("Re-Scan detected %1 incompatible or broken mod(s) in \"%2\".").arg(issues.size()).arg(m_instName),
+                QObject::tr("Turn Off Incompatible Mods && Continue"), false, true, issues);
+            dlg.exec();
+            if (dlg.chosenAction() == RustIncompatibleModsDialog::DisableAndContinue) {
+                const auto picked = dlg.checkedIssues();
+                disableIncompatibleRustMods(m_gameDir, picked);
+                reloadInstalledFromDisk();
+                logBuilder(QObject::tr("Turned off %1 incompatible mod(s).").arg(picked.size()));
+            }
+        } else {
+            logBuilder(QObject::tr("Mod compatibility check passed: 0 errors found."));
+        }
+
+        // 2. Check all mods, shaders & resource packs for updates, auto-update any with real updates,
+        //    and also check & update Rust compiler / LLVM linker / Cargo Horizon if updates are available!
+        checkAllInstalledUpdates(true, [this](int contentUpdatesStarted) {
+            logBuilder(contentUpdatesStarted > 0
+                           ? QObject::tr("Auto-updating %1 mod/shader/pack item(s) in parallel...").arg(contentUpdatesStarted)
+                           : QObject::tr("All installed mods, shaders & resource packs are up to date."));
+
+            runUnifiedToolchainPipeline(true, [this, contentUpdatesStarted](int tcUpdated) {
+                m_rescanInFlight = false;
+                m_cardRescan->setEnabled(true);
+                refreshVersionStatus();
+                refreshToolchainStatus();
+
+                if (contentUpdatesStarted > 0 || tcUpdated > 0) {
+                    m_cardRescan->setBadge(QObject::tr("Updated"), true);
+                    m_statusLabel->setText(
+                        QObject::tr("Re-Scan complete: updated %1 content item(s) and %2 toolchain component(s).")
+                            .arg(contentUpdatesStarted)
+                            .arg(tcUpdated));
+                } else {
+                    m_cardRescan->setBadge(QObject::tr("Clean"), true);
+                    m_statusLabel->setText(QObject::tr("Re-Scan complete: 0 errors, all mods, shaders, resource packs & toolchains up to date!"));
+                }
+            });
+        });
     }
 
     void refreshToolchainStatus()
@@ -8249,30 +9377,42 @@ class RustContentManagerDialog : public QDialog {
         const QString resDir = m_mgr->findPreparedResourcesDir();
         const QString activeCommit = detectActiveHorizonCommit(resDir);
 
+        int readyCount = 0;
         if (!tc.rustcPath.isEmpty() && !tc.cargoPath.isEmpty()) {
+            ++readyCount;
             m_rustCompilerLbl->setText(QObject::tr("Rust Compiler (rustc / cargo): Installed (%1)")
                                            .arg(QDir::toNativeSeparators(QFileInfo(tc.rustcPath).absolutePath())));
         } else if (!tc.horizonToolchainDir.isEmpty()) {
-            m_rustCompilerLbl->setText(QObject::tr("Rust Compiler: Managed by Horizon (%1) — or click Download Rust Compiler for local Wasm/Cargo builds")
+            ++readyCount;
+            m_rustCompilerLbl->setText(QObject::tr("Rust Compiler: Managed by Horizon (%1)")
                                            .arg(QDir::toNativeSeparators(tc.horizonToolchainDir)));
         } else {
-            m_rustCompilerLbl->setText(
-                QObject::tr("Rust Compiler (rustc / cargo): Not found — click 'Download Rust Compiler (6x Parallel)' (or Horizon will download its own on first native build)"));
+            m_rustCompilerLbl->setText(QObject::tr("Rust Compiler (rustc / cargo): Not installed yet"));
         }
 
         if (!tc.linkerPath.isEmpty()) {
+            ++readyCount;
             m_linkerLbl->setText(QObject::tr("C/C++ Native Linker: Ready (%1)").arg(QDir::toNativeSeparators(tc.linkerPath)));
         } else {
-            m_linkerLbl->setText(
-                QObject::tr("C/C++ Native Linker: Not detected — click 'Download LLVM-MinGW Linker (6x Parallel)' if native linking fails"));
+            m_linkerLbl->setText(QObject::tr("C/C++ Native Linker: Not installed yet"));
         }
 
         if (!tc.cargoHorizonModPath.isEmpty()) {
-            m_horizonModCliLbl->setText(QObject::tr("Horizon Mod Tool (cargo-horizon-mod): Installed (%1)")
+            ++readyCount;
+            m_horizonModCliLbl->setText(QObject::tr("Cargo Horizon (cargo-horizon-mod): Installed (%1)")
                                             .arg(QDir::toNativeSeparators(tc.cargoHorizonModPath)));
         } else {
-            m_horizonModCliLbl->setText(
-                QObject::tr("Horizon Mod Tool (cargo-horizon-mod): Optional (needed only for building local Wasm/Content .hmod folders)"));
+            m_horizonModCliLbl->setText(QObject::tr("Cargo Horizon (cargo-horizon-mod): Not installed yet"));
+        }
+
+        if (m_cardToolchain && !m_toolchainPipelineInFlight) {
+            if (readyCount == 3) {
+                m_cardToolchain->setBadge(QObject::tr("Ready (3/3)"), true);
+            } else if (readyCount > 0) {
+                m_cardToolchain->setBadge(QObject::tr("%1/3 Ready").arg(readyCount), false);
+            } else {
+                m_cardToolchain->setBadge(QObject::tr("Install"), false);
+            }
         }
 
         const QJsonObject bState = loadNativeBuildState(m_gameDir);
@@ -8290,299 +9430,6 @@ class RustContentManagerDialog : public QDialog {
             m_nativeBuildStatusLbl->setText(
                 QObject::tr("Compiled Native Mod Build: Standard unmodded client (Active Horizon %1)").arg(commitLabel));
         }
-    }
-
-    void downloadAndInstallRustCompiler()
-    {
-        if (!m_mgr || m_compilerDl || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
-            m_statusLabel->setText(QObject::tr("Another compiler download or mod build is already running."));
-            return;
-        }
-        const QString elyDir = m_mgr->preferredInstallDir();
-        const QString tcDir = QDir(elyDir).filePath(QStringLiteral("toolchain"));
-        QDir().mkpath(tcDir);
-
-#ifdef Q_OS_WIN
-        const QUrl rustupUrl(QStringLiteral("https://win.rustup.rs/x86_64"));
-        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.exe"));
-#else
-        const QUrl rustupUrl(QStringLiteral("https://sh.rustup.rs"));
-        const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init.sh"));
-#endif
-
-        logBuilder(QObject::tr("Downloading official Rust compiler installer (rustup-init) via 6x parallel stream..."));
-        m_statusLabel->setText(QObject::tr("Downloading official Rust compiler (rustup-init)..."));
-        m_progressBar->setVisible(true);
-        m_progressBar->setRange(0, 100);
-        m_progressBar->setValue(0);
-        m_cancelDlBtn->show();
-
-        auto* dl = new ParallelFileDownloader(
-            this, rustupUrl, installerPath, 0, 6,
-            [this](qint64 rec, qint64 tot, double mbps) {
-                if (tot > 0) {
-                    m_progressBar->setRange(0, 100);
-                    m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
-                    m_statusLabel->setText(QObject::tr("Downloading Rust compiler installer (%1 / %2 MB @ %3 MB/s)...")
-                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
-                                               .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
-                                               .arg(mbps, 0, 'f', 1));
-                } else {
-                    m_progressBar->setRange(0, 0);
-                    m_statusLabel->setText(QObject::tr("Downloading Rust compiler installer (%1 MB @ %2 MB/s)...")
-                                               .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
-                                               .arg(mbps, 0, 'f', 1));
-                }
-            },
-            [this, installerPath, tcDir](bool ok, const QString& errStr, bool canceled) {
-                if (m_compilerDl) {
-                    m_compilerDl->deleteLater();
-                    m_compilerDl = nullptr;
-                }
-                m_cancelDlBtn->hide();
-                if (canceled) {
-                    m_statusLabel->setText(QObject::tr("Rust compiler download canceled."));
-                    return;
-                }
-                if (!ok) {
-                    m_statusLabel->setText(QObject::tr("Rust compiler download failed: %1").arg(errStr));
-                    logBuilder(QObject::tr("ERROR: Failed to download rustup-init: %1").arg(errStr));
-                    return;
-                }
-
-                logBuilder(QObject::tr("Running rustup-init silently to install Rust stable + wasm32-unknown-unknown target..."));
-                m_statusLabel->setText(QObject::tr("Installing Rust compiler & WebAssembly target (1–3 min)..."));
-                m_progressBar->setRange(0, 0);
-
-                auto* proc = new QProcess(this);
-                m_builderProc = proc;
-                configureSilentCliProcess(proc);
-                proc->setWorkingDirectory(tcDir);
-                proc->setProcessChannelMode(QProcess::MergedChannels);
-
-                connect(proc, &QProcess::readyRead, this,
-                        [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
-                connect(proc, &QProcess::finished, this, [this, proc, installerPath](int code, QProcess::ExitStatus st) {
-                    logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
-                    proc->deleteLater();
-                    QFile::remove(installerPath);
-                    m_progressBar->setRange(0, 100);
-                    m_progressBar->setValue(code == 0 ? 100 : 0);
-                    if (st == QProcess::NormalExit && code == 0) {
-                        m_statusLabel->setText(QObject::tr("Rust compiler (rustc + cargo + wasm32) installed successfully!"));
-                        logBuilder(QObject::tr("Rust compiler installation complete!"));
-                    } else {
-                        m_statusLabel->setText(QObject::tr("Rust installer exited with code %1. Check log.").arg(code));
-                    }
-                    refreshToolchainStatus();
-                });
-                connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-                    logBuilder(QObject::tr("Rust installer error: %1").arg(proc->errorString()));
-                    proc->deleteLater();
-                    m_progressBar->setRange(0, 100);
-                    m_progressBar->setValue(0);
-                });
-
-#ifdef Q_OS_WIN
-                proc->start(installerPath, { QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
-                                             QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
-                                             QStringLiteral("wasm32-unknown-unknown"), QStringLiteral("--no-modify-path") });
-#else
-                proc->start(QStringLiteral("sh"),
-                            { installerPath, QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
-                              QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
-                              QStringLiteral("wasm32-unknown-unknown") });
-#endif
-            });
-
-        m_compilerDl = dl;
-        dl->start();
-    }
-
-    void downloadAndInstallLlvmMingw()
-    {
-        if (!m_mgr || m_compilerDl || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
-            m_statusLabel->setText(QObject::tr("Another compiler download or mod build is already running."));
-            return;
-        }
-        m_statusLabel->setText(QObject::tr("Finding latest portable LLVM-MinGW x86_64 compiler on GitHub..."));
-        logBuilder(QObject::tr("Querying latest mstorsjo/llvm-mingw portable Windows x86_64 zip..."));
-
-        QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest")));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
-        req.setRawHeader("Accept", "application/vnd.github+json");
-        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-        req.setTransferTimeout(20000);
-
-        QNetworkReply* rep = nextPoolNam()->get(req);
-        m_activeReplies.append(rep);
-
-        connect(rep, &QNetworkReply::finished, this, [this, rep]() {
-            m_activeReplies.removeAll(rep);
-            const QByteArray data = rep->readAll();
-            const QNetworkReply::NetworkError err = rep->error();
-            const QString errStr = rep->errorString();
-            rep->deleteLater();
-
-            if (err != QNetworkReply::NoError) {
-                m_statusLabel->setText(QObject::tr("Could not query llvm-mingw releases: %1").arg(errStr));
-                logBuilder(QObject::tr("ERROR: %1").arg(errStr));
-                return;
-            }
-
-            QString dlUrl;
-            QString assetName;
-            qint64 assetSize = 0;
-            const QJsonObject rel = QJsonDocument::fromJson(data).object();
-            for (const QJsonValue& av : rel.value(QStringLiteral("assets")).toArray()) {
-                const QJsonObject ao = av.toObject();
-                const QString n = ao.value(QStringLiteral("name")).toString();
-                const QString nl = n.toLower();
-                if (nl.contains(QLatin1String("ucrt")) && nl.contains(QLatin1String("x86_64")) && nl.endsWith(QLatin1String(".zip"))) {
-                    dlUrl = ao.value(QStringLiteral("browser_download_url")).toString();
-                    assetName = n;
-                    assetSize = static_cast<qint64>(ao.value(QStringLiteral("size")).toDouble(0.0));
-                    break;
-                }
-            }
-            if (dlUrl.isEmpty()) {
-                m_statusLabel->setText(QObject::tr("Could not locate llvm-mingw UCRT x86_64 zip asset."));
-                return;
-            }
-
-            const QString tcDir = QDir(m_mgr->preferredInstallDir()).filePath(QStringLiteral("toolchain"));
-            QDir().mkpath(tcDir);
-            const QString zipPath = QDir(tcDir).filePath(QStringLiteral(".llvm-mingw.zip"));
-            QFile::remove(zipPath);
-
-            logBuilder(QObject::tr("Downloading %1 (%2) via 6x buffered parallel stream...").arg(assetName, formatByteSize(assetSize)));
-            m_progressBar->setVisible(true);
-            m_progressBar->setRange(0, 100);
-            m_progressBar->setValue(0);
-            m_cancelDlBtn->show();
-
-            auto* dl = new ParallelFileDownloader(
-                this, QUrl(dlUrl), zipPath, assetSize, 6,
-                [this, assetName](qint64 rec, qint64 tot, double mbps) {
-                    if (tot > 0) {
-                        m_progressBar->setRange(0, 100);
-                        m_progressBar->setValue(qBound(0, static_cast<int>((rec * 100) / tot), 100));
-                        m_statusLabel->setText(QObject::tr("Downloading %1 (6x parallel: %2 / %3 MB @ %4 MB/s)...")
-                                                   .arg(assetName)
-                                                   .arg(rec / (1024.0 * 1024.0), 0, 'f', 1)
-                                                   .arg(tot / (1024.0 * 1024.0), 0, 'f', 1)
-                                                   .arg(mbps, 0, 'f', 1));
-                    }
-                },
-                [this, tcDir, zipPath](bool ok, const QString& dlErr, bool canceled) {
-                    if (m_compilerDl) {
-                        m_compilerDl->deleteLater();
-                        m_compilerDl = nullptr;
-                    }
-                    m_cancelDlBtn->hide();
-                    if (canceled) {
-                        QFile::remove(zipPath);
-                        m_statusLabel->setText(QObject::tr("LLVM-MinGW download canceled."));
-                        return;
-                    }
-                    if (!ok) {
-                        QFile::remove(zipPath);
-                        m_statusLabel->setText(QObject::tr("LLVM-MinGW download failed: %1").arg(dlErr));
-                        return;
-                    }
-
-                    m_progressBar->setRange(0, 0);
-                    m_statusLabel->setText(QObject::tr("Extracting LLVM-MinGW toolchain..."));
-                    logBuilder(QObject::tr("Extracting LLVM-MinGW archive into toolchain/llvm-mingw..."));
-                    QCoreApplication::processEvents();
-
-                    const QString stage = QDir(tcDir).filePath(QStringLiteral(".mingw-stage"));
-                    const QString finalDir = QDir(tcDir).filePath(QStringLiteral("llvm-mingw"));
-                    QDir(stage).removeRecursively();
-                    QDir().mkpath(stage);
-
-                    const auto extracted = MMCZip::extractDir(zipPath, stage);
-                    QFile::remove(zipPath);
-                    if (!extracted.has_value()) {
-                        QDir(stage).removeRecursively();
-                        m_progressBar->setRange(0, 100);
-                        m_progressBar->setValue(0);
-                        m_statusLabel->setText(QObject::tr("Failed to extract LLVM-MinGW zip."));
-                        return;
-                    }
-
-                    // Flatten single top-level directory inside the zip into toolchain/llvm-mingw
-                    QString rootToMove = stage;
-                    const QFileInfoList subDirs = QDir(stage).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-                    if (subDirs.size() == 1 && QDir(subDirs.first().absoluteFilePath()).exists(QStringLiteral("bin"))) {
-                        rootToMove = subDirs.first().absoluteFilePath();
-                    }
-                    QDir(finalDir).removeRecursively();
-                    if (!QDir().rename(rootToMove, finalDir)) {
-                        QDir().rename(stage, finalDir);
-                    }
-                    QDir(stage).removeRecursively();
-
-                    m_progressBar->setRange(0, 100);
-                    m_progressBar->setValue(100);
-                    m_statusLabel->setText(QObject::tr("LLVM-MinGW native C/C++ linker installed successfully!"));
-                    logBuilder(QObject::tr("Installed LLVM-MinGW at: %1").arg(QDir::toNativeSeparators(finalDir)));
-                    refreshToolchainStatus();
-                });
-
-            m_compilerDl = dl;
-            dl->start();
-        });
-    }
-
-    void installCargoHorizonModTool()
-    {
-        if (!m_mgr || (m_builderProc && m_builderProc->state() != QProcess::NotRunning)) {
-            return;
-        }
-        const RustToolchainStatus tc = detectRustToolchain(m_mgr->preferredInstallDir());
-        if (tc.cargoPath.isEmpty()) {
-            if (QMessageBox::question(this, QObject::tr("Rust Compiler Required"),
-                                      QObject::tr("cargo is not installed yet. Download & install the Rust compiler now?"),
-                                      QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes)
-                == QMessageBox::Yes) {
-                downloadAndInstallRustCompiler();
-            }
-            return;
-        }
-
-        m_statusLabel->setText(QObject::tr("Installing cargo-horizon-mod via cargo (may take 2–5 min)..."));
-        logBuilder(QObject::tr("Running: cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod"));
-        m_progressBar->setVisible(true);
-        m_progressBar->setRange(0, 0);
-
-        auto* proc = new QProcess(this);
-        m_builderProc = proc;
-        configureSilentCliProcess(proc);
-        proc->setProcessEnvironment(buildRustCompilerEnvironment(tc));
-        proc->setProcessChannelMode(QProcess::MergedChannels);
-
-        connect(proc, &QProcess::readyRead, this,
-                [this, proc]() { logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
-        connect(proc, &QProcess::finished, this, [this, proc](int code, QProcess::ExitStatus st) {
-            logBuilder(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
-            proc->deleteLater();
-            m_progressBar->setRange(0, 100);
-            m_progressBar->setValue(code == 0 ? 100 : 0);
-            m_statusLabel->setText((st == QProcess::NormalExit && code == 0)
-                                       ? QObject::tr("Installed cargo-horizon-mod successfully!")
-                                       : QObject::tr("cargo-horizon-mod install exited with code %1.").arg(code));
-            refreshToolchainStatus();
-        });
-        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-            logBuilder(proc->errorString());
-            proc->deleteLater();
-            m_progressBar->setRange(0, 100);
-            m_progressBar->setValue(0);
-        });
-
-        proc->start(tc.cargoPath, { QStringLiteral("install"), QStringLiteral("--locked"), QStringLiteral("--git"),
-                                    QStringLiteral("https://github.com/horizon-rust/horizon"), QStringLiteral("cargo-horizon-mod") });
     }
 
     void runCompatibilityAuditInteractive()
@@ -8629,7 +9476,6 @@ class RustContentManagerDialog : public QDialog {
 
         reloadInstalledFromDisk();
 
-        // 1. Pre-build incompatibility scan so broken/mismatched mods don't ruin a 10-minute compile!
         const QString resDir = m_mgr->findPreparedResourcesDir();
         const QList<RustIncompatibleModIssue> preIssues = analyzeRustModCompatibility(m_gameDir, resDir, m_horizonRegistry, false);
         if (!preIssues.isEmpty()) {
@@ -8649,7 +9495,6 @@ class RustContentManagerDialog : public QDialog {
             }
         }
 
-        // Collect all currently enabled native Rust mods
         QList<RustInstalledItem> enabledNative;
         QStringList nativeNames;
         for (const RustInstalledItem& it : m_installed) {
@@ -8665,7 +9510,6 @@ class RustContentManagerDialog : public QDialog {
             return;
         }
 
-        // 2. Native-code security confirmation (required by Horizon's --trust-native-code policy)
         if (!skipTrustPrompt) {
             const QString msg = QObject::tr(
                                     "You are about to compile %1 native Rust mod(s) into Minecraft Rust Edition:\n\n%2\n\n"
@@ -8681,7 +9525,6 @@ class RustContentManagerDialog : public QDialog {
             }
         }
 
-        // 3. Unpack enabled native .hmod archive(s) into an ASCII staging dir so Windows paths never break Cargo/LLVM
         const QString elyDir = QFileInfo(launcherExe).absolutePath();
         const QString stageRoot = QDir(elyDir).filePath(QStringLiteral(".aura-native-stage"));
         QDir(stageRoot).removeRecursively();
@@ -8720,8 +9563,6 @@ class RustContentManagerDialog : public QDialog {
         m_progressBar->setRange(0, 0);
         m_statusLabel->setText(QObject::tr("Compiling %1 native Rust mod(s) with Horizon compiler/SDK...").arg(enabledNative.size()));
 
-        // Run `horizon-launcher native-build <modDir> --instance "<name>" --trust-native-code`
-        // (for multiple native mods, pass the first unpacked source dir alongside --instance where all horizon-native-mods live)
         QStringList args;
         args << QStringLiteral("native-build") << stagedModDirs.first() << QStringLiteral("--instance") << horizonInstName
              << QStringLiteral("--trust-native-code");
@@ -8761,7 +9602,6 @@ class RustContentManagerDialog : public QDialog {
 
                     if (st == QProcess::NormalExit && exitCode == 0 && logIssues.isEmpty()) {
                         m_progressBar->setValue(100);
-                        // Locate newly built native horizon-client.exe if produced under %APPDATA%\horizon-launcher\versions\native-*
                         QString builtClientExe;
                         const QString appData = qEnvironmentVariable("APPDATA");
                         if (!appData.isEmpty()) {
@@ -8804,13 +9644,12 @@ class RustContentManagerDialog : public QDialog {
 
                     m_progressBar->setValue(0);
 
-                    // Distinguish network download timeouts (os error 10060) from actual mod incompatibilities!
                     const bool isNetworkTimeout = logLow.contains(QLatin1String("10060"))
                                                   || logLow.contains(QLatin1String("timed out"))
                                                   || logLow.contains(QLatin1String("failed to download"));
                     if (isNetworkTimeout && logIssues.isEmpty()) {
                         m_statusLabel->setText(
-                            QObject::tr("Compiler / mod-tools download timed out (network error 10060). Click Retry or download Rust/LLVM-MinGW above first."));
+                            QObject::tr("Compiler / mod-tools download timed out (network error 10060). Click Retry or use 'Download & Install Toolchain' above."));
                         if (QMessageBox::warning(
                                 this, QObject::tr("Compiler Download Timed Out"),
                                 QObject::tr("Horizon's mod tools download timed out (os error 10060). Your mods may still be fine!\n\nRetry the build now?"),
@@ -8821,10 +9660,8 @@ class RustContentManagerDialog : public QDialog {
                         return;
                     }
 
-                    // Build failed or excluded incompatible mods! Show the interactive incompatibility warning dialog!
                     QList<RustIncompatibleModIssue> dialogIssues = logIssues;
                     if (dialogIssues.isEmpty()) {
-                        // Compiler errored without naming a specific mod -> list all enabled native mods so user can turn off the culprit
                         for (const RustInstalledItem& mod : enabledNative) {
                             RustIncompatibleModIssue iss;
                             iss.itemKey = mod.kind + QLatin1Char('|') + mod.filename.toLower();
@@ -8859,7 +9696,6 @@ class RustContentManagerDialog : public QDialog {
                         reloadInstalledFromDisk();
                         refreshToolchainStatus();
                         logBuilder(QObject::tr("Disabled %1 incompatible mod(s).").arg(picked.size()));
-                        // If any compatible native mods remain, rebuild them automatically!
                         bool anyNativeLeft = false;
                         for (const RustInstalledItem& it : m_installed) {
                             if (it.enabled && it.kind == QLatin1String("native-mod")) {
@@ -8961,12 +9797,11 @@ class RustContentManagerDialog : public QDialog {
             return;
         }
 
-        // WebAssembly or Content .hmod project -> build with `cargo horizon-mod build --wasm` and copy into horizon-mods/
         if (tc.cargoPath.isEmpty() || tc.cargoHorizonModPath.isEmpty()) {
             QMessageBox::information(
-                this, QObject::tr("Compiler Tools Needed"),
-                QObject::tr("Building a local WebAssembly/Content .hmod project needs Rust (cargo) and cargo-horizon-mod.\n\n"
-                            "Use the 'Download Rust Compiler (6x Parallel)' and 'Install cargo-horizon-mod' buttons above first."));
+                this, QObject::tr("Toolchain Required"),
+                QObject::tr("Building a local WebAssembly/Content .hmod project needs Rust (cargo) and Cargo Horizon.\n\n"
+                            "Click the 'Download & Install Toolchain' card at the top first."));
             return;
         }
 
@@ -9019,92 +9854,6 @@ class RustContentManagerDialog : public QDialog {
         proc->start(tc.cargoPath, { QStringLiteral("horizon-mod"), QStringLiteral("build"), QStringLiteral("--wasm") });
     }
 
-    void buildVersionTab()
-    {
-        auto* page = new QWidget(m_tabs);
-        auto* layout = new QVBoxLayout(page);
-        layout->setContentsMargins(8, 8, 8, 8);
-        layout->setSpacing(10);
-
-        auto* engineBox = new QGroupBox(QObject::tr("Minecraft Rust Edition Engine & Version Updates"), page);
-        auto* engineLayout = new QVBoxLayout(engineBox);
-        engineLayout->setSpacing(8);
-
-        m_elyVersionLbl = new QLabel(QObject::tr("Elyhorizon Launcher: checking..."), engineBox);
-        m_horizonInstalledLbl = new QLabel(QObject::tr("Installed Horizon Game Versions: checking..."), engineBox);
-        m_horizonInstalledLbl->setWordWrap(true);
-        m_preparedDirLbl = new QLabel(QObject::tr("Prepared 26.3 Resources: checking..."), engineBox);
-        m_preparedDirLbl->setWordWrap(true);
-
-        engineLayout->addWidget(m_elyVersionLbl);
-        engineLayout->addWidget(m_horizonInstalledLbl);
-        engineLayout->addWidget(m_preparedDirLbl);
-
-        auto* btnRow1 = new QHBoxLayout();
-        btnRow1->setSpacing(8);
-        auto* btnUpdEly = new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")),
-                                          QObject::tr("Update Elyhorizon (6x Parallel)"), engineBox);
-        auto* btnInstLatest = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")),
-                                              QObject::tr("Update Rust Game (Latest)"), engineBox);
-        auto* btnInstNightly = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")),
-                                               QObject::tr("Install Latest Nightly"), engineBox);
-        auto* btnRePrep = new QPushButton(QObject::tr("Prepare 26.3 Resources"), engineBox);
-
-        btnRow1->addWidget(btnUpdEly);
-        btnRow1->addWidget(btnInstLatest);
-        btnRow1->addWidget(btnInstNightly);
-        btnRow1->addWidget(btnRePrep);
-        btnRow1->addStretch(1);
-        engineLayout->addLayout(btnRow1);
-
-        auto* speedRow = new QHBoxLayout();
-        speedRow->setSpacing(8);
-        speedRow->addWidget(new QLabel(QObject::tr("Parallel Download Connections:"), engineBox));
-        m_speedCombo = new QComboBox(engineBox);
-        m_speedCombo->addItem(QObject::tr("12 Parallel (Balanced)"), 12);
-        m_speedCombo->addItem(QObject::tr("16 Parallel (Fast — Recommended)"), 16);
-        m_speedCombo->addItem(QObject::tr("24 Parallel (Turbo)"), 24);
-        const int curDl = configuredParallelDownloads();
-        const int sIdx = m_speedCombo->findData(curDl);
-        m_speedCombo->setCurrentIndex(sIdx >= 0 ? sIdx : 1);
-        speedRow->addWidget(m_speedCombo);
-        speedRow->addStretch(1);
-        engineLayout->addLayout(speedRow);
-
-        layout->addWidget(engineBox);
-
-        m_versionLog = new QPlainTextEdit(page);
-        m_versionLog->setReadOnly(true);
-        m_versionLog->setMaximumBlockCount(300);
-        m_versionLog->setPlaceholderText(QObject::tr("Rust version & engine update log will appear here..."));
-        layout->addWidget(m_versionLog, 1);
-
-        connect(btnUpdEly, &QPushButton::clicked, this, [this]() {
-            if (m_mgr) {
-                m_mgr->checkForUpdates(false, false);
-                QTimer::singleShot(1500, this, [this]() { refreshVersionStatus(); });
-            }
-        });
-        connect(btnInstLatest, &QPushButton::clicked, this, [this]() { runHorizonVersionInstall(QStringLiteral("latest")); });
-        connect(btnInstNightly, &QPushButton::clicked, this, [this]() { runHorizonVersionInstall(QStringLiteral("nightly")); });
-        connect(btnRePrep, &QPushButton::clicked, this, [this]() {
-            if (!m_mgr) {
-                return;
-            }
-            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
-            m_mgr->prepareAssetsInteractive(target);
-        });
-        connect(m_speedCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() {
-            const int val = m_speedCombo->currentData().toInt();
-            if (val >= 8) {
-                APPLICATION->settings()->set(QStringLiteral("NumberOfConcurrentDownloads"), val);
-                m_statusLabel->setText(QObject::tr("Parallel download speed updated to %1 connections.").arg(val));
-            }
-        });
-
-        m_tabs->addTab(page, QObject::tr("Rust Version && Updates"));
-    }
-
     void reloadInstalledFromDisk()
     {
         m_installed = loadInstalledRustContent(m_gameDir);
@@ -9115,24 +9864,31 @@ class RustContentManagerDialog : public QDialog {
     void populateAllInstalledTables()
     {
         m_populatingTables = true;
-        populateInstalledTable(m_modsTable, m_modsUpdateAllBtn, { QStringLiteral("mod"), QStringLiteral("native-mod") });
-        populateInstalledTable(m_shadersTable, m_shadersUpdateAllBtn, { QStringLiteral("shader") });
-        populateInstalledTable(m_packsTable, m_packsUpdateAllBtn, { QStringLiteral("resourcepack") });
+        const int modCnt = populateInstalledTable(m_modsTable, m_modsUpdateAllBtn, { QStringLiteral("mod"), QStringLiteral("native-mod") });
+        const int shaderCnt = populateInstalledTable(m_shadersTable, m_shadersUpdateAllBtn, { QStringLiteral("shader") });
+        const int packCnt = populateInstalledTable(m_packsTable, m_packsUpdateAllBtn, { QStringLiteral("resourcepack") });
+        if (m_tabs && m_tabs->count() >= 3) {
+            m_tabs->setTabText(0, modCnt > 0 ? QObject::tr("Mods (.hmod) (%1)").arg(modCnt) : QObject::tr("Mods (.hmod)"));
+            m_tabs->setTabText(1, shaderCnt > 0 ? QObject::tr("Shaders (%1)").arg(shaderCnt) : QObject::tr("Shaders"));
+            m_tabs->setTabText(2, packCnt > 0 ? QObject::tr("Resource Packs (%1)").arg(packCnt) : QObject::tr("Resource Packs"));
+        }
         m_populatingTables = false;
     }
 
-    void populateInstalledTable(QTableWidget* table, QPushButton* updateBtn, const QStringList& acceptedKinds)
+    int populateInstalledTable(QTableWidget* table, QPushButton* updateBtn, const QStringList& acceptedKinds)
     {
         if (!table) {
-            return;
+            return 0;
         }
         table->setRowCount(0);
         int updatesCount = 0;
+        int shownCount = 0;
 
         for (const RustInstalledItem& it : m_installed) {
             if (!acceptedKinds.contains(it.kind)) {
                 continue;
             }
+            ++shownCount;
             const int row = table->rowCount();
             table->insertRow(row);
 
@@ -9141,12 +9897,25 @@ class RustContentManagerDialog : public QDialog {
             chkItem->setCheckState(it.enabled ? Qt::Checked : Qt::Unchecked);
             table->setItem(row, 0, chkItem);
 
+            // Column 1: Mod / Shader / Resource Pack Icon right after the check mark!
+            const QDir dir(rustContentSubdir(m_gameDir, it.kind));
+            const QString activePath = dir.filePath(it.filename);
+            const QString disabledPath = activePath + QStringLiteral(".disabled");
+            const QString diskPath = QFileInfo::exists(activePath) ? activePath : disabledPath;
+            const QString cacheKey = iconCacheKeyFor(it.kind, it.id, it.filename);
+            const QIcon rowIcon = resolveContentIcon(it.kind, it.id, it.name, it.filename, it.iconUrl, diskPath);
+            auto* iconItem = new QTableWidgetItem();
+            iconItem->setIcon(rowIcon);
+            iconItem->setData(Qt::UserRole, cacheKey);
+            iconItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            table->setItem(row, 1, iconItem);
+
             auto* nameItem = new QTableWidgetItem(it.name);
             nameItem->setData(Qt::UserRole, it.kind + QLatin1Char('|') + it.filename.toLower());
-            table->setItem(row, 1, nameItem);
+            table->setItem(row, 2, nameItem);
 
-            table->setItem(row, 2, new QTableWidgetItem(rustKindDisplayName(it.kind)));
-            table->setItem(row, 3, new QTableWidgetItem(it.version.isEmpty() ? QObject::tr("Unknown") : it.version));
+            table->setItem(row, 3, new QTableWidgetItem(rustKindDisplayName(it.kind)));
+            table->setItem(row, 4, new QTableWidgetItem(it.version.isEmpty() ? QObject::tr("Unknown") : it.version));
 
             QString statusText = QObject::tr("Up to date");
             if (it.updateAvailable) {
@@ -9159,16 +9928,17 @@ class RustContentManagerDialog : public QDialog {
             if (it.updateAvailable) {
                 statusItem->setForeground(QBrush(QColor(115, 255, 185)));
             }
-            table->setItem(row, 4, statusItem);
+            table->setItem(row, 5, statusItem);
 
-            table->setItem(row, 5, new QTableWidgetItem(it.filename));
+            table->setItem(row, 6, new QTableWidgetItem(it.filename));
         }
 
         if (updateBtn) {
+            updateBtn->setVisible(updatesCount > 0);
             updateBtn->setEnabled(updatesCount > 0 && !m_batchRunning);
-            updateBtn->setText(updatesCount > 0 ? QObject::tr("Update All (%1)").arg(updatesCount)
-                                                : QObject::tr("Update All"));
+            updateBtn->setText(QObject::tr("Update All (%1)").arg(updatesCount));
         }
+        return shownCount;
     }
 
     void toggleInstalledItem(const QString& itemKey, bool enabled)
@@ -9214,7 +9984,7 @@ class RustContentManagerDialog : public QDialog {
         }
         QSet<QString> keysToRemove;
         for (const QModelIndex& idx : rows) {
-            if (QTableWidgetItem* nameCell = table->item(idx.row(), 1)) {
+            if (QTableWidgetItem* nameCell = table->item(idx.row(), 2)) {
                 keysToRemove.insert(nameCell->data(Qt::UserRole).toString());
             }
         }
@@ -9299,9 +10069,12 @@ class RustContentManagerDialog : public QDialog {
         m_statusLabel->setText(QObject::tr("Added %1 local file(s) to %2.").arg(copied).arg(rustKindDisplayName(tabKind)));
     }
 
-    void fetchHorizonRegistry(bool silent)
+    void fetchHorizonRegistry(bool silent, std::function<void()> onDone)
     {
         if (m_registryFetchInFlight) {
+            if (onDone) {
+                onDone();
+            }
             return;
         }
         m_registryFetchInFlight = true;
@@ -9318,7 +10091,7 @@ class RustContentManagerDialog : public QDialog {
         QNetworkReply* reply = nextPoolNam()->get(req);
         m_activeReplies.append(reply);
 
-        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        connect(reply, &QNetworkReply::finished, this, [this, reply, onDone]() {
             m_activeReplies.removeAll(reply);
             m_registryFetchInFlight = false;
             const QByteArray bytes = reply->readAll();
@@ -9328,6 +10101,9 @@ class RustContentManagerDialog : public QDialog {
 
             if (err != QNetworkReply::NoError) {
                 m_browseInfoLbl->setText(QObject::tr("Could not reach Horizon Registry: %1").arg(errStr));
+                if (onDone) {
+                    onDone();
+                }
                 return;
             }
 
@@ -9339,6 +10115,9 @@ class RustContentManagerDialog : public QDialog {
             }
             m_browseInfoLbl->setText(
                 QObject::tr("Loaded %1 official Rust mods, shaders & resource packs from Horizon Registry.").arg(m_horizonRegistry.size()));
+            if (onDone) {
+                onDone();
+            }
         });
     }
 
@@ -9402,6 +10181,7 @@ class RustContentManagerDialog : public QDialog {
                 e.summary = ho.value(QStringLiteral("description")).toString().trimmed();
                 e.authors = ho.value(QStringLiteral("author")).toString().trimmed();
                 e.latestVersion = ho.value(QStringLiteral("latest_version")).toString().trimmed();
+                e.iconUrl = QUrl(ho.value(QStringLiteral("icon_url")).toString().trimmed());
                 if (!e.id.isEmpty() && !e.name.isEmpty()) {
                     m_modrinthResults.append(e);
                 }
@@ -9418,7 +10198,7 @@ class RustContentManagerDialog : public QDialog {
             fetchModrinthCatalogue();
         } else {
             if (forceNetwork || m_horizonRegistry.isEmpty()) {
-                fetchHorizonRegistry(false);
+                fetchHorizonRegistry(false, nullptr);
             } else {
                 populateBrowseTable();
             }
@@ -9464,16 +10244,25 @@ class RustContentManagerDialog : public QDialog {
             pickItem->setCheckState(Qt::Unchecked);
             m_browseTable->setItem(row, 0, pickItem);
 
+            // Column 1: Remote or cached icon right after checkbox!
+            const QString cacheKey = iconCacheKeyFor(e.kind, e.id, e.filename);
+            const QIcon rowIcon = resolveContentIcon(e.kind, e.id, e.name, e.filename, e.iconUrl, {});
+            auto* iconItem = new QTableWidgetItem();
+            iconItem->setIcon(rowIcon);
+            iconItem->setData(Qt::UserRole, cacheKey);
+            iconItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            m_browseTable->setItem(row, 1, iconItem);
+
             const bool alreadyInstalled = installedIds.contains(e.kind + QLatin1Char('|') + e.id.toLower());
             auto* nameItem = new QTableWidgetItem(alreadyInstalled ? QObject::tr("%1 [Installed]").arg(e.name) : e.name);
             if (alreadyInstalled) {
                 nameItem->setForeground(QBrush(QColor(135, 255, 200)));
             }
-            m_browseTable->setItem(row, 1, nameItem);
-            m_browseTable->setItem(row, 2, new QTableWidgetItem(rustKindDisplayName(e.kind)));
-            m_browseTable->setItem(row, 3, new QTableWidgetItem(e.latestVersion.isEmpty() ? QObject::tr("Latest") : e.latestVersion));
-            m_browseTable->setItem(row, 4, new QTableWidgetItem(formatByteSize(e.fileSize)));
-            m_browseTable->setItem(row, 5, new QTableWidgetItem(e.summary));
+            m_browseTable->setItem(row, 2, nameItem);
+            m_browseTable->setItem(row, 3, new QTableWidgetItem(rustKindDisplayName(e.kind)));
+            m_browseTable->setItem(row, 4, new QTableWidgetItem(e.latestVersion.isEmpty() ? QObject::tr("Latest") : e.latestVersion));
+            m_browseTable->setItem(row, 5, new QTableWidgetItem(formatByteSize(e.fileSize)));
+            m_browseTable->setItem(row, 6, new QTableWidgetItem(e.summary));
         }
     }
 
@@ -9489,6 +10278,9 @@ class RustContentManagerDialog : public QDialog {
                 const QString k = it.kind + QLatin1Char('|') + it.id.toLower();
                 if (regById.contains(k)) {
                     const RustRegistryEntry& re = regById.value(k);
+                    if (!it.iconUrl.isValid() && re.iconUrl.isValid()) {
+                        it.iconUrl = re.iconUrl;
+                    }
                     it.latestVersion = re.latestVersion;
                     const bool versionDiff = !re.latestVersion.isEmpty() && it.version != re.latestVersion;
                     const bool hashDiff = !re.sha256.isEmpty() && !it.sha256.isEmpty() && it.sha256 != re.sha256;
@@ -9504,10 +10296,57 @@ class RustContentManagerDialog : public QDialog {
         }
     }
 
-    void checkAllInstalledUpdates()
+    void checkAllInstalledUpdates(bool autoInstallAvailable, std::function<void(int updatesStarted)> onAllChecked)
     {
         m_statusLabel->setText(QObject::tr("Checking latest updates for Rust mods, shaders & resource packs..."));
-        fetchHorizonRegistry(false);
+
+        auto remaining = std::make_shared<int>(1);  // 1 for Horizon Registry
+        for (const RustInstalledItem& it : m_installed) {
+            if (it.source == QLatin1String("modrinth") && !it.id.isEmpty()) {
+                ++(*remaining);
+            }
+        }
+
+        auto finishOne = [this, remaining, autoInstallAvailable, onAllChecked]() {
+            --(*remaining);
+            if (*remaining > 0) {
+                return;
+            }
+            populateAllInstalledTables();
+            if (!autoInstallAvailable) {
+                if (onAllChecked) {
+                    onAllChecked(0);
+                }
+                return;
+            }
+            QList<RustBatchInstallTask> updateTasks;
+            for (const RustInstalledItem& it : m_installed) {
+                if (!it.updateAvailable || !it.updateUrl.isValid()) {
+                    continue;
+                }
+                RustBatchInstallTask t;
+                t.id = it.id;
+                t.kind = it.kind;
+                t.source = it.source;
+                t.name = it.name;
+                t.version = it.latestVersion;
+                t.filename = it.updateFilename.isEmpty() ? it.filename : it.updateFilename;
+                t.url = it.updateUrl;
+                t.iconUrl = it.iconUrl;
+                t.sha256 = it.updateSha256;
+                t.expectedSize = it.updateSize;
+                t.oldFilename = it.filename;
+                updateTasks.append(t);
+            }
+            if (!updateTasks.isEmpty() && !m_batchRunning) {
+                startBatchInstall(updateTasks, QObject::tr("Auto-updating %1 item(s) in parallel").arg(updateTasks.size()));
+            }
+            if (onAllChecked) {
+                onAllChecked(updateTasks.size());
+            }
+        };
+
+        fetchHorizonRegistry(false, finishOne);
 
         for (int i = 0; i < m_installed.size(); ++i) {
             const RustInstalledItem& it = m_installed.at(i);
@@ -9523,43 +10362,41 @@ class RustContentManagerDialog : public QDialog {
             QNetworkReply* rep = nextPoolNam()->get(req);
             m_activeReplies.append(rep);
 
-            connect(rep, &QNetworkReply::finished, this, [this, rep, itemId, itemKind]() {
+            connect(rep, &QNetworkReply::finished, this, [this, rep, itemId, itemKind, finishOne]() {
                 m_activeReplies.removeAll(rep);
                 const QByteArray data = rep->readAll();
                 const QNetworkReply::NetworkError err = rep->error();
                 rep->deleteLater();
-                if (err != QNetworkReply::NoError) {
-                    return;
-                }
-                const QJsonArray vers = QJsonDocument::fromJson(data).array();
-                if (vers.isEmpty()) {
-                    return;
-                }
-                const QJsonObject newest = vers.first().toObject();
-                const QString verNum = newest.value(QStringLiteral("version_number")).toString().trimmed();
-                const QJsonArray files = newest.value(QStringLiteral("files")).toArray();
-                if (files.isEmpty()) {
-                    return;
-                }
-                const QJsonObject fObj = files.first().toObject();
-                const QUrl dlUrl(fObj.value(QStringLiteral("url")).toString().trimmed());
-                const QString fname = sanitizeInstanceFolderName(fObj.value(QStringLiteral("filename")).toString().trimmed());
-                const qint64 sz = static_cast<qint64>(fObj.value(QStringLiteral("size")).toDouble(0.0));
-                if (!dlUrl.isValid() || fname.isEmpty()) {
-                    return;
-                }
-                for (RustInstalledItem& installed : m_installed) {
-                    if (installed.source == QLatin1String("modrinth") && installed.id == itemId && installed.kind == itemKind) {
-                        installed.latestVersion = verNum;
-                        installed.updateAvailable = (!verNum.isEmpty() && installed.version != verNum) || installed.filename != fname;
-                        if (installed.updateAvailable) {
-                            installed.updateUrl = dlUrl;
-                            installed.updateFilename = fname;
-                            installed.updateSize = sz;
+                if (err == QNetworkReply::NoError) {
+                    const QJsonArray vers = QJsonDocument::fromJson(data).array();
+                    if (!vers.isEmpty()) {
+                        const QJsonObject newest = vers.first().toObject();
+                        const QString verNum = newest.value(QStringLiteral("version_number")).toString().trimmed();
+                        const QJsonArray files = newest.value(QStringLiteral("files")).toArray();
+                        if (!files.isEmpty()) {
+                            const QJsonObject fObj = files.first().toObject();
+                            const QUrl dlUrl(fObj.value(QStringLiteral("url")).toString().trimmed());
+                            const QString fname = sanitizeInstanceFolderName(fObj.value(QStringLiteral("filename")).toString().trimmed());
+                            const qint64 sz = static_cast<qint64>(fObj.value(QStringLiteral("size")).toDouble(0.0));
+                            if (dlUrl.isValid() && !fname.isEmpty()) {
+                                for (RustInstalledItem& installed : m_installed) {
+                                    if (installed.source == QLatin1String("modrinth") && installed.id == itemId
+                                        && installed.kind == itemKind) {
+                                        installed.latestVersion = verNum;
+                                        installed.updateAvailable =
+                                            (!verNum.isEmpty() && installed.version != verNum) || installed.filename != fname;
+                                        if (installed.updateAvailable) {
+                                            installed.updateUrl = dlUrl;
+                                            installed.updateFilename = fname;
+                                            installed.updateSize = sz;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                populateAllInstalledTables();
+                finishOne();
             });
         }
     }
@@ -9585,6 +10422,7 @@ class RustContentManagerDialog : public QDialog {
             t.version = it.latestVersion;
             t.filename = it.updateFilename.isEmpty() ? it.filename : it.updateFilename;
             t.url = it.updateUrl;
+            t.iconUrl = it.iconUrl;
             t.sha256 = it.updateSha256;
             t.expectedSize = it.updateSize;
             t.oldFilename = it.filename;
@@ -9637,6 +10475,7 @@ class RustContentManagerDialog : public QDialog {
                 t.version = e.latestVersion;
                 t.filename = e.filename;
                 t.url = e.downloadUrl;
+                t.iconUrl = e.iconUrl;
                 t.sha256 = e.sha256;
                 t.expectedSize = e.fileSize;
                 readyTasks.append(t);
@@ -9684,6 +10523,7 @@ class RustContentManagerDialog : public QDialog {
                                 t.version = newest.value(QStringLiteral("version_number")).toString().trimmed();
                                 t.filename = fname;
                                 t.url = dlUrl;
+                                t.iconUrl = e.iconUrl;
                                 t.expectedSize = static_cast<qint64>(fObj.value(QStringLiteral("size")).toDouble(0.0));
                                 sharedTasks->append(t);
                             }
@@ -9777,6 +10617,9 @@ class RustContentManagerDialog : public QDialog {
                 it.version = task.version;
                 it.filename = task.filename;
                 it.sha256 = task.sha256;
+                if (task.iconUrl.isValid()) {
+                    it.iconUrl = task.iconUrl;
+                }
                 it.enabled = true;
                 it.updateAvailable = false;
                 it.latestVersion = task.version;
@@ -9793,6 +10636,7 @@ class RustContentManagerDialog : public QDialog {
             ni.version = task.version;
             ni.filename = task.filename;
             ni.sha256 = task.sha256;
+            ni.iconUrl = task.iconUrl;
             ni.enabled = true;
             ni.latestVersion = task.version;
             m_installed.append(ni);
@@ -9991,6 +10835,9 @@ class RustContentManagerDialog : public QDialog {
         const QString exe = m_mgr->findLauncherExe();
         if (exe.isEmpty()) {
             m_horizonInstalledLbl->setText(QObject::tr("Installed Horizon Game Versions: Elyhorizon not installed yet"));
+            if (m_cardUpdateAll && !m_updateAllInFlight) {
+                m_cardUpdateAll->setBadge(QObject::tr("Setup"), false);
+            }
             return;
         }
 
@@ -10007,29 +10854,39 @@ class RustContentManagerDialog : public QDialog {
             m_horizonInstalledLbl->setText(
                 QObject::tr("Installed Horizon Game Versions: %1")
                     .arg(out.isEmpty() ? QObject::tr("None installed yet") : out.replace(QLatin1Char('\n'), QStringLiteral(" | "))));
+            if (m_cardUpdateAll && !m_updateAllInFlight) {
+                m_cardUpdateAll->setBadge(out.isEmpty() ? QObject::tr("Install") : QObject::tr("Ready"), !out.isEmpty());
+            }
         });
         connect(proc, &QProcess::errorOccurred, proc, &QObject::deleteLater);
         proc->start(exe, { QStringLiteral("versions"), QStringLiteral("--installed") });
     }
 
-    void runHorizonVersionInstall(const QString& channel)
+    void runHorizonVersionInstall(const QString& channel, std::function<void(bool ok)> onFinished = nullptr)
     {
         if (!m_mgr) {
+            if (onFinished) {
+                onFinished(false);
+            }
             return;
         }
         const QString exe = m_mgr->findLauncherExe();
         if (exe.isEmpty()) {
-            BaseInstance* target = APPLICATION->instances()->getInstanceById(m_instId);
-            m_mgr->prepareAssetsInteractive(target);
+            if (onFinished) {
+                onFinished(false);
+            }
             return;
         }
         if (m_versionProc && m_versionProc->state() != QProcess::NotRunning) {
-            m_versionLog->appendPlainText(QObject::tr("A Horizon version update is already running..."));
+            logVersion(QObject::tr("A Horizon version update is already running..."));
+            if (onFinished) {
+                onFinished(false);
+            }
             return;
         }
 
-        m_versionLog->appendPlainText(QObject::tr("Running: horizon-launcher.exe install %1").arg(channel));
-        m_statusLabel->setText(QObject::tr("Installing / updating Horizon Rust engine (%1)...").arg(channel));
+        logVersion(QObject::tr("Running: horizon-launcher.exe install %1").arg(channel));
+        m_statusLabel->setText(QObject::tr("Checking / updating Horizon Rust engine (%1)...").arg(channel));
         m_progressBar->setVisible(true);
         m_progressBar->setRange(0, 0);
 
@@ -10039,32 +10896,28 @@ class RustContentManagerDialog : public QDialog {
         proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
         proc->setProcessChannelMode(QProcess::MergedChannels);
 
-        connect(proc, &QProcess::readyRead, this, [this, proc]() {
-            const QString txt = stripAnsiEscapes(QString::fromUtf8(proc->readAll())).trimmed();
-            if (!txt.isEmpty()) {
-                m_versionLog->appendPlainText(txt);
-            }
-        });
-        connect(proc, &QProcess::finished, this, [this, proc, channel](int exitCode, QProcess::ExitStatus st) {
-            const QString tail = stripAnsiEscapes(QString::fromUtf8(proc->readAll())).trimmed();
-            if (!tail.isEmpty()) {
-                m_versionLog->appendPlainText(tail);
-            }
+        connect(proc, &QProcess::readyRead, this,
+                [this, proc]() { logVersion(stripAnsiEscapes(QString::fromUtf8(proc->readAll()))); });
+        connect(proc, &QProcess::finished, this, [this, proc, channel, onFinished](int exitCode, QProcess::ExitStatus st) {
+            logVersion(stripAnsiEscapes(QString::fromUtf8(proc->readAll())));
             proc->deleteLater();
-            m_progressBar->setRange(0, 100);
-            m_progressBar->setValue(exitCode == 0 ? 100 : 0);
-            if (st == QProcess::NormalExit && exitCode == 0) {
-                m_statusLabel->setText(QObject::tr("Updated Horizon Rust engine (%1) successfully!").arg(channel));
+            const bool ok = (st == QProcess::NormalExit && exitCode == 0);
+            if (onFinished) {
+                onFinished(ok);
             } else {
-                m_statusLabel->setText(QObject::tr("Horizon engine update exited with code %1.").arg(exitCode));
+                m_progressBar->setRange(0, 100);
+                m_progressBar->setValue(ok ? 100 : 0);
+                m_statusLabel->setText(ok ? QObject::tr("Updated Horizon Rust engine (%1) successfully!").arg(channel)
+                                          : QObject::tr("Horizon engine update exited with code %1.").arg(exitCode));
+                refreshVersionStatus();
             }
-            refreshVersionStatus();
         });
-        connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-            m_versionLog->appendPlainText(proc->errorString());
+        connect(proc, &QProcess::errorOccurred, this, [this, proc, onFinished](QProcess::ProcessError) {
+            logVersion(proc->errorString());
             proc->deleteLater();
-            m_progressBar->setRange(0, 100);
-            m_progressBar->setValue(0);
+            if (onFinished) {
+                onFinished(false);
+            }
         });
         proc->start(exe, { QStringLiteral("install"), channel });
     }
@@ -10074,6 +10927,11 @@ class RustContentManagerDialog : public QDialog {
     QString m_instName;
     QString m_instRoot;
     QString m_gameDir;
+    QString m_iconCacheDir;
+
+    RustActionCard* m_cardUpdateAll = nullptr;
+    RustActionCard* m_cardToolchain = nullptr;
+    RustActionCard* m_cardRescan = nullptr;
 
     QTabWidget* m_tabs = nullptr;
     QTableWidget* m_modsTable = nullptr;
@@ -10116,6 +10974,10 @@ class RustContentManagerDialog : public QDialog {
     QList<QPointer<QNetworkReply>> m_batchActiveReplies;
     QPointer<ParallelFileDownloader> m_activeLargeDl;
 
+    QHash<QString, QIcon> m_iconMemCache;
+    QSet<QString> m_iconFetchInFlight;
+    QSet<QString> m_localIconTried;
+
     QList<RustInstalledItem> m_installed;
     QList<RustRegistryEntry> m_horizonRegistry;
     QList<RustRegistryEntry> m_modrinthResults;
@@ -10133,8 +10995,10 @@ class RustContentManagerDialog : public QDialog {
     bool m_batchCancelled = false;
     bool m_registryFetchInFlight = false;
     bool m_populatingTables = false;
+    bool m_updateAllInFlight = false;
+    bool m_toolchainPipelineInFlight = false;
+    bool m_rescanInFlight = false;
 };
-
 void ElyhorizonManager::openContentManager(BaseInstance* preferredInst, int initialTab)
 {
     BaseInstance* target = resolveRustInstance(preferredInst);
