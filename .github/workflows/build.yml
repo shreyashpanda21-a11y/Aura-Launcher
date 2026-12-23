@@ -142,6 +142,21 @@ jobs:
       # BUILD
       ##
 
+      - name: Stamp Aura Launcher release version into BuildConfig
+        if: ${{ github.event_name == 'release' || inputs.release-tag != '' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release-tag || '' }}
+        run: |
+          CLEAN_VER="${RELEASE_TAG#v}"
+          CLEAN_VER="${CLEAN_VER#V}"
+          if [ -n "$CLEAN_VER" ] && [ -f "buildconfig/BuildConfig.cpp.in" ]; then
+            sed -E "s/Aura Launcher [0-9]+\.[0-9]+(\.[0-9]+)*/Aura Launcher ${CLEAN_VER}/g" buildconfig/BuildConfig.cpp.in > buildconfig/BuildConfig.cpp.in.tmp
+            mv buildconfig/BuildConfig.cpp.in.tmp buildconfig/BuildConfig.cpp.in
+            echo "Stamped BuildConfig display name to: Aura Launcher ${CLEAN_VER}"
+            grep -n "Aura Launcher" buildconfig/BuildConfig.cpp.in || true
+          fi
+
       - name: Configure project
         run: |
           cmake --preset "$CMAKE_PRESET"

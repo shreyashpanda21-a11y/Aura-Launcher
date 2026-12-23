@@ -65,6 +65,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QCursor>
@@ -2834,7 +2835,7 @@ QString sanitizeHorizonPlayerName(const QString& rawName)
     return out;
 }
 
-void resolveAuraAccountForRust(QString* outPlayerName, bool* outIsOfflineOrNone)
+void resolveAuraAccountForRust(QString* outPlayerName, bool* outIsOfflineOrNone, bool* outIsMsa = nullptr)
 {
     MinecraftAccountPtr acc = APPLICATION->accounts()->defaultAccount();
     if (!acc) {
@@ -2844,6 +2845,9 @@ void resolveAuraAccountForRust(QString* outPlayerName, bool* outIsOfflineOrNone)
         if (outIsOfflineOrNone) {
             *outIsOfflineOrNone = true;
         }
+        if (outIsMsa) {
+            *outIsMsa = false;
+        }
         return;
     }
     const QString rawName = !acc->profileName().isEmpty() ? acc->profileName() : acc->displayName();
@@ -2852,6 +2856,9 @@ void resolveAuraAccountForRust(QString* outPlayerName, bool* outIsOfflineOrNone)
     }
     if (outIsOfflineOrNone) {
         *outIsOfflineOrNone = (acc->accountType() == AccountType::Offline);
+    }
+    if (outIsMsa) {
+        *outIsMsa = (acc->accountType() == AccountType::MSA);
     }
 }
 
@@ -3042,6 +3049,136 @@ QString stripAnsiEscapes(const QString& text)
     QString out = text;
     out.remove(kAnsiRe);
     return out;
+}
+
+QString extractFirstHttpUrl(const QString& rawText)
+{
+    static const QRegularExpression kUrlRe(QStringLiteral("https?://[^\\s\"'<>\\]\\)]+"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    const QString cleaned = stripAnsiEscapes(rawText);
+    const QRegularExpressionMatch m = kUrlRe.match(cleaned);
+    if (!m.hasMatch()) {
+        return {};
+    }
+    QString url = m.captured(0).trimmed();
+    while (url.endsWith(QLatin1Char('.')) || url.endsWith(QLatin1Char(',')) || url.endsWith(QLatin1Char(';'))
+           || url.endsWith(QLatin1Char(')'))) {
+        url.chop(1);
+    }
+    return url;
+}
+
+bool parseElyhorizonAccountList(const QByteArray& rawBytes, const QString& preferredName, QString* outMatchedAccount)
+{
+    const QString cleaned = stripAnsiEscapes(QString::fromUtf8(rawBytes)).trimmed();
+    if (cleaned.isEmpty()) {
+        return false;
+    }
+
+    QStringList foundNames;
+    QString selectedName;
+
+    auto collectAccountObj = [&](const QJsonObject& obj) {
+        const QString kind = obj.value(QStringLiteral("kind")).toString().trimmed().toLower();
+        const QString provider = obj.value(QStringLiteral("provider")).toString().trimmed().toLower();
+        const QString type = obj.value(QStringLiteral("type")).toString().trimmed().toLower();
+        if (kind == QLatin1String("offline") || provider == QLatin1String("offline") || type == QLatin1String("offline")) {
+            return;
+        }
+        QString name = obj.value(QStringLiteral("name")).toString().trimmed();
+        if (name.isEmpty()) {
+            name = obj.value(QStringLiteral("username")).toString().trimmed();
+        }
+        if (name.isEmpty()) {
+            name = obj.value(QStringLiteral("profile_name")).toString().trimmed();
+        }
+        if (name.isEmpty()) {
+            name = obj.value(QStringLiteral("id")).toString().trimmed();
+        }
+        if (name.isEmpty()) {
+            return;
+        }
+        foundNames.append(name);
+        if (obj.value(QStringLiteral("selected")).toBool() || obj.value(QStringLiteral("active")).toBool()
+            || obj.value(QStringLiteral("current")).toBool()) {
+            selectedName = name;
+        }
+    };
+
+    const QJsonDocument doc = QJsonDocument::fromJson(cleaned.toUtf8());
+    if (doc.isArray()) {
+        for (const QJsonValue& v : doc.array()) {
+            if (v.isObject()) {
+                collectAccountObj(v.toObject());
+            } else if (v.isString() && !v.toString().trimmed().isEmpty()) {
+                foundNames.append(v.toString().trimmed());
+            }
+        }
+    } else if (doc.isObject()) {
+        const QJsonObject root = doc.object();
+        const QString rootSel = root.value(QStringLiteral("selected")).toString().trimmed();
+        if (!rootSel.isEmpty()) {
+            selectedName = rootSel;
+        }
+        for (const QString& arrKey : { QStringLiteral("accounts"), QStringLiteral("items"), QStringLiteral("signed_in") }) {
+            if (root.value(arrKey).isArray()) {
+                for (const QJsonValue& v : root.value(arrKey).toArray()) {
+                    if (v.isObject()) {
+                        collectAccountObj(v.toObject());
+                    } else if (v.isString() && !v.toString().trimmed().isEmpty()) {
+                        foundNames.append(v.toString().trimmed());
+                    }
+                }
+            }
+        }
+    } else {
+        const QString low = cleaned.toLower();
+        if (!low.contains(QLatin1String("no account")) && !low.contains(QLatin1String("none"))
+            && !low.contains(QLatin1String("not signed"))) {
+            for (const QString& rawLine : cleaned.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                QString line = rawLine.trimmed();
+                if (line.isEmpty() || line.toLower().contains(QLatin1String("offline"))) {
+                    continue;
+                }
+                const bool isSel = line.startsWith(QLatin1Char('*')) || line.startsWith(QLatin1Char('>'));
+                if (isSel) {
+                    line.remove(0, 1);
+                    line = line.trimmed();
+                }
+                const QString token = line.split(QLatin1Char(' '), Qt::SkipEmptyParts).value(0).trimmed();
+                if (token.size() >= 3 && !token.contains(QLatin1Char(':'))) {
+                    foundNames.append(token);
+                    if (isSel) {
+                        selectedName = token;
+                    }
+                }
+            }
+        }
+    }
+
+    if (foundNames.isEmpty()) {
+        return false;
+    }
+
+    QString chosen;
+    if (!preferredName.isEmpty()) {
+        for (const QString& n : foundNames) {
+            if (n.compare(preferredName, Qt::CaseInsensitive) == 0) {
+                chosen = n;
+                break;
+            }
+        }
+    }
+    if (chosen.isEmpty() && !selectedName.isEmpty()) {
+        chosen = selectedName;
+    }
+    if (chosen.isEmpty()) {
+        chosen = foundNames.first();
+    }
+    if (outMatchedAccount) {
+        *outMatchedAccount = chosen;
+    }
+    return true;
 }
 
 QString parsePreparedPathFromOutput(const QString& rawOutput)
@@ -4517,13 +4654,138 @@ class ElyhorizonManager : public QObject {
 
         QString playerName;
         bool isOfflineOrNone = true;
-        resolveAuraAccountForRust(&playerName, &isOfflineOrNone);
+        bool isMsa = false;
+        resolveAuraAccountForRust(&playerName, &isOfflineOrNone, &isMsa);
 
         if (forceOffline || isOfflineOrNone) {
             launchOfflineDirectly(instId, inst->name(), playerName, nullptr);
-        } else {
-            launchPreparedDirectly(instId, inst->name(), horizonInstanceName(inst), nullptr);
+            return;
         }
+
+        const QString displayName = inst->name();
+        const QString hName = horizonInstanceName(inst);
+        querySignedInElyhorizonAccount(playerName, [this, instId, displayName, hName, playerName, isMsa](bool hasAccount,
+                                                                                                         const QString& matchedAccount) {
+            if (hasAccount) {
+                launchPreparedDirectly(instId, displayName, hName, nullptr, matchedAccount);
+            } else if (!isMsa) {
+                // Already signed into an Ely.by account in Aura Launcher -> launch directly under that exact username (no login popup!)
+                launchOfflineDirectly(instId, displayName, playerName, nullptr);
+            } else {
+                launchPreparedDirectly(instId, displayName, hName, nullptr, {});
+            }
+        });
+    }
+
+    void querySignedInElyhorizonAccount(const QString& preferredName,
+                                        std::function<void(bool hasAccount, const QString& matchedAccount)> onResult)
+    {
+        const QString exe = findLauncherExe();
+        if (exe.isEmpty()) {
+            if (onResult) {
+                onResult(false, {});
+            }
+            return;
+        }
+
+        auto* listProc = new QProcess(this);
+        configureSilentCliProcess(listProc);
+        listProc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+        listProc->setProcessChannelMode(QProcess::MergedChannels);
+        auto outBuf = std::make_shared<QByteArray>();
+        auto fired = std::make_shared<bool>(false);
+
+        connect(listProc, &QProcess::readyRead, this, [listProc, outBuf]() { outBuf->append(listProc->readAll()); });
+        auto finishCheck = [listProc, outBuf, fired, preferredName, onResult]() {
+            if (*fired) {
+                return;
+            }
+            *fired = true;
+            outBuf->append(listProc->readAll());
+            listProc->deleteLater();
+
+            QString matchedAccount;
+            const bool ok = parseElyhorizonAccountList(*outBuf, preferredName, &matchedAccount);
+            if (onResult) {
+                onResult(ok, matchedAccount);
+            }
+        };
+        connect(listProc, &QProcess::finished, this, [finishCheck](int, QProcess::ExitStatus) { finishCheck(); });
+        connect(listProc, &QProcess::errorOccurred, this, [finishCheck](QProcess::ProcessError) { finishCheck(); });
+        listProc->start(exe, { QStringLiteral("--json"), QStringLiteral("account"), QStringLiteral("list") });
+    }
+
+    void ensureElyByClientConfigured(const QString& launcherExe, std::function<void()> onReady)
+    {
+        if (launcherExe.isEmpty()) {
+            if (onReady) {
+                onReady();
+            }
+            return;
+        }
+        const QString workDir = QFileInfo(launcherExe).absolutePath();
+        auto* statusProc = new QProcess(this);
+        configureSilentCliProcess(statusProc);
+        statusProc->setWorkingDirectory(workDir);
+        statusProc->setProcessChannelMode(QProcess::MergedChannels);
+        auto outBuf = std::make_shared<QByteArray>();
+        auto done = std::make_shared<bool>(false);
+
+        connect(statusProc, &QProcess::readyRead, this, [statusProc, outBuf]() { outBuf->append(statusProc->readAll()); });
+        auto finishStatus = [this, statusProc, outBuf, done, launcherExe, workDir, onReady]() {
+            if (*done) {
+                return;
+            }
+            *done = true;
+            outBuf->append(statusProc->readAll());
+            statusProc->deleteLater();
+
+            const QString txt = stripAnsiEscapes(QString::fromUtf8(*outBuf));
+            const QJsonObject obj = QJsonDocument::fromJson(txt.toUtf8()).object();
+            QString cid = obj.value(QStringLiteral("client_id")).toString().trimmed();
+            if (cid.isEmpty()) {
+                cid = obj.value(QStringLiteral("effective_client_id")).toString().trimmed();
+            }
+            const bool alreadyConfigured =
+                !cid.isEmpty() && cid.compare(QStringLiteral("null"), Qt::CaseInsensitive) != 0
+                && !txt.contains(QLatin1String("missing"), Qt::CaseInsensitive)
+                && !txt.contains(QLatin1String("not configured"), Qt::CaseInsensitive);
+
+            if (alreadyConfigured) {
+                if (onReady) {
+                    onReady();
+                }
+                return;
+            }
+
+            // Configure official verified public Ely.by Desktop client ID (no secret required; RFC 7636 PKCE).
+            auto* cfgProc = new QProcess(this);
+            configureSilentCliProcess(cfgProc);
+            cfgProc->setWorkingDirectory(workDir);
+            auto cfgDone = std::make_shared<bool>(false);
+            auto finishCfg = [cfgProc, cfgDone, onReady]() {
+                if (*cfgDone) {
+                    return;
+                }
+                *cfgDone = true;
+                cfgProc->deleteLater();
+                if (onReady) {
+                    onReady();
+                }
+            };
+            connect(cfgProc, &QProcess::finished, this, [finishCfg](int, QProcess::ExitStatus) { finishCfg(); });
+            connect(cfgProc, &QProcess::errorOccurred, this, [finishCfg](QProcess::ProcessError) { finishCfg(); });
+            cfgProc->start(launcherExe, { QStringLiteral("account"), QStringLiteral("ely-configure") });
+            if (cfgProc->waitForStarted(2500)) {
+                cfgProc->write("{\"client_id\":\"elyherizondesktop\"}\n");
+                cfgProc->closeWriteChannel();
+            } else {
+                finishCfg();
+            }
+        };
+        connect(statusProc, &QProcess::finished, this, [finishStatus](int, QProcess::ExitStatus) { finishStatus(); });
+        connect(statusProc, &QProcess::errorOccurred, this, [finishStatus](QProcess::ProcessError) { finishStatus(); });
+        statusProc->start(launcherExe, { QStringLiteral("--json"), QStringLiteral("account"), QStringLiteral("ely-status") });
     }
 
     void openAutoSetupDialog(const QString& instId,
@@ -4592,11 +4854,11 @@ class ElyhorizonManager : public QObject {
         auto* dlg = new QDialog(m_window);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         dlg->setWindowTitle(useElyBy ? QObject::tr("Sign in with Ely.by") : QObject::tr("Sign in with Microsoft"));
-        dlg->resize(560, 320);
+        dlg->resize(620, 360);
 
         auto* layout = new QVBoxLayout(dlg);
-        auto* lbl = new QLabel(useElyBy ? QObject::tr("Opening Ely.by sign-in in your browser... Complete sign-in there and this window will finish automatically.")
-                                        : QObject::tr("Starting Microsoft sign-in... Follow the browser link and device code shown below."),
+        auto* lbl = new QLabel(useElyBy ? QObject::tr("Preparing Ely.by browser sign-in... Your default browser will open automatically.")
+                                        : QObject::tr("Starting Microsoft sign-in... Your browser will open with the login link and device code below."),
                                dlg);
         lbl->setWordWrap(true);
         layout->addWidget(lbl);
@@ -4605,28 +4867,96 @@ class ElyhorizonManager : public QObject {
         logView->setReadOnly(true);
         layout->addWidget(logView, 1);
 
+        auto* actionRow = new QHBoxLayout();
+        actionRow->setSpacing(8);
+        auto* openUrlBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("launch")), QObject::tr("Open Sign-In in Browser"), dlg);
+        openUrlBtn->setEnabled(false);
+        auto* copyUrlBtn = new QPushButton(QObject::tr("Copy Link"), dlg);
+        copyUrlBtn->setEnabled(false);
+        auto* openElyGuiBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Open Elyhorizon Window"), dlg);
+        QString nick;
+        resolveAuraAccountForRust(&nick, nullptr);
+        auto* playOffBtn = new QPushButton(QObject::tr("Play Offline (%1)").arg(nick), dlg);
+        actionRow->addWidget(openUrlBtn);
+        actionRow->addWidget(copyUrlBtn);
+        actionRow->addWidget(openElyGuiBtn);
+        actionRow->addWidget(playOffBtn);
+        actionRow->addStretch(1);
+        layout->addLayout(actionRow);
+
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dlg);
         layout->addWidget(buttons);
 
         auto* proc = new QProcess(dlg);
-        configureSilentCliProcess(proc);
+        // Do NOT force CREATE_NO_WINDOW on interactive browser sign-in so Windows ShellExecute can always spawn the system browser!
         proc->setWorkingDirectory(QFileInfo(exe).absolutePath());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HORIZON_ELY_CLIENT_ID"), QStringLiteral("elyherizondesktop"));
+        proc->setProcessEnvironment(env);
         proc->setProcessChannelMode(QProcess::MergedChannels);
 
-        connect(proc, &QProcess::readyRead, dlg, [proc, logView]() {
-            const QString chunk = QString::fromUtf8(proc->readAll()).trimmed();
-            if (!chunk.isEmpty()) {
-                logView->appendPlainText(chunk);
+        auto capturedUrl = std::make_shared<QString>();
+        auto openedOnce = std::make_shared<bool>(false);
+
+        auto handleChunk = [lbl, logView, openUrlBtn, copyUrlBtn, capturedUrl, openedOnce](const QString& rawChunk) {
+            const QString chunk = stripAnsiEscapes(rawChunk).trimmed();
+            if (chunk.isEmpty()) {
+                return;
+            }
+            logView->appendPlainText(chunk);
+            const QString foundUrl = extractFirstHttpUrl(chunk);
+            if (!foundUrl.isEmpty() && foundUrl != *capturedUrl) {
+                *capturedUrl = foundUrl;
+                openUrlBtn->setEnabled(true);
+                copyUrlBtn->setEnabled(true);
+                if (!*openedOnce) {
+                    *openedOnce = true;
+                    lbl->setText(QObject::tr("Browser sign-in link opened! Complete login in your browser (or click 'Open Sign-In in Browser' below)."));
+                    DesktopServices::openUrl(QUrl(foundUrl));
+                }
+            }
+        };
+
+        connect(openUrlBtn, &QPushButton::clicked, dlg, [capturedUrl]() {
+            if (!capturedUrl->isEmpty()) {
+                DesktopServices::openUrl(QUrl(*capturedUrl));
             }
         });
-        connect(proc, &QProcess::finished, dlg, [lbl, buttons](int exitCode, QProcess::ExitStatus status) {
+        connect(copyUrlBtn, &QPushButton::clicked, dlg, [capturedUrl, lbl]() {
+            if (!capturedUrl->isEmpty() && QApplication::clipboard()) {
+                QApplication::clipboard()->setText(*capturedUrl);
+                lbl->setText(QObject::tr("Sign-in link copied to clipboard! Paste it into your browser to finish signing in."));
+            }
+        });
+        connect(openElyGuiBtn, &QPushButton::clicked, dlg, [this]() { openElyhorizonUi(); });
+        connect(playOffBtn, &QPushButton::clicked, dlg, [this, dlg, proc]() {
+            if (proc->state() != QProcess::NotRunning) {
+                proc->terminate();
+                proc->waitForFinished(500);
+                if (proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                }
+            }
+            dlg->close();
+            if (BaseInstance* rustInst = resolveRustInstance(nullptr)) {
+                launchInstance(rustInst, true);
+            }
+        });
+
+        connect(proc, &QProcess::readyRead, dlg, [proc, handleChunk]() { handleChunk(QString::fromUtf8(proc->readAll())); });
+        connect(proc, &QProcess::finished, dlg, [proc, lbl, buttons, handleChunk](int exitCode, QProcess::ExitStatus status) {
+            handleChunk(QString::fromUtf8(proc->readAll()));
             buttons->clear();
             buttons->addButton(QDialogButtonBox::Close);
             if (status == QProcess::NormalExit && exitCode == 0) {
                 lbl->setText(QObject::tr("Signed in successfully! You can now launch Minecraft Rust Edition directly from Aura Launcher."));
             } else {
-                lbl->setText(QObject::tr("Sign-in exited with code %1. Check the log below.").arg(exitCode));
+                lbl->setText(QObject::tr("Sign-in exited with code %1. If your browser did not open, click 'Open Elyhorizon Window' or 'Play Offline'.").arg(exitCode));
             }
+        });
+        connect(proc, &QProcess::errorOccurred, dlg, [proc, lbl, logView](QProcess::ProcessError) {
+            logView->appendPlainText(proc->errorString());
+            lbl->setText(QObject::tr("Could not start sign-in process. Click 'Open Elyhorizon Window' or 'Play Offline'."));
         });
         connect(buttons, &QDialogButtonBox::rejected, dlg, [dlg, proc]() {
             if (proc->state() != QProcess::NotRunning) {
@@ -4639,10 +4969,29 @@ class ElyhorizonManager : public QObject {
             dlg->close();
         });
 
-        QStringList args;
-        args << QStringLiteral("account") << (useElyBy ? QStringLiteral("ely-sign-in") : QStringLiteral("sign-in"));
-        proc->start(exe, args);
         dlg->show();
+
+        QPointer<QDialog> guardedDlg(dlg);
+        QPointer<QProcess> guardedProc(proc);
+        auto startSignInProc = [guardedDlg, guardedProc, exe, useElyBy, lbl, openedOnce]() {
+            if (!guardedDlg || !guardedProc) {
+                return;
+            }
+            QStringList args;
+            args << QStringLiteral("account") << (useElyBy ? QStringLiteral("ely-sign-in") : QStringLiteral("sign-in"));
+            guardedProc->start(exe, args);
+            QTimer::singleShot(4500, guardedDlg.data(), [guardedDlg, guardedProc, lbl, openedOnce]() {
+                if (guardedDlg && guardedProc && guardedProc->state() != QProcess::NotRunning && !*openedOnce) {
+                    lbl->setText(QObject::tr("Waiting for browser sign-in... If your browser didn't open automatically, click 'Open Elyhorizon Window' or 'Play Offline'."));
+                }
+            });
+        };
+
+        if (useElyBy) {
+            ensureElyByClientConfigured(exe, startSignInProc);
+        } else {
+            startSignInProc();
+        }
     }
 
     // Direct Offline Launch: starts horizon-client.exe directly with --resources, --game-dir, --home, --name
@@ -4870,7 +5219,8 @@ class ElyhorizonManager : public QObject {
     void launchPreparedDirectly(const QString& instId,
                                 const QString& displayName,
                                 const QString& hName,
-                                std::function<void(bool startedOk, bool needsAuth, bool needsPrepare, const QString& output)> onFeedback)
+                                std::function<void(bool startedOk, bool needsAuth, bool needsPrepare, const QString& output)> onFeedback,
+                                const QString& preferredAccount = {})
     {
         if (isRunning(instId)) {
             return;
@@ -4888,7 +5238,7 @@ class ElyhorizonManager : public QObject {
         const QString workDir = QFileInfo(exe).absolutePath();
         const QString clientExe = QDir(workDir).filePath(QStringLiteral("horizon-client.exe"));
 
-        auto doPlay = [this, exe, workDir, instId, displayName, hName, onFeedback]() {
+        auto doPlay = [this, exe, workDir, instId, displayName, hName, onFeedback, preferredAccount]() {
             if (isRunning(instId)) {
                 return;
             }
@@ -5034,7 +5384,12 @@ class ElyhorizonManager : public QObject {
             m_runningModes.insert(instId, QObject::tr("Online"));
             notifyStateChanged();
 
-            gameProc->start(exe, { QStringLiteral("play"), QStringLiteral("--instance"), hName });
+            QStringList playArgs;
+            playArgs << QStringLiteral("play") << QStringLiteral("--instance") << hName;
+            if (!preferredAccount.isEmpty()) {
+                playArgs << QStringLiteral("--account") << preferredAccount;
+            }
+            gameProc->start(exe, playArgs);
         };
 
         auto ensureInstanceAndPlay = [this, exe, workDir, hName, doPlay]() {
@@ -6537,7 +6892,8 @@ void RustAutoSetupDialog::step6LaunchRustEdition()
 
     QString playerName;
     bool isOfflineOrNone = true;
-    resolveAuraAccountForRust(&playerName, &isOfflineOrNone);
+    bool isMsa = false;
+    resolveAuraAccountForRust(&playerName, &isOfflineOrNone, &isMsa);
     const bool useOffline = m_forceOffline || isOfflineOrNone;
 
     QPointer<RustAutoSetupDialog> self(this);
@@ -6567,22 +6923,45 @@ void RustAutoSetupDialog::step6LaunchRustEdition()
                               QObject::tr("Rust Edition exited before opening. Review the log above, click Retry, or open Elyhorizon."));
     };
 
-    if (useOffline) {
-        const QString rawResDir = m_mgr->findPreparedResourcesDir();
-        const QString isoResDir = ensureIsolatedPreparedResources(rawResDir, m_mgr->preferredInstallDir(), false);
-        setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition (Offline)"),
-                 QObject::tr("Starting \"%1\" offline as \"%2\"...").arg(m_instName, playerName), true);
-        logLine(QObject::tr("Launching \"%1\" in isolated Offline Mode as \"%2\"...").arg(m_instName, playerName));
-        if (!isoResDir.isEmpty()) {
-            logLine(QObject::tr("Isolated Resources: %1").arg(QDir::toNativeSeparators(isoResDir)));
+    auto startOffline = [self, playerName, feedbackCb]() {
+        if (!self || !self->m_mgr || self->m_cancelled) {
+            return;
         }
-        m_mgr->launchOfflineDirectly(m_instId, m_instName, playerName, feedbackCb);
-    } else {
-        setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition"),
-                 QObject::tr("Starting \"%1\"...").arg(m_instName), true);
-        logLine(QObject::tr("Launching instance \"%1\" via Elyhorizon...").arg(m_horizonName));
-        m_mgr->launchPreparedDirectly(m_instId, m_instName, m_horizonName, feedbackCb);
+        const QString rawResDir = self->m_mgr->findPreparedResourcesDir();
+        const QString isoResDir = ensureIsolatedPreparedResources(rawResDir, self->m_mgr->preferredInstallDir(), false);
+        self->setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition (Offline)"),
+                       QObject::tr("Starting \"%1\" offline as \"%2\"...").arg(self->m_instName, playerName), true);
+        self->logLine(QObject::tr("Launching \"%1\" in isolated Offline Mode as \"%2\"...").arg(self->m_instName, playerName));
+        if (!isoResDir.isEmpty()) {
+            self->logLine(QObject::tr("Isolated Resources: %1").arg(QDir::toNativeSeparators(isoResDir)));
+        }
+        self->m_mgr->launchOfflineDirectly(self->m_instId, self->m_instName, playerName, feedbackCb);
+    };
+
+    if (useOffline) {
+        startOffline();
+        return;
     }
+
+    m_mgr->querySignedInElyhorizonAccount(playerName, [self, isMsa, feedbackCb, startOffline](bool hasAccount,
+                                                                                              const QString& matchedAccount) {
+        if (!self || !self->m_mgr || self->m_cancelled) {
+            return;
+        }
+        if (hasAccount) {
+            self->setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition"),
+                           QObject::tr("Starting \"%1\" as \"%2\"...").arg(self->m_instName, matchedAccount), true);
+            self->logLine(QObject::tr("Launching instance \"%1\" via Elyhorizon as \"%2\"...").arg(self->m_horizonName, matchedAccount));
+            self->m_mgr->launchPreparedDirectly(self->m_instId, self->m_instName, self->m_horizonName, feedbackCb, matchedAccount);
+        } else if (!isMsa) {
+            startOffline();
+        } else {
+            self->setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition"),
+                           QObject::tr("Starting \"%1\"...").arg(self->m_instName), true);
+            self->logLine(QObject::tr("Launching instance \"%1\" via Elyhorizon...").arg(self->m_horizonName));
+            self->m_mgr->launchPreparedDirectly(self->m_instId, self->m_instName, self->m_horizonName, feedbackCb, {});
+        }
+    });
 }
 
 void RustAutoSetupDialog::runAccountSignIn(bool useElyBy)
@@ -6593,55 +6972,80 @@ void RustAutoSetupDialog::runAccountSignIn(bool useElyBy)
     m_authRow->hide();
     m_forceOffline = false;
     setStage(useElyBy ? QObject::tr("Signing in with Ely.by...") : QObject::tr("Signing in with Microsoft..."),
-             QObject::tr("Complete sign-in in your browser — Aura Launcher will automatically launch Rust Edition once signed in."),
+             QObject::tr("Opening your system browser for sign-in — Aura Launcher will continue automatically once signed in."),
              true);
 
-    auto* proc = new QProcess(this);
-    m_activeProc = proc;
-    configureSilentCliProcess(proc);
-    proc->setWorkingDirectory(m_elyDir);
-    proc->setProcessChannelMode(QProcess::MergedChannels);
-
-    connect(proc, &QProcess::readyRead, this, [this, proc]() {
-        const QString text = QString::fromUtf8(proc->readAll());
-        for (const QString& line : text.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
-            logLine(line);
-        }
-    });
-
-    connect(proc, &QProcess::finished, this, [this, proc](int exitCode, QProcess::ExitStatus status) {
-        logLine(QString::fromUtf8(proc->readAll()));
-        proc->deleteLater();
-        if (m_cancelled) {
+    QPointer<RustAutoSetupDialog> self(this);
+    auto beginProc = [self, useElyBy]() {
+        if (!self || self->m_cancelled) {
             return;
         }
-        if (status == QProcess::NormalExit && exitCode == 0) {
-            logLine(QObject::tr("Account sign-in complete! Continuing setup..."));
-            if (m_mgr && !m_mgr->hasPreparedHorizonResources() && !m_preparedMcDir.isEmpty()) {
-                step5PrepareRustAssets(m_preparedMcDir);
-            } else if (m_launchAfterSetup) {
-                step6LaunchRustEdition();
-            } else {
-                m_finished = true;
-                m_stageLabel->setText(QObject::tr("Signed In & Ready!"));
-                m_detailLabel->setText(QObject::tr("You can now launch Minecraft Rust Edition directly from Aura Launcher."));
-                m_progress->setRange(0, 100);
-                m_progress->setValue(100);
-                m_cancelBtn->setText(QObject::tr("Close"));
+        auto* proc = new QProcess(self.data());
+        self->m_activeProc = proc;
+        proc->setWorkingDirectory(self->m_elyDir);
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HORIZON_ELY_CLIENT_ID"), QStringLiteral("elyherizondesktop"));
+        proc->setProcessEnvironment(env);
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+
+        auto openedUrl = std::make_shared<bool>(false);
+        auto handleText = [self, openedUrl](const QString& rawText) {
+            const QString cleaned = stripAnsiEscapes(rawText);
+            for (const QString& line : cleaned.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+                self->logLine(line);
             }
-        } else {
-            showSignInPrompt(QObject::tr("Sign-in did not complete (exit code %1). Try again or click Play Offline.").arg(exitCode));
-        }
-    });
+            if (!*openedUrl) {
+                const QString url = extractFirstHttpUrl(cleaned);
+                if (!url.isEmpty()) {
+                    *openedUrl = true;
+                    DesktopServices::openUrl(QUrl(url));
+                }
+            }
+        };
 
-    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
-        proc->deleteLater();
-        if (!m_cancelled) {
-            showSignInPrompt(QObject::tr("Could not launch browser sign-in. Click Play Offline or Open Elyhorizon."));
-        }
-    });
+        connect(proc, &QProcess::readyRead, self.data(), [proc, handleText]() { handleText(QString::fromUtf8(proc->readAll())); });
 
-    proc->start(m_launcherExe, { QStringLiteral("account"), useElyBy ? QStringLiteral("ely-sign-in") : QStringLiteral("sign-in") });
+        connect(proc, &QProcess::finished, self.data(), [self, proc, handleText](int exitCode, QProcess::ExitStatus status) {
+            handleText(QString::fromUtf8(proc->readAll()));
+            proc->deleteLater();
+            if (!self || self->m_cancelled) {
+                return;
+            }
+            if (status == QProcess::NormalExit && exitCode == 0) {
+                self->logLine(QObject::tr("Account sign-in complete! Continuing setup..."));
+                if (self->m_mgr && !self->m_mgr->hasPreparedHorizonResources() && !self->m_preparedMcDir.isEmpty()) {
+                    self->step5PrepareRustAssets(self->m_preparedMcDir);
+                } else if (self->m_launchAfterSetup) {
+                    self->step6LaunchRustEdition();
+                } else {
+                    self->m_finished = true;
+                    self->m_stageLabel->setText(QObject::tr("Signed In & Ready!"));
+                    self->m_detailLabel->setText(QObject::tr("You can now launch Minecraft Rust Edition directly from Aura Launcher."));
+                    self->m_progress->setRange(0, 100);
+                    self->m_progress->setValue(100);
+                    self->m_cancelBtn->setText(QObject::tr("Close"));
+                }
+            } else {
+                self->showSignInPrompt(QObject::tr("Sign-in did not complete (exit code %1). Try again, click Open Elyhorizon, or Play Offline.").arg(exitCode));
+            }
+        });
+
+        connect(proc, &QProcess::errorOccurred, self.data(), [self, proc](QProcess::ProcessError) {
+            proc->deleteLater();
+            if (self && !self->m_cancelled) {
+                self->showSignInPrompt(QObject::tr("Could not launch browser sign-in. Click Play Offline or Open Elyhorizon."));
+            }
+        });
+
+        proc->start(self->m_launcherExe,
+                    { QStringLiteral("account"), useElyBy ? QStringLiteral("ely-sign-in") : QStringLiteral("sign-in") });
+    };
+
+    if (useElyBy && m_mgr) {
+        m_mgr->ensureElyByClientConfigured(m_launcherExe, beginProc);
+    } else {
+        beginProc();
+    }
 }
 
 void RustAutoSetupDialog::openElyhorizonFallback()
@@ -8785,6 +9189,20 @@ class RustContentManagerDialog : public QDialog {
                     logVersion(okLatest ? QObject::tr("Horizon latest check/update finished.")
                                         : QObject::tr("Horizon latest returned non-zero (checking nightly next)..."));
                     runHorizonVersionInstall(QStringLiteral("nightly"), [this, okLatest](bool okNightly) {
+                        // Re-register bundled Elyhorizon client so Ely.by account support stays selected after upstream channel updates
+                        if (m_mgr) {
+                            const QString lExe = m_mgr->findLauncherExe();
+                            const QString eDir = QFileInfo(lExe).absolutePath();
+                            const QString cExe = QDir(eDir).filePath(QStringLiteral("horizon-client.exe"));
+                            if (!lExe.isEmpty() && QFileInfo::exists(cExe)) {
+                                auto* reimp = new QProcess(this);
+                                configureSilentCliProcess(reimp);
+                                reimp->setWorkingDirectory(eDir);
+                                connect(reimp, &QProcess::finished, reimp, &QObject::deleteLater);
+                                connect(reimp, &QProcess::errorOccurred, reimp, &QObject::deleteLater);
+                                reimp->start(lExe, { QStringLiteral("import-build"), cExe, QStringLiteral("--trust-unsigned") });
+                            }
+                        }
                         m_updateAllInFlight = false;
                         m_cardUpdateAll->setEnabled(true);
                         m_progressBar->setRange(0, 100);
@@ -10811,6 +11229,23 @@ class RustContentManagerDialog : public QDialog {
         m_batchQueue.clear();
         m_largeQueue.clear();
         m_batchRunning = false;
+        m_registryFetchInFlight = false;
+        m_updateAllInFlight = false;
+        m_toolchainPipelineInFlight = false;
+        m_rescanInFlight = false;
+        if (m_cardUpdateAll) {
+            m_cardUpdateAll->setEnabled(true);
+        }
+        if (m_cardToolchain) {
+            m_cardToolchain->setEnabled(true);
+        }
+        if (m_cardRescan) {
+            m_cardRescan->setEnabled(true);
+        }
+        if (m_progressBar) {
+            m_progressBar->setRange(0, 100);
+            m_progressBar->setValue(0);
+        }
         if (m_cancelDlBtn) {
             m_cancelDlBtn->hide();
         }
@@ -11584,6 +12019,10 @@ class AuraSelfUpdater : public QObject {
                 // Write a clean detached Windows updater script that waits for Aura to exit, swaps ONLY program files
                 // (never touching instances, worlds, mods, shaders, resource packs, accounts, settings, or cached mc263/toolchain),
                 // updates aura-version.txt, cleans up staging, and relaunches Aura Launcher automatically.
+                // Stamp aura-version.txt cleanly into stageRoot before robocopy runs so the updated launcher
+                // immediately displays the new version in its title bar and all dialogs on relaunch.
+                writeUtf8File(QDir(stageRoot).filePath(QStringLiteral("aura-version.txt")), remoteTag + QLatin1Char('\n'));
+
                 const qint64 pid = QCoreApplication::applicationPid();
                 const QString scriptPath =
                     QDir(QDir::tempPath()).filePath(QStringLiteral("aura_apply_update_%1.cmd").arg(pid));
@@ -11616,7 +12055,7 @@ class AuraSelfUpdater : public QObject {
                         "/XD instances meta icons java logs \"elyhorizon\\mc263\" \"elyhorizon\\toolchain\" "
                         "/XF accounts.json prismlauncher.cfg portable.txt *.log .aura-build-stamp .aura-prepared-path\r\n"
                         "if %ERRORLEVEL% LSS 8 (\r\n"
-                        "  > \"%APP_DIR%\\aura-version.txt\" echo %NEW_VER%\r\n"
+                        "  (echo.%NEW_VER%)> \"%APP_DIR%\\aura-version.txt\"\r\n"
                         ")\r\n"
                         "rmdir /S /Q \"%STAGE_TOP%\" >NUL 2>&1\r\n"
                         "start \"\" \"%APP_EXE%\"\r\n"
@@ -11656,16 +12095,45 @@ class AuraSelfUpdater : public QObject {
 };
 
 
+QString auraResolvedVersionString()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    QString raw = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-version.txt")));
+    if (raw.isEmpty() || raw.startsWith(QLatin1String("dev-"), Qt::CaseInsensitive)) {
+        return {};
+    }
+    if (raw.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
+        raw.remove(0, 1);
+    }
+    return raw.trimmed();
+}
+
+QString auraResolvedDisplayName()
+{
+    const QString ver = auraResolvedVersionString();
+    if (!ver.isEmpty()) {
+        return QStringLiteral("Aura Launcher %1").arg(ver);
+    }
+    return BuildConfig.LAUNCHER_DISPLAYNAME;
+}
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
 {
     ui->setupUi(this);
 
+    const QString auraVer = auraResolvedVersionString();
+    if (!auraVer.isEmpty()) {
+        QCoreApplication::setApplicationVersion(auraVer);
+    }
+    const QString auraDisplayName = auraResolvedDisplayName();
+    QApplication::setApplicationDisplayName(auraDisplayName);
+
     setWindowIcon(APPLICATION->logo());
-    setWindowTitle(APPLICATION->applicationDisplayName());
+    setWindowTitle(auraDisplayName);
 #ifndef QT_NO_ACCESSIBILITY
-    setAccessibleName(BuildConfig.LAUNCHER_DISPLAYNAME);
+    setAccessibleName(auraDisplayName);
 #endif
 
     // instance toolbar stuff
@@ -12437,15 +12905,18 @@ void MainWindow::retranslateUi()
     changeIconButton->setToolTip(ui->actionChangeInstIcon->toolTip());
     renameButton->setToolTip(ui->actionRenameInstance->toolTip());
 
+    const QString displayName = auraResolvedDisplayName();
+    setWindowTitle(displayName);
+
     // replace the %1 with the launcher display name in some actions
     if (helpMenuButton->toolTip().contains("%1"))
-        helpMenuButton->setToolTip(helpMenuButton->toolTip().arg(BuildConfig.LAUNCHER_DISPLAYNAME));
+        helpMenuButton->setToolTip(helpMenuButton->toolTip().arg(displayName));
 
     for (auto action : ui->helpMenu->actions()) {
         if (action->text().contains("%1"))
-            action->setText(action->text().arg(BuildConfig.LAUNCHER_DISPLAYNAME));
+            action->setText(action->text().arg(displayName));
         if (action->toolTip().contains("%1"))
-            action->setToolTip(action->toolTip().arg(BuildConfig.LAUNCHER_DISPLAYNAME));
+            action->setToolTip(action->toolTip().arg(displayName));
     }
 }
 
@@ -12525,7 +12996,7 @@ void MainWindow::showInstanceContextMenu(const QPoint& pos)
     } else {
         auto group = view->groupNameAt(pos);
 
-        QAction* actionVoid = new QAction(group.isNull() ? BuildConfig.LAUNCHER_DISPLAYNAME : group, this);
+        QAction* actionVoid = new QAction(group.isNull() ? auraResolvedDisplayName() : group, this);
         actionVoid->setEnabled(false);
 
         QAction* actionCreateInstance = new QAction(tr("&Create instance"), this);
