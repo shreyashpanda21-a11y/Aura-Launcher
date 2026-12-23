@@ -131,6 +131,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <functional>
 #include <memory>
 
@@ -1095,9 +1096,10 @@ const QString& dialogGlassStyleSheet()
                 stop:1 rgba(255, 255, 255, 11));
             border: 1px solid rgba(195, 255, 232, 62);
             border-radius: 10px;
-            padding: 6px 14px;
+            padding: 6px 16px;
+            min-height: 20px;
             color: #e8f5ee;
-            font-weight: 500;
+            font-weight: 600;
         }
         QPushButton:hover, QToolButton:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:0, y2:1,
@@ -1121,7 +1123,7 @@ const QString& dialogGlassStyleSheet()
                 stop:1 rgba(20, 142, 95, 228));
             border: 1px solid rgba(185, 255, 224, 175);
             color: #ffffff;
-            font-weight: 700;
+            font-weight: 600;
         }
         QPushButton:default:hover {
             background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
@@ -3151,6 +3153,161 @@ QString scanNewestPreparedDir(const QStringList& searchRoots)
     return bestDir;
 }
 
+bool hasRunLeasesAncestor(const QString& path)
+{
+    if (path.isEmpty()) {
+        return false;
+    }
+    QDir cur(QFileInfo(path).isDir() ? path : QFileInfo(path).absolutePath());
+    for (int up = 0; up < 10; ++up) {
+        if (QDir(cur.filePath(QStringLiteral("run-leases"))).exists()
+            || cur.dirName().compare(QStringLiteral("horizon-launcher"), Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        if (!cur.cdUp()) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool hardLinkOrCopyFile(const QString& srcPath, const QString& dstPath)
+{
+    const QFileInfo srcFi(srcPath);
+    if (!srcFi.exists() || !srcFi.isFile()) {
+        return false;
+    }
+    const QFileInfo dstFi(dstPath);
+    if (dstFi.exists() && dstFi.size() == srcFi.size()
+        && qAbs(dstFi.lastModified().toMSecsSinceEpoch() - srcFi.lastModified().toMSecsSinceEpoch()) <= 2000) {
+        return true;
+    }
+    QDir().mkpath(dstFi.absolutePath());
+    if (dstFi.exists()) {
+        QFile::remove(dstPath);
+    }
+
+    std::error_code ec;
+#ifdef Q_OS_WIN
+    const std::filesystem::path srcFs(QDir::toNativeSeparators(srcPath).toStdWString());
+    const std::filesystem::path dstFs(QDir::toNativeSeparators(dstPath).toStdWString());
+#else
+    const std::filesystem::path srcFs(srcPath.toStdString());
+    const std::filesystem::path dstFs(dstPath.toStdString());
+#endif
+    std::filesystem::create_hard_link(srcFs, dstFs, ec);
+    if (!ec) {
+        return true;
+    }
+    return QFile::copy(srcPath, dstPath);
+}
+
+QString auraIsolatedRustRuntimeRoot(const QString& fallbackBaseDir)
+{
+#ifdef Q_OS_WIN
+    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA").trimmed();
+    if (!localAppData.isEmpty()) {
+        const QString cand = QDir(localAppData).filePath(QStringLiteral("AuraLauncher/rust-runtime"));
+        if (isDirectoryWritable(cand)) {
+            return QDir::cleanPath(cand);
+        }
+    }
+#endif
+    const QString fallback = QDir(fallbackBaseDir).filePath(QStringLiteral("aura-runtime"));
+    QDir().mkpath(fallback);
+    return QDir::cleanPath(fallback);
+}
+
+QString ensureIsolatedPreparedResources(const QString& rawResourcesDir, const QString& fallbackBaseDir, bool forceResync = false)
+{
+    if (rawResourcesDir.isEmpty() || !QDir(rawResourcesDir).exists()) {
+        return {};
+    }
+    if (!hasRunLeasesAncestor(rawResourcesDir)) {
+        return QDir::cleanPath(rawResourcesDir);
+    }
+
+    const QString runtimeRoot = auraIsolatedRustRuntimeRoot(fallbackBaseDir);
+    const QString isolatedDir = QDir(runtimeRoot).filePath(QStringLiteral("prepared-26.3"));
+    const QString stampPath = QDir(isolatedDir).filePath(QStringLiteral(".aura-sync-stamp"));
+
+    const QFileInfo resJsonFi(QDir(rawResourcesDir).filePath(QStringLiteral("horizon-resources.json")));
+    const QString expectedStamp = QStringLiteral("%1|%2|%3")
+                                      .arg(QDir::cleanPath(rawResourcesDir))
+                                      .arg(resJsonFi.exists() ? resJsonFi.size() : 0)
+                                      .arg(resJsonFi.exists() ? resJsonFi.lastModified().toMSecsSinceEpoch() : 0);
+
+    if (!forceResync && readTrimmedUtf8File(stampPath) == expectedStamp && isValidPreparedResourcesDir(isolatedDir)) {
+        return QDir::cleanPath(isolatedDir);
+    }
+
+    QDir().mkpath(isolatedDir);
+    const QDir srcRoot(rawResourcesDir);
+    QDirIterator it(rawResourcesDir, QDir::Files | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString srcFile = it.next();
+        const QString relPath = srcRoot.relativeFilePath(srcFile);
+        if (relPath.isEmpty() || relPath.startsWith(QStringLiteral(".."))) {
+            continue;
+        }
+        const QString dstFile = QDir(isolatedDir).filePath(relPath);
+        hardLinkOrCopyFile(srcFile, dstFile);
+    }
+
+    if (isValidPreparedResourcesDir(isolatedDir)) {
+        writeUtf8File(stampPath, expectedStamp + QLatin1Char('\n'));
+        return QDir::cleanPath(isolatedDir);
+    }
+    return QDir::cleanPath(rawResourcesDir);
+}
+
+QString ensureIsolatedClientExe(const QString& rawClientExe,
+                                const QString& instId,
+                                const QString& fallbackBaseDir,
+                                bool forceResync = false)
+{
+    if (rawClientExe.isEmpty() || !QFileInfo::exists(rawClientExe)) {
+        return {};
+    }
+    if (!hasRunLeasesAncestor(rawClientExe)) {
+        return QDir::cleanPath(rawClientExe);
+    }
+
+    const QString runtimeRoot = auraIsolatedRustRuntimeRoot(fallbackBaseDir);
+    const QString safeTag = sanitizeInstanceFolderName(instId.isEmpty() ? QStringLiteral("default") : instId);
+    const QString clientDir = QDir(runtimeRoot).filePath(QStringLiteral("client/%1").arg(safeTag));
+    QDir().mkpath(clientDir);
+
+    const QFileInfo srcFi(rawClientExe);
+    const QString dstExe = QDir(clientDir).filePath(srcFi.fileName());
+    const QString stampPath = QDir(clientDir).filePath(QStringLiteral(".aura-client-stamp"));
+    const QString expectedStamp = QStringLiteral("%1|%2|%3")
+                                      .arg(QDir::cleanPath(rawClientExe))
+                                      .arg(srcFi.size())
+                                      .arg(srcFi.lastModified().toMSecsSinceEpoch());
+
+    if (!forceResync && QFileInfo::exists(dstExe) && readTrimmedUtf8File(stampPath) == expectedStamp) {
+        return QDir::cleanPath(dstExe);
+    }
+
+    if (QFileInfo::exists(dstExe)) {
+        QFile::remove(dstExe);
+    }
+    if (!QFile::copy(rawClientExe, dstExe)) {
+        if (!hardLinkOrCopyFile(rawClientExe, dstExe)) {
+            return QDir::cleanPath(rawClientExe);
+        }
+    }
+
+    const QDir srcDir(srcFi.absolutePath());
+    for (const QFileInfo& dllFi : srcDir.entryInfoList({ QStringLiteral("*.dll") }, QDir::Files)) {
+        hardLinkOrCopyFile(dllFi.absoluteFilePath(), QDir(clientDir).filePath(dllFi.fileName()));
+    }
+
+    writeUtf8File(stampPath, expectedStamp + QLatin1Char('\n'));
+    return QDir::cleanPath(dstExe);
+}
+
 struct DownloadTaskItem {
     QUrl url;
     QString destPath;
@@ -3890,6 +4047,10 @@ class ElyhorizonManager : public QObject {
             m_updateDownloader->abort();
             m_updateDownloader->deleteLater();
         }
+        if (m_bgCompilerDl) {
+            m_bgCompilerDl->abort();
+            m_bgCompilerDl->deleteLater();
+        }
         for (auto it = m_runningProcesses.begin(); it != m_runningProcesses.end(); ++it) {
             if (it.value()) {
                 it.value()->disconnect(this);
@@ -4405,6 +4566,7 @@ class ElyhorizonManager : public QObject {
     void openContentManager(BaseInstance* preferredInst, int initialTab = 0);
     bool checkRustModsBeforeLaunch(BaseInstance* inst, bool forceOffline);
     QString preferredNativeClientExeForInstance(const QString& instRoot, const QString& resourcesDir) const;
+    void ensureRustCompilerInBackground(std::function<void(const QString&)> onLog = nullptr);
 
     void prepareAssetsInteractive(BaseInstance* preferredInst)
     {
@@ -4493,22 +4655,24 @@ class ElyhorizonManager : public QObject {
         std::function<void(bool startedOk, bool needsAuth, bool needsPrepare, const QString& output)> onFeedback,
         bool passNameFlag = true,
         bool passHomeFlag = true,
-        bool passGameDirFlag = true)
+        bool passGameDirFlag = true,
+        bool forceRuntimeResync = false)
     {
         if (isRunning(instId)) {
             return;
         }
 
-        const QString resourcesDir = findPreparedResourcesDir();
-        QString instRootPreview;
+        const QString rawResourcesDir = findPreparedResourcesDir();
+        QString instRoot;
         if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(instId)) {
-            instRootPreview = inst->instanceRoot();
+            instRoot = inst->instanceRoot();
         }
-        if (instRootPreview.isEmpty()) {
-            instRootPreview = QDir(auraInstancesBaseDir()).filePath(sanitizeInstanceFolderName(displayName));
+        if (instRoot.isEmpty()) {
+            instRoot = QDir(auraInstancesBaseDir()).filePath(sanitizeInstanceFolderName(displayName));
         }
-        const QString clientExe = preferredNativeClientExeForInstance(instRootPreview, resourcesDir);
-        if (resourcesDir.isEmpty()) {
+
+        const QString rawClientExe = preferredNativeClientExeForInstance(instRoot, rawResourcesDir);
+        if (rawResourcesDir.isEmpty()) {
             const QString msg = QObject::tr("Prepared Rust Edition resources folder (horizon-resources.json) not found in %APPDATA%\\horizon-launcher\\versions.");
             if (onFeedback) {
                 onFeedback(false, false, true, msg);
@@ -4517,9 +4681,9 @@ class ElyhorizonManager : public QObject {
             }
             return;
         }
-        if (clientExe.isEmpty()) {
+        if (rawClientExe.isEmpty()) {
             const QString msg = QObject::tr("horizon-client.exe not found beside prepared resources (%1) or in elyhorizon folder.")
-                                    .arg(QDir::toNativeSeparators(resourcesDir));
+                                    .arg(QDir::toNativeSeparators(rawResourcesDir));
             if (onFeedback) {
                 onFeedback(false, false, true, msg);
             } else {
@@ -4528,16 +4692,14 @@ class ElyhorizonManager : public QObject {
             return;
         }
 
+        // CRITICAL: Isolate BOTH client executable & prepared resources outside %APPDATA%\horizon-launcher
+        // so Horizon's standalone run-leases cache check NEVER aborts offline launches with exit code 78!
+        const QString fallbackBase = preferredInstallDir();
+        const QString resourcesDir = ensureIsolatedPreparedResources(rawResourcesDir, fallbackBase, forceRuntimeResync);
+        const QString clientExe = ensureIsolatedClientExe(rawClientExe, instId, fallbackBase, forceRuntimeResync);
+
         const QString safeName = sanitizeHorizonPlayerName(rawPlayerName);
         const bool effectivePassName = passNameFlag && m_clientSupportsNameFlag;
-
-        QString instRoot;
-        if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(instId)) {
-            instRoot = inst->instanceRoot();
-        }
-        if (instRoot.isEmpty()) {
-            instRoot = QDir(auraInstancesBaseDir()).filePath(sanitizeInstanceFolderName(displayName));
-        }
 
         const QString gameDir = QDir(instRoot).filePath(QStringLiteral(".minecraft"));
         const QString homeDir = QDir(instRoot).filePath(QStringLiteral("horizon-home"));
@@ -4610,7 +4772,7 @@ class ElyhorizonManager : public QObject {
 
         connect(gameProc, &QProcess::finished, this,
                 [this, gameProc, instId, displayName, safeName, outputBuf, startClock, feedbackSent, onFeedback, effectivePassName,
-                 passHomeFlag, passGameDirFlag](int exitCode, QProcess::ExitStatus exitStatus) {
+                 passHomeFlag, passGameDirFlag, forceRuntimeResync](int exitCode, QProcess::ExitStatus exitStatus) {
                     const bool userKilled = gameProc->property("auraUserKilled").toBool();
                     outputBuf->append(gameProc->readAll());
                     m_runningProcesses.remove(instId);
@@ -4626,19 +4788,30 @@ class ElyhorizonManager : public QObject {
                         const QString outStr = QString::fromUtf8(*outputBuf).trimmed();
                         const QString low = outStr.toLower();
 
+                        // Exit code 78 (run-leases / unregistered cache dir): force clean isolated runtime resync & retry once!
+                        if ((exitCode == 78 || low.contains(QLatin1String("run-leases"))) && !forceRuntimeResync
+                            && startClock->elapsed() < 8000) {
+                            launchOfflineDirectly(instId, displayName, safeName, onFeedback, effectivePassName, passHomeFlag,
+                                                  passGameDirFlag, true);
+                            return;
+                        }
+
                         // Exit code 2 means horizon-client refused an option flag; drop optional flags cleanly & retry immediately!
                         if (exitCode == 2 && startClock->elapsed() < 5000) {
                             if (effectivePassName) {
                                 m_clientSupportsNameFlag = false;
-                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, passHomeFlag, passGameDirFlag);
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, passHomeFlag,
+                                                      passGameDirFlag, forceRuntimeResync);
                                 return;
                             }
                             if (passHomeFlag) {
-                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, false, passGameDirFlag);
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, false,
+                                                      passGameDirFlag, forceRuntimeResync);
                                 return;
                             }
                             if (passGameDirFlag) {
-                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, false, false);
+                                launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, false, false,
+                                                      forceRuntimeResync);
                                 return;
                             }
                         }
@@ -5277,6 +5450,9 @@ class ElyhorizonManager : public QObject {
     QPointer<RustContentManagerDialog> m_activeContentDlg;
     QPointer<ParallelFileDownloader> m_updateDownloader;
     bool m_updateInFlight = false;
+    QPointer<ParallelFileDownloader> m_bgCompilerDl;
+    QPointer<QProcess> m_bgCompilerProc;
+    bool m_bgCompilerInFlight = false;
     bool m_clientSupportsNameFlag = true;
 };
 
@@ -5654,6 +5830,14 @@ void RustAutoSetupDialog::step4EnsureMinecraft263()
     if (!m_mgr || m_cancelled) {
         return;
     }
+
+    // Download & install Rust compiler (rustc + cargo + wasm32) concurrently in background during setup/prepare!
+    QPointer<RustAutoSetupDialog> selfForCompiler(this);
+    m_mgr->ensureRustCompilerInBackground([selfForCompiler](const QString& msg) {
+        if (selfForCompiler && !selfForCompiler->m_cancelled) {
+            selfForCompiler->logLine(msg);
+        }
+    });
 
     if (!m_forcePrepare && m_mgr->hasPreparedHorizonResources()) {
         logLine(QObject::tr("Prepared Minecraft 26.3 Rust assets already exist on this PC."));
@@ -6189,6 +6373,14 @@ void RustAutoSetupDialog::step5PrepareRustAssets(const QString& mcDir)
     if (m_cancelled) {
         return;
     }
+    if (m_mgr) {
+        QPointer<RustAutoSetupDialog> selfForCompiler(this);
+        m_mgr->ensureRustCompilerInBackground([selfForCompiler](const QString& msg) {
+            if (selfForCompiler && !selfForCompiler->m_cancelled) {
+                selfForCompiler->logLine(msg);
+            }
+        });
+    }
     m_preparedMcDir = mcDir;
     setStage(QObject::tr("Step 5 of 6 — Preparing Minecraft Rust Edition"),
              QObject::tr("Exporting Minecraft 26.3 textures, sounds & game data (1–3 min on first setup). If a black helper window opens briefly, please leave it open until it finishes automatically."),
@@ -6335,6 +6527,14 @@ void RustAutoSetupDialog::step6LaunchRustEdition()
         return;
     }
 
+    if (BaseInstance* targetInst = APPLICATION->instances()->getInstanceById(m_instId)) {
+        if (!m_mgr->checkRustModsBeforeLaunch(targetInst, m_forceOffline)) {
+            m_finished = true;
+            close();
+            return;
+        }
+    }
+
     QString playerName;
     bool isOfflineOrNone = true;
     resolveAuraAccountForRust(&playerName, &isOfflineOrNone);
@@ -6368,16 +6568,13 @@ void RustAutoSetupDialog::step6LaunchRustEdition()
     };
 
     if (useOffline) {
-        const QString resDir = m_mgr->findPreparedResourcesDir();
-        const QString cliExe = m_mgr->findMatchingClientExe(resDir);
+        const QString rawResDir = m_mgr->findPreparedResourcesDir();
+        const QString isoResDir = ensureIsolatedPreparedResources(rawResDir, m_mgr->preferredInstallDir(), false);
         setStage(QObject::tr("Step 6 of 6 — Launching Minecraft Rust Edition (Offline)"),
                  QObject::tr("Starting \"%1\" offline as \"%2\"...").arg(m_instName, playerName), true);
-        logLine(QObject::tr("Launching \"%1\" directly in Offline Mode as \"%2\"...").arg(m_instName, playerName));
-        if (!resDir.isEmpty()) {
-            logLine(QObject::tr("Resources: %1").arg(QDir::toNativeSeparators(resDir)));
-        }
-        if (!cliExe.isEmpty()) {
-            logLine(QObject::tr("Client: %1").arg(QDir::toNativeSeparators(cliExe)));
+        logLine(QObject::tr("Launching \"%1\" in isolated Offline Mode as \"%2\"...").arg(m_instName, playerName));
+        if (!isoResDir.isEmpty()) {
+            logLine(QObject::tr("Isolated Resources: %1").arg(QDir::toNativeSeparators(isoResDir)));
         }
         m_mgr->launchOfflineDirectly(m_instId, m_instName, playerName, feedbackCb);
     } else {
@@ -6547,6 +6744,19 @@ QString formatByteSize(qint64 bytes)
         return QStringLiteral("%1 KB").arg(bytes / 1024.0, 0, 'f', 1);
     }
     return QStringLiteral("%1 MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+}
+
+QString formatTransferRate(qint64 bytes, double elapsedSec)
+{
+    const double sec = qMax(0.05, elapsedSec);
+    const double bps = bytes / sec;
+    if (bps < 1024.0) {
+        return QStringLiteral("%1 B/s").arg(static_cast<qint64>(std::llround(bps)));
+    }
+    if (bps < 1024.0 * 1024.0) {
+        return QStringLiteral("%1 KB/s").arg(bps / 1024.0, 0, 'f', 1);
+    }
+    return QStringLiteral("%1 MB/s").arg(bps / (1024.0 * 1024.0), 0, 'f', 1);
 }
 
 QString computeFileSha256Hex(const QString& filePath)
@@ -7626,7 +7836,7 @@ class RustContentManagerDialog : public QDialog {
         QDir().mkpath(m_gameDir);
 
         setWindowTitle(QObject::tr("%1 — Rust Mods, Shaders, Resource Packs & Updates").arg(m_instName));
-        resize(880, 610);
+        resize(960, 640);
 
         auto* root = new QVBoxLayout(this);
         root->setContentsMargins(14, 12, 14, 12);
@@ -7758,20 +7968,20 @@ class RustContentManagerDialog : public QDialog {
 
         auto* topRow = new QHBoxLayout();
         topRow->setSpacing(6);
-        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("new")), QObject::tr("Download More..."), page);
+        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("new")), QObject::tr("Browse More"), page);
         auto* btnCheck = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Check Updates"), page);
         auto* btnUpdateAll =
-            new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")), QObject::tr("Update All (Parallel)"), page);
+            new QPushButton(QIcon::fromTheme(QStringLiteral("checkupdate")), QObject::tr("Update All"), page);
         btnUpdateAll->setEnabled(false);
-        auto* btnAddLocal = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Local File..."), page);
-        auto* btnRemove = new QPushButton(QObject::tr("Remove Selected"), page);
-        auto* btnFolder = new QPushButton(QObject::tr("Open Folder"), page);
+        auto* btnAddLocal = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Local"), page);
+        auto* btnRemove = new QPushButton(QObject::tr("Remove"), page);
+        auto* btnFolder = new QPushButton(QObject::tr("Folder"), page);
 
         topRow->addWidget(btnBrowse);
         topRow->addWidget(btnCheck);
         topRow->addWidget(btnUpdateAll);
         if (tabKind == QLatin1String("mod")) {
-            auto* btnCompat = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Build / Check Compat"), page);
+            auto* btnCompat = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Compat / Build"), page);
             topRow->addWidget(btnCompat);
             connect(btnCompat, &QPushButton::clicked, this, [this]() {
                 m_tabs->setCurrentIndex(4);
@@ -7923,7 +8133,7 @@ class RustContentManagerDialog : public QDialog {
         connect(m_installCheckedBtn, &QPushButton::clicked, this, [this]() { installFromBrowseTable(false); });
         connect(installSelectedBtn, &QPushButton::clicked, this, [this]() { installFromBrowseTable(true); });
 
-        m_tabs->addTab(page, QObject::tr("Browse & Install"));
+        m_tabs->addTab(page, QObject::tr("Browse && Install"));
     }
 
     void buildModBuilderTab()
@@ -8019,7 +8229,7 @@ class RustContentManagerDialog : public QDialog {
             refreshToolchainStatus();
         });
 
-        m_tabs->addTab(page, QObject::tr("Mod Builder & Compiler"));
+        m_tabs->addTab(page, QObject::tr("Mod Builder && Compiler"));
     }
 
     void logBuilder(const QString& line)
@@ -8426,7 +8636,7 @@ class RustContentManagerDialog : public QDialog {
             RustIncompatibleModsDialog dlg(
                 this, QObject::tr("Incompatible Mods Found Before Build"),
                 QObject::tr("Found %1 mod(s) that are likely to break compilation or cause malfunctions.").arg(preIssues.size()),
-                QObject::tr("Turn Off Incompatible Mods & Build"), false, true, preIssues);
+                QObject::tr("Turn Off Incompatible Mods && Build"), false, true, preIssues);
             dlg.exec();
             if (dlg.chosenAction() == RustIncompatibleModsDialog::Canceled) {
                 return;
@@ -8642,7 +8852,7 @@ class RustContentManagerDialog : public QDialog {
                         this, QObject::tr("Incompatible Rust Mods Broke Build"),
                         QObject::tr("The Rust mod compiler failed or excluded %1 incompatible mod(s). Turn them off below to rebuild cleanly or play without malfunctions.")
                             .arg(dialogIssues.size()),
-                        QObject::tr("Turn Off Incompatible Mods & Rebuild"), false, false, dialogIssues);
+                        QObject::tr("Turn Off Incompatible Mods && Rebuild"), false, false, dialogIssues);
                     if (dlg.exec() == QDialog::Accepted && dlg.chosenAction() == RustIncompatibleModsDialog::DisableAndContinue) {
                         const auto picked = dlg.checkedIssues();
                         disableIncompatibleRustMods(m_gameDir, picked);
@@ -8892,7 +9102,7 @@ class RustContentManagerDialog : public QDialog {
             }
         });
 
-        m_tabs->addTab(page, QObject::tr("Rust Version & Updates"));
+        m_tabs->addTab(page, QObject::tr("Rust Version && Updates"));
     }
 
     void reloadInstalledFromDisk()
@@ -8956,8 +9166,8 @@ class RustContentManagerDialog : public QDialog {
 
         if (updateBtn) {
             updateBtn->setEnabled(updatesCount > 0 && !m_batchRunning);
-            updateBtn->setText(updatesCount > 0 ? QObject::tr("Update All (%1 — Parallel)").arg(updatesCount)
-                                                : QObject::tr("Update All (Parallel)"));
+            updateBtn->setText(updatesCount > 0 ? QObject::tr("Update All (%1)").arg(updatesCount)
+                                                : QObject::tr("Update All"));
         }
     }
 
@@ -8973,17 +9183,17 @@ class RustContentManagerDialog : public QDialog {
             const QString disabledPath = activePath + QStringLiteral(".disabled");
 
             const bool isMod = (it.kind == QLatin1String("mod") || it.kind == QLatin1String("native-mod"));
-            if (isMod) {
-                if (enabled && QFileInfo::exists(disabledPath) && !QFileInfo::exists(activePath)) {
+            if (enabled) {
+                if (QFileInfo::exists(disabledPath) && !QFileInfo::exists(activePath)) {
                     QFile::rename(disabledPath, activePath);
                 }
-                writeHorizonModToggle(m_gameDir, it.id, enabled);
             } else {
-                if (enabled && QFileInfo::exists(disabledPath) && !QFileInfo::exists(activePath)) {
-                    QFile::rename(disabledPath, activePath);
-                } else if (!enabled && QFileInfo::exists(activePath) && !QFileInfo::exists(disabledPath)) {
+                if (QFileInfo::exists(activePath) && !QFileInfo::exists(disabledPath)) {
                     QFile::rename(activePath, disabledPath);
                 }
+            }
+            if (isMod) {
+                writeHorizonModToggle(m_gameDir, it.id, enabled);
             }
             it.enabled = enabled;
             saveInstalledRustContent(m_gameDir, m_installed);
@@ -9556,6 +9766,11 @@ class RustContentManagerDialog : public QDialog {
         for (RustInstalledItem& it : m_installed) {
             if (it.kind == task.kind && (it.id.compare(task.id, Qt::CaseInsensitive) == 0
                                          || it.filename.compare(task.filename, Qt::CaseInsensitive) == 0)) {
+                if (!it.filename.isEmpty() && it.filename.compare(task.filename, Qt::CaseInsensitive) != 0) {
+                    const QDir dir(rustContentSubdir(m_gameDir, task.kind));
+                    QFile::remove(dir.filePath(it.filename));
+                    QFile::remove(dir.filePath(it.filename + QStringLiteral(".disabled")));
+                }
                 it.id = task.id;
                 it.source = task.source;
                 it.name = task.name;
@@ -9590,16 +9805,16 @@ class RustContentManagerDialog : public QDialog {
 
     void checkBatchFinished()
     {
-        const double sec = qMax(0.2, m_batchClock.elapsed() / 1000.0);
-        const double mbps = (m_batchBytes / (1024.0 * 1024.0)) / sec;
+        const double sec = qMax(0.05, m_batchClock.elapsed() / 1000.0);
+        const QString sizeStr = formatByteSize(m_batchBytes);
+        const QString rateStr = formatTransferRate(m_batchBytes, sec);
         m_progressBar->setRange(0, m_batchTotal);
         m_progressBar->setValue(qMin(m_batchTotal, m_batchDone + m_batchFailed));
-        m_statusLabel->setText(QObject::tr("%1 (%2 / %3 — %4 MB @ %5 MB/s)...")
+        m_statusLabel->setText(QObject::tr("%1 (%2 / %3 — %4 @ %5)...")
                                    .arg(m_batchPrefix)
                                    .arg(m_batchDone)
                                    .arg(m_batchTotal)
-                                   .arg(m_batchBytes / (1024.0 * 1024.0), 0, 'f', 1)
-                                   .arg(mbps, 0, 'f', 1));
+                                   .arg(sizeStr, rateStr));
 
         if (m_batchQueue.isEmpty() && m_largeQueue.isEmpty() && m_batchActiveReplies.isEmpty() && !m_activeLargeDl) {
             m_batchRunning = false;
@@ -9608,10 +9823,9 @@ class RustContentManagerDialog : public QDialog {
             reloadInstalledFromDisk();
             populateBrowseTable();
             if (m_batchFailed == 0) {
-                m_statusLabel->setText(QObject::tr("Installed / updated %1 item(s) successfully (%2 MB @ %3 MB/s)!")
+                m_statusLabel->setText(QObject::tr("Installed / updated %1 item(s) successfully (%2 @ %3)!")
                                            .arg(m_batchDone)
-                                           .arg(m_batchBytes / (1024.0 * 1024.0), 0, 'f', 1)
-                                           .arg(mbps, 0, 'f', 1));
+                                           .arg(sizeStr, rateStr));
             } else {
                 m_statusLabel->setText(
                     QObject::tr("Finished: %1 succeeded, %2 failed.").arg(m_batchDone).arg(m_batchFailed));
@@ -9954,7 +10168,7 @@ bool ElyhorizonManager::checkRustModsBeforeLaunch(BaseInstance* inst, bool force
                     "Launching with them enabled may cause crashes or malfunctions.")
             .arg(issues.size())
             .arg(inst->name()),
-        QObject::tr("Turn Off Incompatible Mods & Play"), true, true, issues);
+        QObject::tr("Turn Off Incompatible Mods && Play"), true, true, issues);
     dlg.exec();
 
     const auto choice = dlg.chosenAction();
@@ -9990,6 +10204,100 @@ QString ElyhorizonManager::preferredNativeClientExeForInstance(const QString& in
         }
     }
     return findMatchingClientExe(resourcesDir);
+}
+
+void ElyhorizonManager::ensureRustCompilerInBackground(std::function<void(const QString&)> onLog)
+{
+    auto emitLog = [&onLog](const QString& msg) {
+        if (onLog) {
+            onLog(msg);
+        }
+    };
+
+    const QString elyDir = preferredInstallDir();
+    const RustToolchainStatus tc = detectRustToolchain(elyDir);
+    if (!tc.rustcPath.isEmpty() && !tc.cargoPath.isEmpty()) {
+        emitLog(QObject::tr("Rust compiler already installed (%1).")
+                    .arg(QDir::toNativeSeparators(QFileInfo(tc.rustcPath).absolutePath())));
+        return;
+    }
+    if (m_bgCompilerInFlight) {
+        emitLog(QObject::tr("Rust compiler download / installation is already running in the background..."));
+        return;
+    }
+
+    m_bgCompilerInFlight = true;
+    const QString tcDir = QDir(elyDir).filePath(QStringLiteral("toolchain"));
+    QDir().mkpath(tcDir);
+
+#ifdef Q_OS_WIN
+    const QUrl rustupUrl(QStringLiteral("https://win.rustup.rs/x86_64"));
+    const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init-bg.exe"));
+#else
+    const QUrl rustupUrl(QStringLiteral("https://sh.rustup.rs"));
+    const QString installerPath = QDir(tcDir).filePath(QStringLiteral("rustup-init-bg.sh"));
+#endif
+
+    emitLog(QObject::tr("Downloading Rust compiler (rustc + cargo + wasm32) in background (6x parallel)..."));
+
+    auto* dl = new ParallelFileDownloader(
+        this, rustupUrl, installerPath, 0, 6, nullptr,
+        [this, installerPath, tcDir, onLog](bool ok, const QString& errStr, bool canceled) {
+            if (m_bgCompilerDl) {
+                m_bgCompilerDl->deleteLater();
+                m_bgCompilerDl = nullptr;
+            }
+            if (canceled || !ok) {
+                QFile::remove(installerPath);
+                m_bgCompilerInFlight = false;
+                if (!canceled && onLog) {
+                    onLog(QObject::tr("Note: background Rust compiler download skipped (%1) — you can retry anytime in Mod Builder.").arg(errStr));
+                }
+                return;
+            }
+
+            if (onLog) {
+                onLog(QObject::tr("Installing Rust compiler (stable + wasm32 target) in background..."));
+            }
+
+            auto* proc = new QProcess(this);
+            m_bgCompilerProc = proc;
+            configureSilentCliProcess(proc);
+            proc->setWorkingDirectory(tcDir);
+            proc->setProcessChannelMode(QProcess::MergedChannels);
+
+            connect(proc, &QProcess::finished, this, [this, proc, installerPath, onLog](int code, QProcess::ExitStatus st) {
+                proc->deleteLater();
+                QFile::remove(installerPath);
+                m_bgCompilerInFlight = false;
+                if (onLog) {
+                    if (st == QProcess::NormalExit && code == 0) {
+                        onLog(QObject::tr("Rust compiler (rustc + cargo + wasm32) installed and ready for mod building!"));
+                    } else {
+                        onLog(QObject::tr("Background Rust compiler installer exited with code %1 (can retry in Mod Builder).").arg(code));
+                    }
+                }
+            });
+            connect(proc, &QProcess::errorOccurred, this, [this, proc, installerPath](QProcess::ProcessError) {
+                proc->deleteLater();
+                QFile::remove(installerPath);
+                m_bgCompilerInFlight = false;
+            });
+
+#ifdef Q_OS_WIN
+            proc->start(installerPath, { QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                                         QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                                         QStringLiteral("wasm32-unknown-unknown"), QStringLiteral("--no-modify-path") });
+#else
+            proc->start(QStringLiteral("sh"),
+                        { installerPath, QStringLiteral("-y"), QStringLiteral("--default-toolchain"), QStringLiteral("stable"),
+                          QStringLiteral("--profile"), QStringLiteral("minimal"), QStringLiteral("-t"),
+                          QStringLiteral("wasm32-unknown-unknown") });
+#endif
+        });
+
+    m_bgCompilerDl = dl;
+    dl->start();
 }
 
 // ============================================================================
@@ -10234,7 +10542,7 @@ class AuraSelfUpdater : public QObject {
             if (!releaseNotes.isEmpty()) {
                 box.setDetailedText(releaseNotes.left(2000));
             }
-            QPushButton* updateNowBtn = box.addButton(QObject::tr("Download & Update Safely"), QMessageBox::AcceptRole);
+            QPushButton* updateNowBtn = box.addButton(QObject::tr("Download && Update Safely"), QMessageBox::AcceptRole);
             QPushButton* openPageBtn = box.addButton(QObject::tr("Open Release Page"), QMessageBox::ActionRole);
             box.addButton(QMessageBox::Cancel);
             box.exec();
@@ -11095,13 +11403,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     QAction* actLaunchRustOffline =
         rustMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
     QAction* actManageRustContent = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
-                                                        tr("Rust Mods, Shaders & Resource Packs..."));
+                                                        tr("Rust Mods, Shaders && Resource Packs..."));
     QAction* actRustModBuilder = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("flame")),
-                                                     tr("Rust Mod Builder & Compiler..."));
+                                                     tr("Rust Mod Builder && Compiler..."));
     QAction* actRustVersionUpdates = rustMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
-                                                         tr("Rust Version & Engine Updates..."));
+                                                         tr("Rust Version && Engine Updates..."));
     QAction* actPrepRust =
-        rustMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup & Prepare Rust Edition..."));
+        rustMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup && Prepare Rust Edition..."));
     rustMenu->addSeparator();
 
     // Parallel Download Speed preset menu (applies globally to ALL Java & Rust downloads)
@@ -11408,13 +11716,13 @@ void MainWindow::updateLaunchButton()
             QAction* actPlayRustOffline =
                 launchMenu->addAction(QIcon::fromTheme(QStringLiteral("launch")), tr("Launch Rust Edition Offline"));
             QAction* actRustContent = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")),
-                                                            tr("Manage Rust Mods, Shaders & Packs..."));
+                                                            tr("Manage Rust Mods, Shaders && Packs..."));
             QAction* actRustBuilder = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("flame")),
-                                                            tr("Rust Mod Builder & Compiler..."));
+                                                            tr("Rust Mod Builder && Compiler..."));
             QAction* actRustVersions = launchMenu->addAction(QIcon::fromTheme(QStringLiteral("checkupdate")),
-                                                             tr("Rust Version & Updates..."));
+                                                             tr("Rust Version && Updates..."));
             QAction* actPrepRust =
-                launchMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup & Prepare Rust Edition..."));
+                launchMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Auto Setup && Prepare Rust Edition..."));
             QAction* actElyLogin =
                 launchMenu->addAction(QIcon::fromTheme(QStringLiteral("accounts")), tr("Sign in with Ely.by (Browser)..."));
             launchMenu->addSeparator();
