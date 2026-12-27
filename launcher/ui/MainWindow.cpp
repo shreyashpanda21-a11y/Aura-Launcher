@@ -12705,7 +12705,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     statusBar()->addPermanentWidget(feedbackStatusBtn, 0);
 
     auto openFeedbackDialog = [this]() {
-        if (auto* existing = findChild<AuraFeedbackDialog*>(QStringLiteral("auraFeedbackDialog"))) {
+        if (auto* existing = findChild<QDialog*>(QStringLiteral("auraFeedbackDialog"))) {
             existing->raise();
             existing->activateWindow();
             return;
