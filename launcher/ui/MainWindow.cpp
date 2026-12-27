@@ -53,6 +53,7 @@
 #include <QFileInfo>
 #include <QHash>
 #include <QPointer>
+#include <QSysInfo>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -65,6 +66,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
 #include <QCryptographicHash>
@@ -12117,6 +12119,305 @@ QString auraResolvedDisplayName()
     return BuildConfig.LAUNCHER_DISPLAYNAME;
 }
 
+// ============================================================================
+// In-Launcher GitHub Feedback (Direct Background Submission — Zero Browser Redirect)
+// ============================================================================
+
+QString auraFeedbackEndpoint()
+{
+    // 1. Check aura-feedback-url.txt beside the executable (auto-stamped by build.yml or created locally)
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString fromAppDir = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-feedback-url.txt")));
+    if (fromAppDir.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+        || fromAppDir.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)) {
+        return fromAppDir;
+    }
+
+    // 2. Also check dataRoot for portable/dev builds
+    if (!APPLICATION->dataRoot().isEmpty()) {
+        const QString fromData =
+            readTrimmedUtf8File(QDir(APPLICATION->dataRoot()).filePath(QStringLiteral("aura-feedback-url.txt")));
+        if (fromData.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+            || fromData.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)) {
+            return fromData;
+        }
+    }
+
+    // 3. Optional built-in fallback relay URL (paste your Cloudflare Worker URL here if not using build.yml variable)
+    static const QString kDefaultAuraFeedbackEndpoint = QStringLiteral("");
+    return kDefaultAuraFeedbackEndpoint.trimmed();
+}
+
+QIcon makeFeedbackBubbleIcon(int sizePx = 16)
+{
+    QPixmap pm(sizePx, sizePx);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+
+    const qreal s = static_cast<qreal>(sizePx);
+    QPainterPath bubble;
+    bubble.addRoundedRect(QRectF(s * 0.10, s * 0.12, s * 0.80, s * 0.56), s * 0.18, s * 0.18);
+
+    QPainterPath tail;
+    tail.moveTo(s * 0.28, s * 0.66);
+    tail.lineTo(s * 0.20, s * 0.88);
+    tail.lineTo(s * 0.46, s * 0.66);
+    tail.closeSubpath();
+
+    QPainterPath full = bubble.united(tail);
+    p.setBrush(QColor(135, 250, 198, 48));
+    p.setPen(QPen(QColor(198, 255, 230, 235), 1.35, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPath(full);
+
+    // Subtle message lines inside the speech bubble
+    p.setPen(QPen(QColor(225, 255, 242, 225), 1.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(s * 0.28, s * 0.34), QPointF(s * 0.72, s * 0.34));
+    p.drawLine(QPointF(s * 0.28, s * 0.50), QPointF(s * 0.58, s * 0.50));
+    return QIcon(pm);
+}
+
+class AuraFeedbackDialog : public QDialog {
+   public:
+    explicit AuraFeedbackDialog(QWidget* parent) : QDialog(parent)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Send Feedback — %1").arg(auraResolvedDisplayName()));
+        resize(530, 445);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        auto* titleLbl = new QLabel(QObject::tr("Send Feedback to GitHub"), this);
+        QFont tf = titleLbl->font();
+        tf.setPointSize(tf.pointSize() + 2);
+        tf.setBold(true);
+        titleLbl->setFont(tf);
+        root->addWidget(titleLbl);
+
+        auto* subtitleLbl = new QLabel(
+            QObject::tr("Share bugs, ideas, or performance notes directly from Aura Launcher. Your feedback is posted to GitHub automatically in the background without opening a browser."),
+            this);
+        subtitleLbl->setWordWrap(true);
+        subtitleLbl->setStyleSheet(QStringLiteral("color: rgba(215, 240, 228, 195);"));
+        root->addWidget(subtitleLbl);
+
+        auto* catRow = new QHBoxLayout();
+        catRow->setSpacing(8);
+        auto* catLbl = new QLabel(QObject::tr("Category:"), this);
+        m_categoryCombo = new QComboBox(this);
+        m_categoryCombo->addItem(QObject::tr("Bug Report"), QStringLiteral("bug"));
+        m_categoryCombo->addItem(QObject::tr("Feature Request"), QStringLiteral("enhancement"));
+        m_categoryCombo->addItem(QObject::tr("UI & Performance"), QStringLiteral("performance"));
+        m_categoryCombo->addItem(QObject::tr("Minecraft Rust Edition"), QStringLiteral("rust-edition"));
+        m_categoryCombo->addItem(QObject::tr("General Feedback"), QStringLiteral("feedback"));
+        catRow->addWidget(catLbl);
+        catRow->addWidget(m_categoryCombo, 1);
+        root->addLayout(catRow);
+
+        auto* titleFieldLbl = new QLabel(QObject::tr("Summary:"), this);
+        root->addWidget(titleFieldLbl);
+        m_titleEdit = new QLineEdit(this);
+        m_titleEdit->setMaxLength(120);
+        m_titleEdit->setPlaceholderText(QObject::tr("Short title (e.g., Shaders fail to load on Intel HD 4400)"));
+        root->addWidget(m_titleEdit);
+
+        auto* detailsLbl = new QLabel(QObject::tr("Feedback / Details:"), this);
+        root->addWidget(detailsLbl);
+        m_bodyEdit = new QPlainTextEdit(this);
+        m_bodyEdit->setPlaceholderText(
+            QObject::tr("Write your feedback, suggestion, or steps to reproduce a bug..."));
+        root->addWidget(m_bodyEdit, 1);
+
+        auto* authorRow = new QHBoxLayout();
+        authorRow->setSpacing(8);
+        auto* authorLbl = new QLabel(QObject::tr("Name (optional):"), this);
+        m_authorEdit = new QLineEdit(this);
+        m_authorEdit->setMaxLength(40);
+        m_authorEdit->setPlaceholderText(QObject::tr("Leave blank to submit as Anonymous"));
+        authorRow->addWidget(authorLbl);
+        authorRow->addWidget(m_authorEdit, 1);
+        root->addLayout(authorRow);
+
+        m_includeSysInfoCheck = new QCheckBox(
+            QObject::tr("Include Aura Launcher version and OS info (no account or personal data)"), this);
+        m_includeSysInfoCheck->setChecked(true);
+        root->addWidget(m_includeSysInfoCheck);
+
+        m_statusLbl = new QLabel(this);
+        m_statusLbl->setWordWrap(true);
+        m_statusLbl->hide();
+        root->addWidget(m_statusLbl);
+
+        m_progress = new QProgressBar(this);
+        m_progress->setRange(0, 0);
+        m_progress->setTextVisible(false);
+        m_progress->setFixedHeight(6);
+        m_progress->hide();
+        root->addWidget(m_progress);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+        btnRow->addStretch(1);
+        m_closeBtn = new QPushButton(QObject::tr("Close"), this);
+        m_sendBtn = new QPushButton(makeFeedbackBubbleIcon(15), QObject::tr("Send Feedback"), this);
+        m_sendBtn->setDefault(true);
+        btnRow->addWidget(m_closeBtn);
+        btnRow->addWidget(m_sendBtn);
+        root->addLayout(btnRow);
+
+        connect(m_closeBtn, &QPushButton::clicked, this, &QDialog::close);
+        connect(m_sendBtn, &QPushButton::clicked, this, [this]() { submitFeedback(); });
+    }
+
+    ~AuraFeedbackDialog() override
+    {
+        if (m_activeReply) {
+            m_activeReply->disconnect(this);
+            m_activeReply->abort();
+            m_activeReply->deleteLater();
+            m_activeReply = nullptr;
+        }
+    }
+
+   private:
+    void setStatus(const QString& text, bool isError, bool isSuccess = false)
+    {
+        m_statusLbl->setText(text);
+        if (isError) {
+            m_statusLbl->setStyleSheet(QStringLiteral("color: #ff9c9c; font-weight: 600;"));
+        } else if (isSuccess) {
+            m_statusLbl->setStyleSheet(QStringLiteral("color: #88ffc4; font-weight: 600;"));
+        } else {
+            m_statusLbl->setStyleSheet(QStringLiteral("color: #d8f5e8;"));
+        }
+        m_statusLbl->show();
+    }
+
+    void setBusy(bool busy)
+    {
+        m_inFlight = busy;
+        m_categoryCombo->setEnabled(!busy);
+        m_titleEdit->setEnabled(!busy);
+        m_bodyEdit->setEnabled(!busy);
+        m_authorEdit->setEnabled(!busy);
+        m_includeSysInfoCheck->setEnabled(!busy);
+        m_sendBtn->setEnabled(!busy);
+        m_progress->setVisible(busy);
+    }
+
+    void submitFeedback()
+    {
+        if (m_inFlight) {
+            return;
+        }
+
+        const QString title = m_titleEdit->text().trimmed();
+        const QString body = m_bodyEdit->toPlainText().trimmed();
+        if (title.size() < 3) {
+            setStatus(QObject::tr("Please enter a short summary (at least 3 characters)."), true);
+            m_titleEdit->setFocus();
+            return;
+        }
+        if (body.size() < 10) {
+            setStatus(QObject::tr("Please add a bit more detail (at least 10 characters)."), true);
+            m_bodyEdit->setFocus();
+            return;
+        }
+
+        const QString endpoint = auraFeedbackEndpoint();
+        if (endpoint.isEmpty()) {
+            setStatus(
+                QObject::tr("Feedback relay endpoint is not configured yet. Add your Cloudflare Worker URL to aura-feedback-url.txt (or the AURA_FEEDBACK_ENDPOINT repository variable in GitHub)."),
+                true);
+            return;
+        }
+
+        QJsonObject payload;
+        payload.insert(QStringLiteral("category"), m_categoryCombo->currentText());
+        payload.insert(QStringLiteral("label"), m_categoryCombo->currentData().toString());
+        payload.insert(QStringLiteral("title"), title);
+        payload.insert(QStringLiteral("message"), body);
+
+        const QString author = m_authorEdit->text().trimmed();
+        payload.insert(QStringLiteral("author"), author.isEmpty() ? QStringLiteral("Anonymous") : author);
+        payload.insert(QStringLiteral("launcherVersion"), auraResolvedDisplayName());
+
+        if (m_includeSysInfoCheck->isChecked()) {
+            const QString sysInfo = QStringLiteral("%1 (%2) | Qt %3")
+                                        .arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture(),
+                                             QString::fromLatin1(qVersion()));
+            payload.insert(QStringLiteral("systemInfo"), sysInfo);
+        } else {
+            payload.insert(QStringLiteral("systemInfo"), QStringLiteral("Not included"));
+        }
+
+        setBusy(true);
+        setStatus(QObject::tr("Sending feedback to GitHub..."), false);
+
+        QNetworkRequest req{ QUrl(endpoint) };
+        req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json; charset=utf-8"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(20000);
+
+        const QByteArray bodyBytes = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+        QNetworkReply* reply = APPLICATION->network()->post(req, bodyBytes);
+        m_activeReply = reply;
+
+        connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+            m_activeReply = nullptr;
+            const int httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            const QNetworkReply::NetworkError netErr = reply->error();
+            const QString errStr = reply->errorString();
+            const QByteArray respBytes = reply->readAll();
+            reply->deleteLater();
+
+            setBusy(false);
+
+            const QJsonObject respObj = QJsonDocument::fromJson(respBytes).object();
+            const bool apiOk = (netErr == QNetworkReply::NoError && httpStatus >= 200 && httpStatus < 300)
+                               && (!respObj.contains(QStringLiteral("ok")) || respObj.value(QStringLiteral("ok")).toBool(true));
+
+            if (apiOk) {
+                const int issueNum = respObj.value(QStringLiteral("issueNumber")).toInt(0);
+                if (issueNum > 0) {
+                    setStatus(QObject::tr("Feedback submitted to GitHub (#%1)! Thank you — you can close this window or send another.")
+                                  .arg(issueNum),
+                              false, true);
+                } else {
+                    setStatus(QObject::tr("Feedback submitted to GitHub! Thank you — you can close this window or send another."),
+                              false, true);
+                }
+                m_titleEdit->clear();
+                m_bodyEdit->clear();
+                return;
+            }
+
+            QString detail = respObj.value(QStringLiteral("error")).toString().trimmed();
+            if (detail.isEmpty()) {
+                detail = !errStr.isEmpty() ? errStr : QObject::tr("HTTP %1").arg(httpStatus);
+            }
+            setStatus(QObject::tr("Could not send feedback right now (%1). Please check your connection and try again.").arg(detail),
+                      true);
+        });
+    }
+
+    QComboBox* m_categoryCombo = nullptr;
+    QLineEdit* m_titleEdit = nullptr;
+    QPlainTextEdit* m_bodyEdit = nullptr;
+    QLineEdit* m_authorEdit = nullptr;
+    QCheckBox* m_includeSysInfoCheck = nullptr;
+    QLabel* m_statusLbl = nullptr;
+    QProgressBar* m_progress = nullptr;
+    QPushButton* m_sendBtn = nullptr;
+    QPushButton* m_closeBtn = nullptr;
+    QPointer<QNetworkReply> m_activeReply;
+    bool m_inFlight = false;
+};
+
+
 }  // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWindow)
@@ -12367,9 +12668,65 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     m_statusLeft = new QLabel(tr("No instance selected"), this);
     m_statusCenter = new QLabel(tr("Total playtime: 0s"), this);
     m_statusLeft->setContentsMargins(10, 0, 8, 0);
-    m_statusCenter->setContentsMargins(8, 0, 10, 0);
+    m_statusCenter->setContentsMargins(8, 0, 8, 0);
     statusBar()->addPermanentWidget(m_statusLeft, 1);
     statusBar()->addPermanentWidget(m_statusCenter, 0);
+
+    // Compact, clearly visible Liquid Glass Feedback button in the bottom-right status bar
+    auto* feedbackStatusBtn = new QPushButton(makeFeedbackBubbleIcon(14), tr("Feedback"), this);
+    feedbackStatusBtn->setObjectName(QStringLiteral("auraFeedbackStatusButton"));
+    feedbackStatusBtn->setCursor(Qt::PointingHandCursor);
+    feedbackStatusBtn->setFlat(true);
+    feedbackStatusBtn->setFixedHeight(22);
+    feedbackStatusBtn->setIconSize(QSize(14, 14));
+    feedbackStatusBtn->setToolTip(tr("Send feedback directly to Aura Launcher on GitHub (no browser redirect)"));
+    feedbackStatusBtn->setStyleSheet(QStringLiteral(R"(
+        QPushButton#auraFeedbackStatusButton {
+            background-color: rgba(255, 255, 255, 16);
+            border: 1px solid rgba(165, 255, 218, 72);
+            border-radius: 9px;
+            padding: 1px 10px 1px 8px;
+            margin: 0px 4px 0px 4px;
+            color: #d8faea;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        QPushButton#auraFeedbackStatusButton:hover {
+            background-color: rgba(36, 186, 114, 118);
+            border: 1px solid rgba(165, 255, 218, 185);
+            color: #ffffff;
+        }
+        QPushButton#auraFeedbackStatusButton:pressed {
+            background-color: rgba(24, 150, 96, 165);
+            border: 1px solid rgba(205, 255, 234, 215);
+            color: #ffffff;
+        }
+    )"));
+    statusBar()->addPermanentWidget(feedbackStatusBtn, 0);
+
+    auto openFeedbackDialog = [this]() {
+        if (auto* existing = findChild<AuraFeedbackDialog*>(QStringLiteral("auraFeedbackDialog"))) {
+            existing->raise();
+            existing->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraFeedbackDialog(this);
+        dlg->setObjectName(QStringLiteral("auraFeedbackDialog"));
+        dlg->show();
+    };
+    connect(feedbackStatusBtn, &QPushButton::clicked, this, openFeedbackDialog);
+
+    if (ui->actionHelpButton && ui->actionHelpButton->menu()) {
+        QAction* actSendFeedback = new QAction(makeFeedbackBubbleIcon(16), tr("Send Feedback..."), this);
+        actSendFeedback->setToolTip(tr("Send feedback directly to GitHub without leaving Aura Launcher"));
+        connect(actSendFeedback, &QAction::triggered, this, openFeedbackDialog);
+        QMenu* helpMenu = ui->actionHelpButton->menu();
+        QAction* firstHelpAct = helpMenu->actions().isEmpty() ? nullptr : helpMenu->actions().first();
+        helpMenu->insertAction(firstHelpAct, actSendFeedback);
+        if (firstHelpAct) {
+            helpMenu->insertSeparator(firstHelpAct);
+        }
+    }
 
     // Add "manage accounts" button, right align
     QWidget* spacer = new QWidget();

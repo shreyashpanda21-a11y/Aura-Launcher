@@ -232,6 +232,7 @@ jobs:
           AURA_RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release-tag || '' }}
           AURA_SHORT_SHA: ${{ steps.short-version.outputs.version }}
           AURA_REPOSITORY: ${{ github.repository }}
+          AURA_FEEDBACK_ENDPOINT: ${{ vars.AURA_FEEDBACK_ENDPOINT || secrets.AURA_FEEDBACK_ENDPOINT || '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -339,6 +340,9 @@ jobs:
           }
           [System.IO.File]::WriteAllText((Join-Path $bundleDir "aura-version.txt"), "$auraVersion`n", $utf8NoBom)
           [System.IO.File]::WriteAllText((Join-Path $bundleDir "aura-repo.txt"), "$($env:AURA_REPOSITORY)`n", $utf8NoBom)
+          if (-not [string]::IsNullOrWhiteSpace($env:AURA_FEEDBACK_ENDPOINT)) {
+            [System.IO.File]::WriteAllText((Join-Path $bundleDir "aura-feedback-url.txt"), "$($env:AURA_FEEDBACK_ENDPOINT.Trim())`n", $utf8NoBom)
+          }
 
           # 5. Package flat portable release zip for direct GitHub Release attachment & 6x parallel in-app updater
           $safeVer = ($auraVersion -replace '[^A-Za-z0-9._-]', '_')
