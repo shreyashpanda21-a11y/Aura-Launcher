@@ -85,6 +85,7 @@
 #include <QLineEdit>
 #include <QLinearGradient>
 #include <QListView>
+#include <QListWidget>
 #include <QMainWindow>
 #include <QMargins>
 #include <QMenu>
@@ -137,6 +138,25 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#ifdef ERROR
+#undef ERROR
+#endif
+#ifdef DELETE
+#undef DELETE
+#endif
+#ifdef interface
+#undef interface
+#endif
+#endif
 
 #include <BaseInstance.h>
 #include <BuildConfig.h>
@@ -204,6 +224,92 @@ constexpr qreal kLiquidPi = 3.14159265358979323846;
 constexpr qreal kDockCausticRadius = 118.0;
 constexpr qreal kStatusCausticRadius = 96.0;
 constexpr qreal kMenuCausticRadius = 96.0;
+
+struct AuraAccentTheme {
+    QString key;
+    QString label;
+    QColor primaryTop;      // Vibrant button/selection top
+    QColor primaryMid;      // Vibrant button/selection mid
+    QColor primaryBot;      // Vibrant button/selection bottom
+    QColor glowLight;       // Soft caustic/sheen highlight
+    QColor rimBright;       // Specular border highlight
+    QString cssHexPrimary;  // Accent hex for CSS overrides
+    QString cssHexLight;    // Light text tint hex
+};
+
+AuraAccentTheme auraAccentThemeForKey(const QString& rawKey)
+{
+    const QString k = rawKey.trimmed().toLower();
+    if (k == QLatin1String("violet")) {
+        return { QStringLiteral("violet"),   QObject::tr("Cosmic Violet"),
+                 QColor(166, 118, 255),      QColor(134, 82, 232),
+                 QColor(96, 52, 188),        QColor(196, 152, 255),
+                 QColor(224, 196, 255),      QStringLiteral("#9b6bff"),
+                 QStringLiteral("#e2d0ff") };
+    }
+    if (k == QLatin1String("amber")) {
+        return { QStringLiteral("amber"),    QObject::tr("Sunset Amber"),
+                 QColor(255, 180, 78),       QColor(232, 132, 42),
+                 QColor(186, 90, 24),        QColor(255, 206, 128),
+                 QColor(255, 232, 186),      QStringLiteral("#f59e3d"),
+                 QStringLiteral("#ffe6bc") };
+    }
+    if (k == QLatin1String("cyan")) {
+        return { QStringLiteral("cyan"),     QObject::tr("Arctic Cyan"),
+                 QColor(82, 232, 255),       QColor(38, 186, 224),
+                 QColor(22, 136, 182),       QColor(146, 242, 255),
+                 QColor(206, 250, 255),      QStringLiteral("#36c9f0"),
+                 QStringLiteral("#c8f6ff") };
+    }
+    // Default: signature Aura Emerald
+    return { QStringLiteral("emerald"), QObject::tr("Aurora Emerald"),
+             QColor(115, 255, 185),     QColor(46, 208, 128),
+             QColor(32, 178, 108),      QColor(115, 248, 190),
+             QColor(150, 255, 212),     QStringLiteral("#2ecc71"),
+             QStringLiteral("#c2fae1") };
+}
+
+QString& auraActiveAccentKeyStore()
+{
+    static QString s_key = QStringLiteral("emerald");
+    return s_key;
+}
+
+AuraAccentTheme auraActiveAccent()
+{
+    return auraAccentThemeForKey(auraActiveAccentKeyStore());
+}
+
+QString auraWallpapersDir()
+{
+    const QString base = !APPLICATION->dataRoot().isEmpty() ? APPLICATION->dataRoot() : QCoreApplication::applicationDirPath();
+    const QString dir = QDir(base).filePath(QStringLiteral("aura-wallpapers"));
+    QDir().mkpath(dir);
+    return QDir::cleanPath(dir);
+}
+
+QString auraEffectiveWallpaperPath()
+{
+    auto setting = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraCustomWallpaper"));
+    const QString custom = setting ? setting->get().toString().trimmed() : QString();
+    if (!custom.isEmpty() && QFileInfo::exists(custom)) {
+        return QDir::cleanPath(custom);
+    }
+    return QStringLiteral(":/background.png");
+}
+
+QString auraSavedAccentKey()
+{
+    auto setting = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraAccentTint"));
+    const QString k = setting ? setting->get().toString().trimmed().toLower() : QString();
+    return k.isEmpty() ? QStringLiteral("emerald") : k;
+}
+
+QColor withAlpha(QColor c, int a)
+{
+    c.setAlpha(qBound(0, a, 255));
+    return c;
+}
 
 QString profileInUseFilter(const QString& profile, bool used)
 {
@@ -406,14 +512,15 @@ void paintLiquidGlassDroplet(QPainter* painter,
     dropPath.addRoundedRect(drawRect, r, r);
     painter->setClipPath(dropPath, Qt::IntersectClip);
 
-    // 1. Liquid glass body gradient (cross-fades smoothly between crystal frost and emerald halo)
+    // 1. Liquid glass body gradient (cross-fades smoothly between crystal frost and active Aura accent)
+    const AuraAccentTheme th = auraActiveAccent();
     QLinearGradient fillGrad(drawRect.topLeft(), drawRect.bottomLeft());
     const QColor topCol = blendColor(QColor(255, 255, 255, qRound(52 * alpha)),
-                                     QColor(115, 255, 185, qRound(76 * alpha)), accent);
-    const QColor midCol = blendColor(QColor(185, 255, 228, qRound(22 * alpha)),
-                                     QColor(46, 208, 128, qRound(56 * alpha)), accent);
-    const QColor botCol = blendColor(QColor(110, 248, 185, qRound(34 * alpha)),
-                                     QColor(32, 178, 108, qRound(68 * alpha)), accent);
+                                     withAlpha(th.primaryTop, qRound(76 * alpha)), accent);
+    const QColor midCol = blendColor(withAlpha(th.rimBright, qRound(22 * alpha)),
+                                     withAlpha(th.primaryMid, qRound(56 * alpha)), accent);
+    const QColor botCol = blendColor(withAlpha(th.glowLight, qRound(34 * alpha)),
+                                     withAlpha(th.primaryBot, qRound(68 * alpha)), accent);
     fillGrad.setColorAt(0.0, topCol);
     fillGrad.setColorAt(0.48, midCol);
     fillGrad.setColorAt(1.0, botCol);
@@ -506,13 +613,14 @@ void paintGlassDockPanel(QPainter* painter,
     }
 
     // 4. Interactive cursor caustic light gliding across the frosted glass surface
+    const AuraAccentTheme th = auraActiveAccent();
     const qreal causticRadius = isStatusBar ? kStatusCausticRadius : kDockCausticRadius;
     if (fx.hoverAlpha > 0.01) {
         const qreal ha = qBound<qreal>(0.0, fx.hoverAlpha, 1.0);
         QRadialGradient caustic(fx.cursorPos, causticRadius);
-        caustic.setColorAt(0.0, QColor(225, 255, 244, qRound((isStatusBar ? 34 : 44) * ha)));
-        caustic.setColorAt(0.38, QColor(115, 248, 190, qRound((isStatusBar ? 14 : 20) * ha)));
-        caustic.setColorAt(1.0, QColor(115, 248, 190, 0));
+        caustic.setColorAt(0.0, withAlpha(th.rimBright, qRound((isStatusBar ? 34 : 44) * ha)));
+        caustic.setColorAt(0.38, withAlpha(th.glowLight, qRound((isStatusBar ? 14 : 20) * ha)));
+        caustic.setColorAt(1.0, withAlpha(th.glowLight, 0));
         painter->fillRect(panelRect, caustic);
     }
 
@@ -1447,12 +1555,33 @@ QRectF computeAnimatedDropletRect(const DockLiquidState& st, const QRectF& panel
     return r;
 }
 
+class AuraGlassBackdrop;
+
+QHash<const MainWindow*, AuraGlassBackdrop*>& auraBackdropRegistry()
+{
+    static QHash<const MainWindow*, AuraGlassBackdrop*> s_registry;
+    return s_registry;
+}
+
+AuraGlassBackdrop* findAuraBackdrop(const MainWindow* window)
+{
+    return window ? auraBackdropRegistry().value(window, nullptr) : nullptr;
+}
+
 class AuraGlassBackdrop : public QObject {
    public:
     explicit AuraGlassBackdrop(QMainWindow* window) : QObject(window), m_window(window)
     {
+        if (auto* mwPtr = qobject_cast<MainWindow*>(window)) {
+            auraBackdropRegistry().insert(mwPtr, this);
+        }
+        auraActiveAccentKeyStore() = auraSavedAccentKey();
         // Decode & blur once to a tiny 240x135 buffer, then drop the full-res QImage immediately.
-        const QImage rawBg(QStringLiteral(":/background.png"));
+        const QString wpPath = auraEffectiveWallpaperPath();
+        QImage rawBg(wpPath);
+        if (rawBg.isNull()) {
+            rawBg = QImage(QStringLiteral(":/background.png"));
+        }
         m_smallBlur = makeCompactBlurredBackdrop(rawBg);
 
         m_uiAnimTimer = new QTimer(this);
@@ -1466,6 +1595,11 @@ class AuraGlassBackdrop : public QObject {
 
     ~AuraGlassBackdrop() override
     {
+        if (auto* mwPtr = qobject_cast<MainWindow*>(m_window)) {
+            if (auraBackdropRegistry().value(mwPtr, nullptr) == this) {
+                auraBackdropRegistry().remove(mwPtr);
+            }
+        }
         if (m_uiAnimTimer) {
             m_uiAnimTimer->stop();
         }
@@ -1475,6 +1609,80 @@ class AuraGlassBackdrop : public QObject {
         m_liquidStates.clear();
         m_menuStates.clear();
         m_widgetStates.clear();
+    }
+
+    void setBaseStyleSheetTemplate(const QString& qssTemplate)
+    {
+        m_baseStyleSheet = qssTemplate;
+        applyWindowWallpaperAndTint(auraEffectiveWallpaperPath(), auraActiveAccentKeyStore());
+    }
+
+    void reloadAppearance(const QString& wallpaperPath, const QString& accentKey)
+    {
+        const QString cleanKey = accentKey.trimmed().isEmpty() ? QStringLiteral("emerald") : accentKey.trimmed().toLower();
+        auraActiveAccentKeyStore() = cleanKey;
+
+        const QString effPath = (!wallpaperPath.isEmpty() && QFileInfo::exists(wallpaperPath))
+                                    ? QDir::cleanPath(wallpaperPath)
+                                    : QStringLiteral(":/background.png");
+        QImage rawBg(effPath);
+        if (rawBg.isNull()) {
+            rawBg = QImage(QStringLiteral(":/background.png"));
+        }
+        m_smallBlur = makeCompactBlurredBackdrop(rawBg);
+        m_cachedSize = QSize();
+        ensureCache();
+
+        applyWindowWallpaperAndTint(effPath, cleanKey);
+
+        if (m_window) {
+            m_window->update();
+            for (auto it = m_docks.cbegin(); it != m_docks.cend(); ++it) {
+                it.key()->update();
+            }
+            if (m_window->centralWidget()) {
+                m_window->centralWidget()->update();
+            }
+        }
+        for (QWidget* topWin : QApplication::topLevelWidgets()) {
+            if (isGlassSubWindow(topWin) && topWin->isVisible()) {
+                topWin->update();
+            }
+        }
+    }
+
+    void applyWindowWallpaperAndTint(const QString& wpPath, const QString& accentKey)
+    {
+        if (!m_window || m_baseStyleSheet.isEmpty()) {
+            return;
+        }
+        const AuraAccentTheme th = auraAccentThemeForKey(accentKey);
+        QString qss = m_baseStyleSheet;
+        QString cssPath = wpPath;
+        cssPath.replace(QLatin1Char('\\'), QLatin1Char('/'));
+        qss.replace(QStringLiteral("url(:/background.png)"), QStringLiteral("url(%1)").arg(cssPath));
+        if (accentKey != QLatin1String("emerald")) {
+            qss += QStringLiteral(R"(
+                QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton,
+                QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton {
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba(%1, %2, %3, 224),
+                        stop:1 rgba(%4, %5, %6, 224));
+                    border: 1px solid rgba(%7, %8, %9, 185);
+                }
+                QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover,
+                QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:hover {
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba(%10, %11, %12, 240),
+                        stop:1 rgba(%1, %2, %3, 240));
+                }
+            )")
+                       .arg(th.primaryMid.red()).arg(th.primaryMid.green()).arg(th.primaryMid.blue())
+                       .arg(th.primaryBot.red()).arg(th.primaryBot.green()).arg(th.primaryBot.blue())
+                       .arg(th.rimBright.red()).arg(th.rimBright.green()).arg(th.rimBright.blue())
+                       .arg(th.primaryTop.red()).arg(th.primaryTop.green()).arg(th.primaryTop.blue());
+        }
+        m_window->setStyleSheet(qss);
     }
 
     void registerDock(QWidget* widget, const GlassDockConfig& cfg)
@@ -2753,6 +2961,7 @@ class AuraGlassBackdrop : public QObject {
     QTimer* m_uiAnimTimer = nullptr;
     QElapsedTimer m_uiAnimClock;
     QWidget* m_postPaintTarget = nullptr;
+    QString m_baseStyleSheet;
     bool m_inHorizontalLayout = false;
 };
 
@@ -2909,6 +3118,639 @@ QString readTrimmedUtf8File(const QString& filePath)
     }
     return QString::fromUtf8(f.readAll()).trimmed();
 }
+
+// ============================================================================
+// Aura System Telemetry, Smart RAM Guard, Potato/iGPU Optimizer & Crash Scanner
+// ============================================================================
+
+QString& auraLastRustOutputLog()
+{
+    static QString s_log;
+    return s_log;
+}
+
+bool auraPotatoModeEnabled()
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraPotatoMode"));
+    return s ? s->get().toBool() : false;
+}
+
+void setAuraPotatoModeEnabled(bool on)
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraPotatoMode"));
+    if (s) {
+        s->set(on);
+    }
+}
+
+bool auraRamGuardEnabled()
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardEnabled"), true);
+    return s ? s->get().toBool() : true;
+}
+
+void setAuraRamGuardEnabled(bool on)
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardEnabled"), true);
+    if (s) {
+        s->set(on);
+    }
+}
+
+QString auraRustGpuBackend()
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRustGpuBackend"));
+    const QString val = s ? s->get().toString().trimmed().toLower() : QString();
+    if (val == QLatin1String("dx12") || val == QLatin1String("gl") || val == QLatin1String("vulkan")) {
+        return val;
+    }
+    return QStringLiteral("auto");
+}
+
+void setAuraRustGpuBackend(const QString& backend)
+{
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRustGpuBackend"));
+    if (s) {
+        s->set(backend.trimmed().toLower());
+    }
+}
+
+bool auraSystemMemoryMb(qint64* outTotalMb, qint64* outAvailMb)
+{
+    qint64 totalMb = 0;
+    qint64 availMb = 0;
+#ifdef Q_OS_WIN
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        totalMb = static_cast<qint64>(st.ullTotalPhys / (1024ULL * 1024ULL));
+        availMb = static_cast<qint64>(st.ullAvailPhys / (1024ULL * 1024ULL));
+    }
+#elif defined(Q_OS_LINUX)
+    QFile f(QStringLiteral("/proc/meminfo"));
+    if (f.open(QIODevice::ReadOnly)) {
+        const QString text = QString::fromLatin1(f.readAll());
+        for (const QString& line : text.split(QLatin1Char('\n'))) {
+            if (line.startsWith(QLatin1String("MemTotal:"))) {
+                const QStringList p = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                if (p.size() >= 2) {
+                    totalMb = p.at(1).toLongLong() / 1024;
+                }
+            } else if (line.startsWith(QLatin1String("MemAvailable:"))) {
+                const QStringList p = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+                if (p.size() >= 2) {
+                    availMb = p.at(1).toLongLong() / 1024;
+                }
+            }
+        }
+    }
+#endif
+    if (outTotalMb) {
+        *outTotalMb = totalMb;
+    }
+    if (outAvailMb) {
+        *outAvailMb = availMb;
+    }
+    return totalMb > 0;
+}
+
+#ifdef Q_OS_WIN
+struct AuraWinProcessMemCounters {
+    DWORD cb;
+    DWORD PageFaultCount;
+    SIZE_T PeakWorkingSetSize;
+    SIZE_T WorkingSetSize;
+    SIZE_T QuotaPeakPagedPoolUsage;
+    SIZE_T QuotaPagedPoolUsage;
+    SIZE_T QuotaPeakNonPagedPoolUsage;
+    SIZE_T QuotaNonPagedPoolUsage;
+    SIZE_T PagefileUsage;
+    SIZE_T PeakPagefileUsage;
+};
+using K32GetProcMemInfoFn = BOOL(WINAPI*)(HANDLE, AuraWinProcessMemCounters*, DWORD);
+#endif
+
+struct AuraCpuSampleState {
+    qint64 pid = 0;
+    quint64 lastProcTime100ns = 0;
+    qint64 lastWallMs = 0;
+};
+
+bool auraSampleProcessStats(qint64 pid, AuraCpuSampleState* cpuState, qint64* outRamMb, double* outCpuPct)
+{
+    if (pid <= 0) {
+        return false;
+    }
+    qint64 ramMb = -1;
+    double cpuPct = -1.0;
+
+#ifdef Q_OS_WIN
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (!hProc) {
+        return false;
+    }
+    static K32GetProcMemInfoFn s_getMemInfo = []() -> K32GetProcMemInfoFn {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        return k32 ? reinterpret_cast<K32GetProcMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
+    }();
+    if (s_getMemInfo) {
+        AuraWinProcessMemCounters pmc{};
+        pmc.cb = sizeof(pmc);
+        if (s_getMemInfo(hProc, &pmc, sizeof(pmc))) {
+            ramMb = static_cast<qint64>(pmc.WorkingSetSize / (1024ULL * 1024ULL));
+        }
+    }
+
+    FILETIME ftCreate{}, ftExit{}, ftKernel{}, ftUser{};
+    if (cpuState && GetProcessTimes(hProc, &ftCreate, &ftExit, &ftKernel, &ftUser)) {
+        const quint64 kTime = (static_cast<quint64>(ftKernel.dwHighDateTime) << 32) | ftKernel.dwLowDateTime;
+        const quint64 uTime = (static_cast<quint64>(ftUser.dwHighDateTime) << 32) | ftUser.dwLowDateTime;
+        const quint64 totalProc = kTime + uTime;
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (cpuState->pid == pid && cpuState->lastWallMs > 0 && nowMs > cpuState->lastWallMs && totalProc >= cpuState->lastProcTime100ns) {
+            const double deltaProcMs = static_cast<double>(totalProc - cpuState->lastProcTime100ns) / 10000.0;
+            const double deltaWallMs = static_cast<double>(nowMs - cpuState->lastWallMs);
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            const double cores = qMax<double>(1.0, static_cast<double>(si.dwNumberOfProcessors));
+            cpuPct = qBound<double>(0.0, (deltaProcMs / (deltaWallMs * cores)) * 100.0, 100.0);
+        }
+        cpuState->pid = pid;
+        cpuState->lastProcTime100ns = totalProc;
+        cpuState->lastWallMs = nowMs;
+    }
+    CloseHandle(hProc);
+#elif defined(Q_OS_LINUX)
+    Q_UNUSED(cpuState);
+    QFile statm(QStringLiteral("/proc/%1/statm").arg(pid));
+    if (statm.open(QIODevice::ReadOnly)) {
+        const QStringList parts = QString::fromLatin1(statm.readAll()).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (parts.size() >= 2) {
+            ramMb = (parts.at(1).toLongLong() * 4096LL) / (1024LL * 1024LL);
+        }
+    }
+#else
+    Q_UNUSED(cpuState);
+#endif
+
+    if (outRamMb) {
+        *outRamMb = ramMb;
+    }
+    if (outCpuPct) {
+        *outCpuPct = cpuPct;
+    }
+    return ramMb >= 0;
+}
+
+qint64 auraFindActiveJavaGamePid()
+{
+#ifdef Q_OS_WIN
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    qint64 bestPid = 0;
+    qint64 bestRam = -1;
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            const QString exeName = QString::fromWCharArray(pe.szExeFile).toLower();
+            if (exeName == QLatin1String("javaw.exe") || exeName == QLatin1String("java.exe")) {
+                qint64 r = -1;
+                if (auraSampleProcessStats(static_cast<qint64>(pe.th32ProcessID), nullptr, &r, nullptr) && r > bestRam) {
+                    bestRam = r;
+                    bestPid = static_cast<qint64>(pe.th32ProcessID);
+                }
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return bestPid;
+#else
+    return 0;
+#endif
+}
+
+QString readIniKeyValue(const QString& filePath, const QString& key)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QString prefix = key + QLatin1Char('=');
+    for (const QString& rawLine : QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'))) {
+        const QString line = rawLine.trimmed();
+        if (line.startsWith(prefix, Qt::CaseInsensitive)) {
+            return line.mid(prefix.size()).trimmed();
+        }
+    }
+    return {};
+}
+
+bool updateIniKeyValues(const QString& filePath, const QHash<QString, QString>& updates)
+{
+    QStringList lines;
+    QFile f(filePath);
+    if (f.open(QIODevice::ReadOnly)) {
+        lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+        f.close();
+    } else {
+        lines << QStringLiteral("[General]");
+    }
+
+    QSet<QString> handled;
+    for (QString& line : lines) {
+        const QString trimmed = line.trimmed();
+        const int eq = trimmed.indexOf(QLatin1Char('='));
+        if (eq > 0) {
+            const QString k = trimmed.left(eq).trimmed();
+            for (auto it = updates.cbegin(); it != updates.cend(); ++it) {
+                if (k.compare(it.key(), Qt::CaseInsensitive) == 0) {
+                    line = it.key() + QLatin1Char('=') + it.value();
+                    handled.insert(it.key());
+                    break;
+                }
+            }
+        }
+    }
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
+        lines.removeLast();
+    }
+    for (auto it = updates.cbegin(); it != updates.cend(); ++it) {
+        if (!handled.contains(it.key())) {
+            lines.append(it.key() + QLatin1Char('=') + it.value());
+        }
+    }
+    return writeUtf8File(filePath, lines.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+}
+
+void updateMinecraftOptionsTxt(const QString& optionsPath, const QHash<QString, QString>& updates)
+{
+    QStringList lines;
+    QFile f(optionsPath);
+    if (f.open(QIODevice::ReadOnly)) {
+        lines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+        f.close();
+    }
+    QSet<QString> handled;
+    for (QString& line : lines) {
+        const QString trimmed = line.trimmed();
+        const int sep = trimmed.indexOf(QLatin1Char(':'));
+        if (sep > 0) {
+            const QString k = trimmed.left(sep).trimmed();
+            if (updates.contains(k)) {
+                line = k + QLatin1Char(':') + updates.value(k);
+                handled.insert(k);
+            }
+        }
+    }
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty()) {
+        lines.removeLast();
+    }
+    for (auto it = updates.cbegin(); it != updates.cend(); ++it) {
+        if (!handled.contains(it.key())) {
+            lines.append(it.key() + QLatin1Char(':') + it.value());
+        }
+    }
+    writeUtf8File(optionsPath, lines.join(QLatin1Char('\n')) + QLatin1Char('\n'));
+}
+
+QString applyPotatoOptimizerToInstance(BaseInstance* inst, bool alsoGlobal, const QString& rustBackendOverride = {})
+{
+    qint64 totalMb = 0;
+    qint64 availMb = 0;
+    auraSystemMemoryMb(&totalMb, &availMb);
+
+    const bool lowSpec4Gb = (totalMb > 0 && totalMb <= 4600);
+    const int safeMinMem = lowSpec4Gb ? 512 : 768;
+    const int safeMaxMem = lowSpec4Gb ? 1536 : ((totalMb > 0 && totalMb <= 8600) ? 2560 : 3584);
+    const QString safeJvmArgs =
+        lowSpec4Gb
+            ? QStringLiteral("-XX:+UseSerialGC -XX:+DisableExplicitGC -XX:MaxGCPauseMillis=50")
+            : QStringLiteral("-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions -XX:G1NewSizePercent=20 -XX:MaxGCPauseMillis=50");
+
+    setAuraPotatoModeEnabled(true);
+    const QString chosenBackend =
+        !rustBackendOverride.isEmpty() ? rustBackendOverride : (lowSpec4Gb ? QStringLiteral("dx12") : auraRustGpuBackend());
+    if (chosenBackend == QLatin1String("dx12") || chosenBackend == QLatin1String("gl") || chosenBackend == QLatin1String("vulkan")) {
+        setAuraRustGpuBackend(chosenBackend);
+    }
+
+    if (alsoGlobal) {
+        APPLICATION->settings()->set(QStringLiteral("MinMemAlloc"), safeMinMem);
+        APPLICATION->settings()->set(QStringLiteral("MaxMemAlloc"), safeMaxMem);
+        APPLICATION->settings()->set(QStringLiteral("JvmArgs"), safeJvmArgs);
+    }
+
+    QStringList appliedNotes;
+    appliedNotes << QObject::tr("Potato / iGPU mode enabled (detected %1 MB total RAM)")
+                        .arg(totalMb > 0 ? QString::number(totalMb) : QObject::tr("unknown"));
+    appliedNotes << QObject::tr("Rust GPU backend: %1 (low-power iGPU preference)").arg(chosenBackend.toUpper());
+
+    if (inst) {
+        const QString cfgPath = QDir(inst->instanceRoot()).filePath(QStringLiteral("instance.cfg"));
+        const QString mcDir = QDir(inst->instanceRoot()).filePath(QStringLiteral(".minecraft"));
+        QDir().mkpath(mcDir);
+
+        if (!isHorizonInstance(inst)) {
+            QHash<QString, QString> cfgUpdates;
+            cfgUpdates.insert(QStringLiteral("OverrideMemory"), QStringLiteral("true"));
+            cfgUpdates.insert(QStringLiteral("MinMemAlloc"), QString::number(safeMinMem));
+            cfgUpdates.insert(QStringLiteral("MaxMemAlloc"), QString::number(safeMaxMem));
+            cfgUpdates.insert(QStringLiteral("OverrideJavaArgs"), QStringLiteral("true"));
+            cfgUpdates.insert(QStringLiteral("JvmArgs"), safeJvmArgs);
+            updateIniKeyValues(cfgPath, cfgUpdates);
+            appliedNotes << QObject::tr("Java \"%1\" capped to %2–%3 MB with low-overhead GC")
+                                .arg(inst->name())
+                                .arg(safeMinMem)
+                                .arg(safeMaxMem);
+        }
+
+        QHash<QString, QString> optUpdates;
+        optUpdates.insert(QStringLiteral("renderDistance"), lowSpec4Gb ? QStringLiteral("6") : QStringLiteral("8"));
+        optUpdates.insert(QStringLiteral("simulationDistance"), QStringLiteral("5"));
+        optUpdates.insert(QStringLiteral("entityDistanceScaling"), QStringLiteral("0.75"));
+        optUpdates.insert(QStringLiteral("particles"), QStringLiteral("1"));
+        optUpdates.insert(QStringLiteral("graphicsMode"), QStringLiteral("0"));
+        optUpdates.insert(QStringLiteral("maxFps"), QStringLiteral("60"));
+        updateMinecraftOptionsTxt(QDir(mcDir).filePath(QStringLiteral("options.txt")), optUpdates);
+        appliedNotes << QObject::tr("Applied lightweight options.txt defaults (renderDistance=%1, fast graphics)")
+                            .arg(lowSpec4Gb ? QStringLiteral("6") : QStringLiteral("8"));
+    }
+
+    return appliedNotes.join(QLatin1Char('\n'));
+}
+
+QString collectLatestCrashReport(const QString& preferredInstRoot, QString* outSourceLabel, int maxLines = 60)
+{
+    QString bestFile;
+    qint64 bestMtime = -1;
+
+    auto scanDir = [&](const QString& dirPath, const QStringList& filters) {
+        if (dirPath.isEmpty() || !QDir(dirPath).exists()) {
+            return;
+        }
+        const QFileInfoList files = QDir(dirPath).entryInfoList(filters, QDir::Files, QDir::Time);
+        for (const QFileInfo& fi : files) {
+            const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
+            if (bestFile.isEmpty() || mt > bestMtime) {
+                bestFile = fi.absoluteFilePath();
+                bestMtime = mt;
+            }
+        }
+    };
+
+    auto scanInstanceRoot = [&](const QString& instRoot) {
+        if (instRoot.isEmpty() || !QDir(instRoot).exists()) {
+            return;
+        }
+        const QDir r(instRoot);
+        scanDir(r.filePath(QStringLiteral(".minecraft/crash-reports")), { QStringLiteral("*.txt"), QStringLiteral("*.log") });
+        scanDir(r.filePath(QStringLiteral("minecraft/crash-reports")), { QStringLiteral("*.txt"), QStringLiteral("*.log") });
+        scanDir(r.filePath(QStringLiteral("horizon-home/crash-reports")), { QStringLiteral("*.txt"), QStringLiteral("*.log") });
+        scanDir(r.filePath(QStringLiteral(".minecraft")), { QStringLiteral("hs_err_pid*.log") });
+        scanDir(r.filePath(QStringLiteral("minecraft")), { QStringLiteral("hs_err_pid*.log") });
+    };
+
+    if (!preferredInstRoot.isEmpty()) {
+        scanInstanceRoot(preferredInstRoot);
+    } else if (APPLICATION && APPLICATION->instances()) {
+        for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+            if (BaseInstance* inst = APPLICATION->instances()->at(i)) {
+                scanInstanceRoot(inst->instanceRoot());
+            }
+        }
+    }
+
+    if (!bestFile.isEmpty()) {
+        QFile f(bestFile);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QStringList allLines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
+            const int startIdx = qMax(0, allLines.size() - maxLines);
+            if (outSourceLabel) {
+                *outSourceLabel = QFileInfo(bestFile).fileName();
+            }
+            return allLines.mid(startIdx).join(QLatin1Char('\n')).trimmed();
+        }
+    }
+
+    if (!auraLastRustOutputLog().trimmed().isEmpty()) {
+        const QStringList allLines = auraLastRustOutputLog().split(QLatin1Char('\n'));
+        const int startIdx = qMax(0, allLines.size() - maxLines);
+        if (outSourceLabel) {
+            *outSourceLabel = QStringLiteral("Last Rust Edition Runtime Log");
+        }
+        return allLines.mid(startIdx).join(QLatin1Char('\n')).trimmed();
+    }
+    return {};
+}
+
+bool checkSmartRamGuardBeforeLaunch(QWidget* parent, BaseInstance* inst)
+{
+    if (!auraRamGuardEnabled()) {
+        return true;
+    }
+    qint64 totalMb = 0;
+    qint64 availMb = 0;
+    if (!auraSystemMemoryMb(&totalMb, &availMb) || totalMb <= 0) {
+        return true;
+    }
+    const qint64 thresholdMb = (totalMb <= 4600) ? 1050 : 1200;
+    if (availMb >= thresholdMb) {
+        return true;
+    }
+
+    QMessageBox box(parent);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle(QObject::tr("Aura Smart RAM Guard"));
+    box.setText(QObject::tr("Low Free RAM Detected (%1 MB free of %2 MB total)").arg(availMb).arg(totalMb));
+    box.setInformativeText(
+        QObject::tr("Launching \"%1\" with less than %2 MB of free memory may cause an Out-of-Memory crash on startup.\n\n"
+                    "Tip: Close heavy browser tabs, or click 'Apply Low-RAM Caps & Launch' to optimize memory and iGPU settings automatically.")
+            .arg(inst ? inst->name() : QObject::tr("Minecraft"))
+            .arg(thresholdMb));
+    QPushButton* optBtn = box.addButton(QObject::tr("Apply Low-RAM Caps && Launch"), QMessageBox::AcceptRole);
+    QPushButton* anywayBtn = box.addButton(QObject::tr("Launch Anyway"), QMessageBox::ActionRole);
+    box.addButton(QMessageBox::Cancel);
+    box.exec();
+
+    if (box.clickedButton() == optBtn) {
+        applyPotatoOptimizerToInstance(inst, true);
+        return true;
+    }
+    return (box.clickedButton() == anywayBtn);
+}
+
+enum class AuraCrashFixAction {
+    None = 0,
+    ApplyPotatoAndRelaunch,
+    SwitchGpuBackendAndRelaunch,
+    OpenModsManager,
+    RePrepareAssets,
+};
+
+struct AuraCrashDiagnosis {
+    QString headline;
+    QString explanation;
+    QString primaryFixLabel;
+    AuraCrashFixAction fixAction = AuraCrashFixAction::None;
+    QString recommendedBackend;
+};
+
+AuraCrashDiagnosis diagnoseMinecraftCrash(int exitCode, const QString& combinedLog, bool isRust)
+{
+    const QString low = combinedLog.toLower();
+
+    if (low.contains(QLatin1String("outofmemory")) || low.contains(QLatin1String("out of memory"))
+        || low.contains(QLatin1String("memory allocation")) || low.contains(QLatin1String("insufficient memory"))
+        || low.contains(QLatin1String("failed to allocate")) || exitCode == -1073740791 || exitCode == 137) {
+        return { QObject::tr("Out of Memory (RAM / VRAM Exhausted)"),
+                 QObject::tr("The game ran out of free RAM or graphics memory while building textures/tables. "
+                             "Enabling Aura's Potato / iGPU profile caps memory usage and reduces startup load."),
+                 QObject::tr("Apply Potato / iGPU Mode && Relaunch"),
+                 AuraCrashFixAction::ApplyPotatoAndRelaunch,
+                 QStringLiteral("dx12") };
+    }
+
+    if (low.contains(QLatin1String("wgpu")) || low.contains(QLatin1String("device lost"))
+        || low.contains(QLatin1String("devicelost")) || low.contains(QLatin1String("surface"))
+        || low.contains(QLatin1String("swapchain")) || low.contains(QLatin1String("vulkan"))
+        || low.contains(QLatin1String("direct3d")) || low.contains(QLatin1String("adapter"))
+        || low.contains(QLatin1String("shader")) || exitCode == -1073741819) {
+        const QString curBackend = auraRustGpuBackend();
+        const QString nextBackend = (curBackend == QLatin1String("dx12")) ? QStringLiteral("gl") : QStringLiteral("dx12");
+        return { QObject::tr("Graphics Backend / GPU Driver Crash"),
+                 QObject::tr("Your graphics adapter (e.g. integrated Intel HD Graphics) rejected the active rendering backend or pipeline. "
+                             "Switching Rust Edition to %1 with low-power iGPU mode resolves most title-screen crashes.")
+                     .arg(nextBackend.toUpper()),
+                 QObject::tr("Switch Backend to %1 && Relaunch").arg(nextBackend.toUpper()),
+                 AuraCrashFixAction::SwitchGpuBackendAndRelaunch,
+                 nextBackend };
+    }
+
+    if (low.contains(QLatin1String(".hmod")) || low.contains(QLatin1String("horizon-mod"))
+        || low.contains(QLatin1String("wasm")) || low.contains(QLatin1String("mod load"))) {
+        return { QObject::tr("Incompatible Rust Mod Detected"),
+                 QObject::tr("A mod inside horizon-mods/ or horizon-native-mods/ crashed during startup. "
+                             "Open the Rust Mods Manager to disable or check mod compatibility."),
+                 QObject::tr("Open Rust Mods Manager"),
+                 AuraCrashFixAction::OpenModsManager,
+                 {} };
+    }
+
+    if (isRust
+        && (low.contains(QLatin1String("not prepared")) || low.contains(QLatin1String("horizon-resources.json"))
+            || low.contains(QLatin1String("output_version")) || low.contains(QLatin1String("no version installed")))) {
+        return { QObject::tr("Missing or Outdated Prepared 26.3 Assets"),
+                 QObject::tr("Horizon could not read its prepared Minecraft 26.3 resource tables. Re-preparing assets will rebuild them cleanly."),
+                 QObject::tr("Re-Prepare 26.3 Assets"),
+                 AuraCrashFixAction::RePrepareAssets,
+                 {} };
+    }
+
+    const QString curBackend = auraRustGpuBackend();
+    const QString fallbackBackend = (curBackend == QLatin1String("dx12")) ? QStringLiteral("gl") : QStringLiteral("dx12");
+    return { QObject::tr("Game Exited Unexpectedly (Exit Code %1)").arg(exitCode),
+             QObject::tr("Review the crash log below. On 4 GB RAM or integrated Intel HD PCs, switching the graphics backend to %1 and enabling Potato / iGPU Mode often fixes title-screen crashes.")
+                 .arg(fallbackBackend.toUpper()),
+             QObject::tr("Apply iGPU Safe Mode (%1) && Relaunch").arg(fallbackBackend.toUpper()),
+             AuraCrashFixAction::SwitchGpuBackendAndRelaunch,
+             fallbackBackend };
+}
+
+class AuraCrashAnalyzerDialog : public QDialog {
+   public:
+    AuraCrashAnalyzerDialog(QWidget* parent,
+                            const QString& instName,
+                            const QString& instRoot,
+                            int exitCode,
+                            const QString& runtimeOutput,
+                            bool isRust,
+                            std::function<void(AuraCrashFixAction, const QString&)> onFixChosen)
+        : QDialog(parent), m_onFixChosen(std::move(onFixChosen))
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Aura Crash Analyzer — %1").arg(instName));
+        resize(680, 470);
+
+        QString crashSource;
+        const QString fileCrash = collectLatestCrashReport(instRoot, &crashSource, 55);
+        QString combined = runtimeOutput.trimmed();
+        if (!fileCrash.isEmpty() && !combined.contains(fileCrash.left(60))) {
+            if (!combined.isEmpty()) {
+                combined += QStringLiteral("\n\n=== %1 ===\n").arg(crashSource);
+            }
+            combined += fileCrash;
+        }
+
+        const AuraCrashDiagnosis diag = diagnoseMinecraftCrash(exitCode, combined, isRust);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(16, 14, 16, 14);
+        root->setSpacing(10);
+
+        auto* titleLbl = new QLabel(diag.headline, this);
+        QFont tf = titleLbl->font();
+        tf.setPointSize(tf.pointSize() + 2);
+        tf.setBold(true);
+        titleLbl->setFont(tf);
+        titleLbl->setStyleSheet(QStringLiteral("color: #ffb8b8;"));
+        titleLbl->setWordWrap(true);
+        root->addWidget(titleLbl);
+
+        auto* expLbl = new QLabel(diag.explanation, this);
+        expLbl->setWordWrap(true);
+        root->addWidget(expLbl);
+
+        auto* logView = new QPlainTextEdit(this);
+        logView->setReadOnly(true);
+        logView->setPlainText(combined.isEmpty() ? QObject::tr("(No crash log output was emitted before exit code %1.)").arg(exitCode)
+                                                 : combined);
+        root->addWidget(logView, 1);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+
+        if (diag.fixAction != AuraCrashFixAction::None) {
+            auto* fixBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("launch")), diag.primaryFixLabel, this);
+            fixBtn->setDefault(true);
+            btnRow->addWidget(fixBtn);
+            connect(fixBtn, &QPushButton::clicked, this, [this, diag]() {
+                auto cb = m_onFixChosen;
+                close();
+                if (cb) {
+                    cb(diag.fixAction, diag.recommendedBackend);
+                }
+            });
+        }
+
+        auto* copyBtn = new QPushButton(QObject::tr("Copy Crash Log"), this);
+        auto* folderBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Open Crash Folder"), this);
+        btnRow->addWidget(copyBtn);
+        btnRow->addWidget(folderBtn);
+        btnRow->addStretch(1);
+        auto* closeBtn = new QPushButton(QObject::tr("Close"), this);
+        btnRow->addWidget(closeBtn);
+        root->addLayout(btnRow);
+
+        connect(copyBtn, &QPushButton::clicked, this, [combined, copyBtn]() {
+            if (QApplication::clipboard()) {
+                QApplication::clipboard()->setText(combined);
+                copyBtn->setText(QObject::tr("Copied!"));
+            }
+        });
+        connect(folderBtn, &QPushButton::clicked, this, [instRoot]() {
+            const QString crDir = QDir(instRoot).filePath(QStringLiteral(".minecraft/crash-reports"));
+            DesktopServices::openPath(QDir(crDir).exists() ? crDir : instRoot, true);
+        });
+        connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
+    }
+
+   private:
+    std::function<void(AuraCrashFixAction, const QString&)> m_onFixChosen;
+};
+
 
 bool createStarterInstanceOnDisk(const QString& instancesDir,
                                  const QString& folderName,
@@ -4512,6 +5354,22 @@ class ElyhorizonManager : public QObject {
         return false;
     }
 
+    qint64 activeProcessPid(QString* outInstName = nullptr) const
+    {
+        for (auto it = m_runningProcesses.cbegin(); it != m_runningProcesses.cend(); ++it) {
+            if (it.value() && it.value()->state() != QProcess::NotRunning) {
+                const qint64 pid = it.value()->processId();
+                if (pid > 0) {
+                    if (outInstName) {
+                        *outInstName = it.key();
+                    }
+                    return pid;
+                }
+            }
+        }
+        return 0;
+    }
+
     void notifyStateChanged()
     {
         if (m_onStateChanged) {
@@ -4651,6 +5509,9 @@ class ElyhorizonManager : public QObject {
         }
 
         if (!checkRustModsBeforeLaunch(inst, forceOffline)) {
+            return;
+        }
+        if (!checkSmartRamGuardBeforeLaunch(m_window, inst)) {
             return;
         }
 
@@ -5075,6 +5936,14 @@ class ElyhorizonManager : public QObject {
         procEnv.insert(QStringLiteral("HORIZON_HOME"), homeDir);
         procEnv.insert(QStringLiteral("HORIZON_PLAYER_NAME"), safeName);
         procEnv.insert(QStringLiteral("HORIZON_OFFLINE_NAME"), safeName);
+        const QString gpuBackend = auraRustGpuBackend();
+        if (gpuBackend != QLatin1String("auto")) {
+            procEnv.insert(QStringLiteral("WGPU_BACKEND"), gpuBackend);
+        }
+        if (auraPotatoModeEnabled()) {
+            procEnv.insert(QStringLiteral("WGPU_POWER_PREF"), QStringLiteral("low"));
+            procEnv.insert(QStringLiteral("HORIZON_LOW_MEM"), QStringLiteral("1"));
+        }
         gameProc->setProcessEnvironment(procEnv);
         gameProc->setProcessChannelMode(QProcess::MergedChannels);
 
@@ -5091,8 +5960,9 @@ class ElyhorizonManager : public QObject {
         });
 
         QPointer<QProcess> guardedGame(gameProc);
-        QTimer::singleShot(3000, this, [guardedGame, feedbackSent, onFeedback]() {
+        QTimer::singleShot(3000, this, [this, instId, guardedGame, feedbackSent, onFeedback]() {
             if (guardedGame && guardedGame->state() != QProcess::NotRunning && !*feedbackSent) {
+                m_autoPrepRetried.remove(instId);
                 *feedbackSent = true;
                 if (onFeedback) {
                     onFeedback(true, false, false, {});
@@ -5167,41 +6037,51 @@ class ElyhorizonManager : public QObject {
                             }
                         }
 
+                        if (!outStr.isEmpty()) {
+                            auraLastRustOutputLog() = outStr;
+                        }
+
+                        // Strict missing-resource check ONLY (never match generic "resources" startup logs, preventing infinite relaunch loops!)
                         const bool needsPrep =
-                            low.contains(QLatin1String("prepare")) || low.contains(QLatin1String("resources"))
-                            || low.contains(QLatin1String("missing")) || low.contains(QLatin1String("output_version"));
+                            low.contains(QLatin1String("not prepared"))
+                            || low.contains(QLatin1String("horizon-resources.json"))
+                            || low.contains(QLatin1String("output_version"))
+                            || low.contains(QLatin1String("no version installed"));
 
                         if (!*feedbackSent && onFeedback) {
                             *feedbackSent = true;
-                            onFeedback(false, false, needsPrep, outStr);
+                            onFeedback(false, false, needsPrep && !m_autoPrepRetried.contains(instId), outStr);
                             return;
                         }
 
-                        if (needsPrep) {
+                        if (needsPrep && !m_autoPrepRetried.contains(instId)) {
+                            m_autoPrepRetried.insert(instId);
                             openAutoSetupDialog(instId, displayName, displayName, true, true, true);
                             return;
                         }
 
-                        if (startClock->elapsed() < 15000) {
-                            QMessageBox box(m_window);
-                            box.setIcon(QMessageBox::Warning);
-                            box.setWindowTitle(QObject::tr("Rust Edition Exited"));
-                            box.setText(QObject::tr("\"%1\" (Offline: %2) exited with code %3.")
-                                            .arg(displayName, safeName)
-                                            .arg(exitCode));
-                            if (!outStr.isEmpty()) {
-                                box.setDetailedText(outStr);
-                            }
-                            QPushButton* setupBtn = box.addButton(QObject::tr("Re-Prepare Rust Assets"), QMessageBox::AcceptRole);
-                            QPushButton* openBtn = box.addButton(QObject::tr("Open Elyhorizon"), QMessageBox::ActionRole);
-                            box.addButton(QMessageBox::Close);
-                            box.exec();
-                            if (box.clickedButton() == setupBtn) {
-                                openAutoSetupDialog(instId, displayName, displayName, true, true, true);
-                            } else if (box.clickedButton() == openBtn) {
-                                openElyhorizonUi();
-                            }
+                        // Show plain-English Crash Analyzer & Auto-Fixer instead of looping!
+                        QString crashInstRoot;
+                        if (BaseInstance* bi = APPLICATION->instances()->getInstanceById(instId)) {
+                            crashInstRoot = bi->instanceRoot();
                         }
+                        auto* crashDlg = new AuraCrashAnalyzerDialog(
+                            m_window, displayName, crashInstRoot, exitCode, outStr, true,
+                            [this, instId, displayName, safeName](AuraCrashFixAction act, const QString& recBackend) {
+                                BaseInstance* bi = APPLICATION->instances()->getInstanceById(instId);
+                                if (act == AuraCrashFixAction::ApplyPotatoAndRelaunch) {
+                                    applyPotatoOptimizerToInstance(bi, true, recBackend);
+                                    launchOfflineDirectly(instId, displayName, safeName, nullptr);
+                                } else if (act == AuraCrashFixAction::SwitchGpuBackendAndRelaunch) {
+                                    applyPotatoOptimizerToInstance(bi, false, recBackend);
+                                    launchOfflineDirectly(instId, displayName, safeName, nullptr);
+                                } else if (act == AuraCrashFixAction::OpenModsManager) {
+                                    openContentManager(bi, 0);
+                                } else if (act == AuraCrashFixAction::RePrepareAssets) {
+                                    openAutoSetupDialog(instId, displayName, displayName, true, true, true);
+                                }
+                            });
+                        crashDlg->show();
                     } else if (!*feedbackSent && onFeedback) {
                         *feedbackSent = true;
                         onFeedback(true, false, false, {});
@@ -5246,6 +6126,16 @@ class ElyhorizonManager : public QObject {
             }
             auto* gameProc = new QProcess(this);
             gameProc->setWorkingDirectory(workDir);
+            QProcessEnvironment pEnv = QProcessEnvironment::systemEnvironment();
+            const QString gpuBackend = auraRustGpuBackend();
+            if (gpuBackend != QLatin1String("auto")) {
+                pEnv.insert(QStringLiteral("WGPU_BACKEND"), gpuBackend);
+            }
+            if (auraPotatoModeEnabled()) {
+                pEnv.insert(QStringLiteral("WGPU_POWER_PREF"), QStringLiteral("low"));
+                pEnv.insert(QStringLiteral("HORIZON_LOW_MEM"), QStringLiteral("1"));
+            }
+            gameProc->setProcessEnvironment(pEnv);
             gameProc->setProcessChannelMode(QProcess::MergedChannels);
 
             auto outputBuf = std::make_shared<QByteArray>();
@@ -5309,10 +6199,14 @@ class ElyhorizonManager : public QObject {
                             const QString outStr = QString::fromUtf8(*outputBuf).trimmed();
                             const QString low = outStr.toLower();
 
+                            if (!outStr.isEmpty()) {
+                                auraLastRustOutputLog() = outStr;
+                            }
                             const bool needsPrep =
-                                low.contains(QLatin1String("not prepared")) || low.contains(QLatin1String("prepare"))
-                                || low.contains(QLatin1String("no version")) || low.contains(QLatin1String("26.3"))
-                                || low.contains(QLatin1String("horizon-resources"));
+                                (low.contains(QLatin1String("not prepared"))
+                                 || low.contains(QLatin1String("no version installed"))
+                                 || low.contains(QLatin1String("horizon-resources.json")))
+                                && !m_autoPrepRetried.contains(instId);
                             const bool needsAuth =
                                 low.contains(QLatin1String("account")) || low.contains(QLatin1String("sign in"))
                                 || low.contains(QLatin1String("sign-in")) || low.contains(QLatin1String("login"))
@@ -5325,6 +6219,7 @@ class ElyhorizonManager : public QObject {
                             }
 
                             if (needsPrep) {
+                                m_autoPrepRetried.insert(instId);
                                 openAutoSetupDialog(instId, displayName, hName, true, true, false);
                                 return;
                             }
@@ -5810,6 +6705,7 @@ class ElyhorizonManager : public QObject {
     QPointer<ParallelFileDownloader> m_bgCompilerDl;
     QPointer<QProcess> m_bgCompilerProc;
     bool m_bgCompilerInFlight = false;
+    QSet<QString> m_autoPrepRetried;
     bool m_clientSupportsNameFlag = true;
 };
 
@@ -9569,32 +10465,63 @@ class RustContentManagerDialog : public QDialog {
                                     return;
                                 }
                                 m_progressBar->setRange(0, 0);
-                                m_statusLabel->setText(QObject::tr("Extracting LLVM-MinGW linker..."));
-                                QCoreApplication::processEvents();
+                                m_statusLabel->setText(QObject::tr("Extracting LLVM-MinGW linker in background (low-RAM mode)..."));
+                                logBuilder(QObject::tr("Extracting LLVM-MinGW in background process so Aura Launcher stays responsive..."));
                                 const QString stage = QDir(tcDir).filePath(QStringLiteral(".mingw-stage"));
                                 const QString finalDir = QDir(tcDir).filePath(QStringLiteral("llvm-mingw"));
                                 QDir(stage).removeRecursively();
                                 QDir().mkpath(stage);
-                                const auto extracted = MMCZip::extractDir(zipPath, stage);
-                                QFile::remove(zipPath);
-                                if (extracted.has_value()) {
-                                    QString rootToMove = stage;
-                                    const QFileInfoList subDirs = QDir(stage).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-                                    if (subDirs.size() == 1 && QDir(subDirs.first().absoluteFilePath()).exists(QStringLiteral("bin"))) {
-                                        rootToMove = subDirs.first().absoluteFilePath();
+
+                                auto finalizeMingw = [this, zipPath, stage, finalDir, remoteTag, verStampPath, updatedCounter, step3CargoHorizon](bool extOk) {
+                                    QFile::remove(zipPath);
+                                    if (extOk) {
+                                        QString rootToMove = stage;
+                                        const QFileInfoList subDirs = QDir(stage).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+                                        if (subDirs.size() == 1 && QDir(subDirs.first().absoluteFilePath()).exists(QStringLiteral("bin"))) {
+                                            rootToMove = subDirs.first().absoluteFilePath();
+                                        }
+                                        QDir(finalDir).removeRecursively();
+                                        if (!QDir().rename(rootToMove, finalDir)) {
+                                            QDir().rename(stage, finalDir);
+                                        }
+                                        if (!remoteTag.isEmpty()) {
+                                            writeUtf8File(verStampPath, remoteTag + QLatin1Char('\n'));
+                                        }
+                                        ++(*updatedCounter);
+                                        logBuilder(QObject::tr("Installed / updated LLVM-MinGW %1!").arg(remoteTag));
+                                    } else {
+                                        logBuilder(QObject::tr("LLVM-MinGW extraction failed — temporary files cleaned up safely."));
                                     }
-                                    QDir(finalDir).removeRecursively();
-                                    if (!QDir().rename(rootToMove, finalDir)) {
-                                        QDir().rename(stage, finalDir);
+                                    QDir(stage).removeRecursively();
+                                    step3CargoHorizon();
+                                };
+
+                                auto* extProc = new QProcess(this);
+                                m_builderProc = extProc;
+                                configureSilentCliProcess(extProc);
+                                auto extDone = std::make_shared<bool>(false);
+                                connect(extProc, &QProcess::finished, this, [extProc, extDone, finalizeMingw](int code, QProcess::ExitStatus st) {
+                                    extProc->deleteLater();
+                                    if (*extDone) {
+                                        return;
                                     }
-                                    if (!remoteTag.isEmpty()) {
-                                        writeUtf8File(verStampPath, remoteTag + QLatin1Char('\n'));
+                                    *extDone = true;
+                                    finalizeMingw(st == QProcess::NormalExit && code == 0);
+                                });
+                                connect(extProc, &QProcess::errorOccurred, this, [extProc, extDone, zipPath, stage, finalizeMingw](QProcess::ProcessError) {
+                                    extProc->deleteLater();
+                                    if (*extDone) {
+                                        return;
                                     }
-                                    ++(*updatedCounter);
-                                    logBuilder(QObject::tr("Installed / updated LLVM-MinGW %1!").arg(remoteTag));
-                                }
-                                QDir(stage).removeRecursively();
-                                step3CargoHorizon();
+                                    *extDone = true;
+                                    const auto fallbackOk = MMCZip::extractDir(zipPath, stage);
+                                    finalizeMingw(fallbackOk.has_value());
+                                });
+#ifdef Q_OS_WIN
+                                extProc->start(QStringLiteral("tar.exe"), { QStringLiteral("-xf"), zipPath, QStringLiteral("-C"), stage });
+#else
+                                extProc->start(QStringLiteral("unzip"), { QStringLiteral("-q"), QStringLiteral("-o"), zipPath, QStringLiteral("-d"), stage });
+#endif
                             });
                         m_compilerDl = dl;
                         dl->start();
@@ -12245,6 +13172,18 @@ class AuraFeedbackDialog : public QDialog {
         m_includeSysInfoCheck->setChecked(true);
         root->addWidget(m_includeSysInfoCheck);
 
+        QString latestCrashName;
+        m_cachedCrashSnippet = collectLatestCrashReport({}, &latestCrashName, 60);
+        m_cachedCrashName = latestCrashName;
+        const QString crashCheckText =
+            m_cachedCrashSnippet.isEmpty()
+                ? QObject::tr("Attach last crash log (no crash log found)")
+                : QObject::tr("Attach last crash log (%1 — last 60 lines)").arg(latestCrashName);
+        m_attachCrashCheck = new QCheckBox(crashCheckText, this);
+        m_attachCrashCheck->setEnabled(!m_cachedCrashSnippet.isEmpty());
+        m_attachCrashCheck->setChecked(false);
+        root->addWidget(m_attachCrashCheck);
+
         m_statusLbl = new QLabel(this);
         m_statusLbl->setWordWrap(true);
         m_statusLbl->hide();
@@ -12303,6 +13242,9 @@ class AuraFeedbackDialog : public QDialog {
         m_bodyEdit->setEnabled(!busy);
         m_authorEdit->setEnabled(!busy);
         m_includeSysInfoCheck->setEnabled(!busy);
+        if (m_attachCrashCheck) {
+            m_attachCrashCheck->setEnabled(!busy && !m_cachedCrashSnippet.isEmpty());
+        }
         m_sendBtn->setEnabled(!busy);
         m_progress->setVisible(busy);
     }
@@ -12337,8 +13279,14 @@ class AuraFeedbackDialog : public QDialog {
         QJsonObject payload;
         payload.insert(QStringLiteral("category"), m_categoryCombo->currentText());
         payload.insert(QStringLiteral("label"), m_categoryCombo->currentData().toString());
+        QString finalBody = body;
+        if (m_attachCrashCheck && m_attachCrashCheck->isChecked() && !m_cachedCrashSnippet.isEmpty()) {
+            finalBody += QStringLiteral("\n\n<details>\n<summary>Attached Crash Log (%1)</summary>\n\n```text\n%2\n```\n</details>")
+                             .arg(m_cachedCrashName.isEmpty() ? QStringLiteral("latest") : m_cachedCrashName,
+                                  m_cachedCrashSnippet.left(2800));
+        }
         payload.insert(QStringLiteral("title"), title);
-        payload.insert(QStringLiteral("message"), body);
+        payload.insert(QStringLiteral("message"), finalBody);
 
         const QString author = m_authorEdit->text().trimmed();
         payload.insert(QStringLiteral("author"), author.isEmpty() ? QStringLiteral("Anonymous") : author);
@@ -12409,6 +13357,9 @@ class AuraFeedbackDialog : public QDialog {
     QPlainTextEdit* m_bodyEdit = nullptr;
     QLineEdit* m_authorEdit = nullptr;
     QCheckBox* m_includeSysInfoCheck = nullptr;
+    QCheckBox* m_attachCrashCheck = nullptr;
+    QString m_cachedCrashSnippet;
+    QString m_cachedCrashName;
     QLabel* m_statusLbl = nullptr;
     QProgressBar* m_progress = nullptr;
     QPushButton* m_sendBtn = nullptr;
@@ -12417,6 +13368,1236 @@ class AuraFeedbackDialog : public QDialog {
     bool m_inFlight = false;
 };
 
+
+// ============================================================================
+// Feature Suite: Optimizer, Cross-Edition Bridge, Skin Preview, Wallpaper/Tint,
+// Live Telemetry Pill, Card Micro-Badges, .aura Profiles & Ctrl+K Command Palette
+// ============================================================================
+
+class AuraOptimizerDialog : public QDialog {
+   public:
+    AuraOptimizerDialog(QWidget* parent, BaseInstance* selectedInst) : QDialog(parent), m_selectedInst(selectedInst)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Aura Potato / iGPU Optimizer & RAM Guard"));
+        resize(540, 405);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        qint64 totalMb = 0;
+        qint64 availMb = 0;
+        auraSystemMemoryMb(&totalMb, &availMb);
+
+        auto* hdr = new QLabel(QObject::tr("Hardware-Aware Performance Optimizer"), this);
+        QFont hf = hdr->font();
+        hf.setPointSize(hf.pointSize() + 2);
+        hf.setBold(true);
+        hdr->setFont(hf);
+        root->addWidget(hdr);
+
+        auto* ramLbl = new QLabel(
+            totalMb > 0
+                ? QObject::tr("System Memory: %1 MB free / %2 MB total  |  CPU: %3")
+                      .arg(availMb)
+                      .arg(totalMb)
+                      .arg(QSysInfo::currentCpuArchitecture())
+                : QObject::tr("System: %1 (%2)").arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture()),
+            this);
+        ramLbl->setStyleSheet(QStringLiteral("color: #9bf7cd; font-weight: 600;"));
+        root->addWidget(ramLbl);
+
+        m_potatoCheck = new QCheckBox(
+            QObject::tr("Enable Potato / iGPU Mode (low-RAM JVM GC, fast graphics defaults, low-power iGPU flag)"), this);
+        m_potatoCheck->setChecked(auraPotatoModeEnabled());
+        root->addWidget(m_potatoCheck);
+
+        m_ramGuardCheck = new QCheckBox(
+            QObject::tr("Enable Smart RAM Guard before launch (warns if free RAM drops below safe threshold)"), this);
+        m_ramGuardCheck->setChecked(auraRamGuardEnabled());
+        root->addWidget(m_ramGuardCheck);
+
+        auto* gpuRow = new QHBoxLayout();
+        gpuRow->setSpacing(8);
+        gpuRow->addWidget(new QLabel(QObject::tr("Rust Edition GPU Backend:"), this));
+        m_backendCombo = new QComboBox(this);
+        m_backendCombo->addItem(QObject::tr("Auto (Horizon Default)"), QStringLiteral("auto"));
+        m_backendCombo->addItem(QObject::tr("DirectX 12 (Recommended for Intel HD 4400 / Windows)"), QStringLiteral("dx12"));
+        m_backendCombo->addItem(QObject::tr("OpenGL (Maximum Compatibility Fallback)"), QStringLiteral("gl"));
+        m_backendCombo->addItem(QObject::tr("Vulkan (Dedicated Modern GPUs)"), QStringLiteral("vulkan"));
+        const int bIdx = m_backendCombo->findData(auraRustGpuBackend());
+        m_backendCombo->setCurrentIndex(bIdx >= 0 ? bIdx : 0);
+        gpuRow->addWidget(m_backendCombo, 1);
+        root->addLayout(gpuRow);
+
+        m_logLbl = new QPlainTextEdit(this);
+        m_logLbl->setReadOnly(true);
+        m_logLbl->setPlaceholderText(
+            QObject::tr("Click 'Optimize Selected Instance' or 'Optimize All Instances' to apply safe low-RAM / iGPU settings..."));
+        root->addWidget(m_logLbl, 1);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+        auto* btnApplyOne = new QPushButton(
+            QIcon::fromTheme(QStringLiteral("flame")),
+            m_selectedInst ? QObject::tr("Optimize \"%1\"").arg(m_selectedInst->name()) : QObject::tr("Save Settings"),
+            this);
+        btnApplyOne->setDefault(true);
+        auto* btnApplyAll = new QPushButton(QObject::tr("Optimize All + Global"), this);
+        auto* btnClose = new QPushButton(QObject::tr("Close"), this);
+
+        btnRow->addWidget(btnApplyOne);
+        btnRow->addWidget(btnApplyAll);
+        btnRow->addStretch(1);
+        btnRow->addWidget(btnClose);
+        root->addLayout(btnRow);
+
+        connect(btnApplyOne, &QPushButton::clicked, this, [this]() {
+            setAuraPotatoModeEnabled(m_potatoCheck->isChecked());
+            setAuraRamGuardEnabled(m_ramGuardCheck->isChecked());
+            const QString b = m_backendCombo->currentData().toString();
+            setAuraRustGpuBackend(b);
+            if (m_selectedInst) {
+                const QString summary = applyPotatoOptimizerToInstance(m_selectedInst, false, b);
+                m_logLbl->setPlainText(summary);
+            } else {
+                m_logLbl->setPlainText(QObject::tr("Saved global Aura Optimizer & RAM Guard preferences."));
+            }
+        });
+        connect(btnApplyAll, &QPushButton::clicked, this, [this]() {
+            setAuraPotatoModeEnabled(m_potatoCheck->isChecked());
+            setAuraRamGuardEnabled(m_ramGuardCheck->isChecked());
+            const QString b = m_backendCombo->currentData().toString();
+            setAuraRustGpuBackend(b);
+            QStringList logLines;
+            if (APPLICATION && APPLICATION->instances()) {
+                for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+                    if (BaseInstance* inst = APPLICATION->instances()->at(i)) {
+                        logLines << applyPotatoOptimizerToInstance(inst, i == 0, b);
+                    }
+                }
+            }
+            if (logLines.isEmpty()) {
+                logLines << applyPotatoOptimizerToInstance(nullptr, true, b);
+            }
+            m_logLbl->setPlainText(logLines.join(QStringLiteral("\n---\n")));
+        });
+        connect(btnClose, &QPushButton::clicked, this, &QDialog::close);
+    }
+
+   private:
+    BaseInstance* m_selectedInst = nullptr;
+    QCheckBox* m_potatoCheck = nullptr;
+    QCheckBox* m_ramGuardCheck = nullptr;
+    QComboBox* m_backendCombo = nullptr;
+    QPlainTextEdit* m_logLbl = nullptr;
+};
+
+class AuraCrossEditionBridgeDialog : public QDialog {
+   public:
+    explicit AuraCrossEditionBridgeDialog(QWidget* parent) : QDialog(parent)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Cross-Edition Bridge — Java <-> Rust Edition"));
+        resize(600, 410);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        auto* titleLbl = new QLabel(QObject::tr("Zero-Space Resource Pack & Screenshot Bridge"), this);
+        QFont tf = titleLbl->font();
+        tf.setPointSize(tf.pointSize() + 2);
+        tf.setBold(true);
+        titleLbl->setFont(tf);
+        root->addWidget(titleLbl);
+
+        auto* descLbl = new QLabel(
+            QObject::tr("Share Resource Packs (.zip) and Screenshots (.png) between Minecraft Java Edition and Minecraft Rust Edition using NTFS hardlinks (uses 0 extra disk space)."),
+            this);
+        descLbl->setWordWrap(true);
+        root->addWidget(descLbl);
+
+        auto* javaRow = new QHBoxLayout();
+        javaRow->addWidget(new QLabel(QObject::tr("Java Edition Instance:"), this));
+        m_javaCombo = new QComboBox(this);
+        javaRow->addWidget(m_javaCombo, 1);
+        root->addLayout(javaRow);
+
+        auto* rustRow = new QHBoxLayout();
+        rustRow->addWidget(new QLabel(QObject::tr("Rust Edition Instance:"), this));
+        m_rustCombo = new QComboBox(this);
+        rustRow->addWidget(m_rustCombo, 1);
+        root->addLayout(rustRow);
+
+        if (APPLICATION && APPLICATION->instances()) {
+            for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+                BaseInstance* inst = APPLICATION->instances()->at(i);
+                if (!inst) {
+                    continue;
+                }
+                if (isHorizonInstance(inst)) {
+                    m_rustCombo->addItem(inst->name(), inst->instanceRoot());
+                } else {
+                    m_javaCombo->addItem(inst->name(), inst->instanceRoot());
+                }
+            }
+        }
+
+        m_countsLbl = new QLabel(this);
+        m_countsLbl->setWordWrap(true);
+        m_countsLbl->setStyleSheet(QStringLiteral("color: #aef9d8; font-weight: 600;"));
+        root->addWidget(m_countsLbl);
+
+        m_logView = new QPlainTextEdit(this);
+        m_logView->setReadOnly(true);
+        m_logView->setPlaceholderText(QObject::tr("Bridge sync log will appear here..."));
+        root->addWidget(m_logView, 1);
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+        auto* btnBoth = new QPushButton(QIcon::fromTheme(QStringLiteral("refresh")), QObject::tr("Sync Both Now"), this);
+        btnBoth->setDefault(true);
+        auto* btnPacks = new QPushButton(QObject::tr("Bridge Resource Packs"), this);
+        auto* btnShots = new QPushButton(QObject::tr("Bridge Screenshots"), this);
+        auto* btnClose = new QPushButton(QObject::tr("Close"), this);
+
+        btnRow->addWidget(btnBoth);
+        btnRow->addWidget(btnPacks);
+        btnRow->addWidget(btnShots);
+        btnRow->addStretch(1);
+        btnRow->addWidget(btnClose);
+        root->addLayout(btnRow);
+
+        connect(m_javaCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() { refreshCounts(); });
+        connect(m_rustCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this]() { refreshCounts(); });
+        connect(btnPacks, &QPushButton::clicked, this, [this]() { bridgeSubfolder(QStringLiteral("resourcepacks"), { QStringLiteral("*.zip") }); });
+        connect(btnShots, &QPushButton::clicked, this, [this]() { bridgeSubfolder(QStringLiteral("screenshots"), { QStringLiteral("*.png"), QStringLiteral("*.jpg") }); });
+        connect(btnBoth, &QPushButton::clicked, this, [this]() {
+            bridgeSubfolder(QStringLiteral("resourcepacks"), { QStringLiteral("*.zip") });
+            bridgeSubfolder(QStringLiteral("screenshots"), { QStringLiteral("*.png"), QStringLiteral("*.jpg") });
+        });
+        connect(btnClose, &QPushButton::clicked, this, &QDialog::close);
+
+        refreshCounts();
+    }
+
+   private:
+    QString resolveGameDir(const QString& instRoot) const
+    {
+        if (instRoot.isEmpty()) {
+            return {};
+        }
+        const QString dotMc = QDir(instRoot).filePath(QStringLiteral(".minecraft"));
+        if (QDir(dotMc).exists()) {
+            return dotMc;
+        }
+        const QString mc = QDir(instRoot).filePath(QStringLiteral("minecraft"));
+        if (QDir(mc).exists()) {
+            return mc;
+        }
+        QDir().mkpath(dotMc);
+        return dotMc;
+    }
+
+    void refreshCounts()
+    {
+        const QString jGame = resolveGameDir(m_javaCombo->currentData().toString());
+        const QString rGame = resolveGameDir(m_rustCombo->currentData().toString());
+        if (jGame.isEmpty() || rGame.isEmpty()) {
+            m_countsLbl->setText(QObject::tr("Need at least one Java Edition and one Rust Edition instance to bridge."));
+            return;
+        }
+        const int jPacks = QDir(QDir(jGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
+        const int rPacks = QDir(QDir(rGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
+        const int jShots = QDir(QDir(jGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
+        const int rShots = QDir(QDir(rGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
+        m_countsLbl->setText(
+            QObject::tr("Java Edition: %1 resource packs, %2 screenshots   |   Rust Edition: %3 resource packs, %4 screenshots")
+                .arg(jPacks).arg(jShots).arg(rPacks).arg(rShots));
+    }
+
+    void bridgeSubfolder(const QString& sub, const QStringList& filters)
+    {
+        const QString jGame = resolveGameDir(m_javaCombo->currentData().toString());
+        const QString rGame = resolveGameDir(m_rustCombo->currentData().toString());
+        if (jGame.isEmpty() || rGame.isEmpty()) {
+            m_logView->appendPlainText(QObject::tr("Select both a Java Edition and a Rust Edition instance first."));
+            return;
+        }
+        const QString jSub = QDir(jGame).filePath(sub);
+        const QString rSub = QDir(rGame).filePath(sub);
+        QDir().mkpath(jSub);
+        QDir().mkpath(rSub);
+
+        int linkedCount = 0;
+        auto syncOneWay = [&](const QString& srcDir, const QString& dstDir, const QString& arrow) {
+            for (const QFileInfo& fi : QDir(srcDir).entryInfoList(filters, QDir::Files)) {
+                const QString dstPath = QDir(dstDir).filePath(fi.fileName());
+                if (!QFileInfo::exists(dstPath)) {
+                    if (hardLinkOrCopyFile(fi.absoluteFilePath(), dstPath)) {
+                        ++linkedCount;
+                        m_logView->appendPlainText(QObject::tr("Linked %1 (%2): %3").arg(sub, arrow, fi.fileName()));
+                    }
+                }
+            }
+        };
+        syncOneWay(jSub, rSub, QStringLiteral("Java -> Rust"));
+        syncOneWay(rSub, jSub, QStringLiteral("Rust -> Java"));
+
+        if (linkedCount == 0) {
+            m_logView->appendPlainText(QObject::tr("%1 is already 100% in sync between Java & Rust Edition!").arg(sub));
+        } else {
+            m_logView->appendPlainText(QObject::tr("Bridged %1 new file(s) in %2 (zero extra storage used).").arg(linkedCount).arg(sub));
+        }
+        refreshCounts();
+    }
+
+    QComboBox* m_javaCombo = nullptr;
+    QComboBox* m_rustCombo = nullptr;
+    QLabel* m_countsLbl = nullptr;
+    QPlainTextEdit* m_logView = nullptr;
+};
+
+QPixmap composeMinecraft2DPreview(const QImage& skinImg, const QImage& capeImg, bool backView)
+{
+    QPixmap canvas(136, 220);
+    canvas.fill(Qt::transparent);
+    if (skinImg.isNull() || skinImg.width() < 64 || skinImg.height() < 32) {
+        return canvas;
+    }
+
+    const bool modern64 = (skinImg.height() >= 64);
+    QPainter p(&canvas);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+
+    constexpr int S = 6;
+    const int ox = (canvas.width() - 16 * S) / 2;
+    const int oy = 14;
+
+    auto drawPart = [&](const QRect& src, const QRect& dstUnits) {
+        if (src.right() < skinImg.width() && src.bottom() < skinImg.height()) {
+            const QImage piece = skinImg.copy(src);
+            p.drawImage(QRect(ox + dstUnits.x() * S, oy + dstUnits.y() * S, dstUnits.width() * S, dstUnits.height() * S), piece);
+        }
+    };
+
+    if (!backView) {
+        drawPart(QRect(8, 8, 8, 8), QRect(4, 0, 8, 8));
+        drawPart(QRect(40, 8, 8, 8), QRect(4, 0, 8, 8));
+        drawPart(QRect(20, 20, 8, 12), QRect(4, 8, 8, 12));
+        if (modern64) drawPart(QRect(20, 36, 8, 12), QRect(4, 8, 8, 12));
+        drawPart(QRect(44, 20, 4, 12), QRect(0, 8, 4, 12));
+        if (modern64) {
+            drawPart(QRect(44, 36, 4, 12), QRect(0, 8, 4, 12));
+            drawPart(QRect(36, 52, 4, 12), QRect(12, 8, 4, 12));
+            drawPart(QRect(52, 52, 4, 12), QRect(12, 8, 4, 12));
+        } else {
+            drawPart(QRect(44, 20, 4, 12), QRect(12, 8, 4, 12));
+        }
+        drawPart(QRect(4, 20, 4, 12), QRect(4, 20, 4, 12));
+        if (modern64) {
+            drawPart(QRect(4, 36, 4, 12), QRect(4, 20, 4, 12));
+            drawPart(QRect(20, 52, 4, 12), QRect(8, 20, 4, 12));
+            drawPart(QRect(4, 52, 4, 12), QRect(8, 20, 4, 12));
+        } else {
+            drawPart(QRect(4, 20, 4, 12), QRect(8, 20, 4, 12));
+        }
+    } else {
+        drawPart(QRect(24, 8, 8, 8), QRect(4, 0, 8, 8));
+        drawPart(QRect(56, 8, 8, 8), QRect(4, 0, 8, 8));
+        drawPart(QRect(32, 20, 8, 12), QRect(4, 8, 8, 12));
+        if (modern64) drawPart(QRect(32, 36, 8, 12), QRect(4, 8, 8, 12));
+        drawPart(QRect(52, 20, 4, 12), QRect(12, 8, 4, 12));
+        if (modern64) {
+            drawPart(QRect(44, 52, 4, 12), QRect(0, 8, 4, 12));
+        } else {
+            drawPart(QRect(52, 20, 4, 12), QRect(0, 8, 4, 12));
+        }
+        drawPart(QRect(12, 20, 4, 12), QRect(8, 20, 4, 12));
+        if (modern64) {
+            drawPart(QRect(28, 52, 4, 12), QRect(4, 20, 4, 12));
+        } else {
+            drawPart(QRect(12, 20, 4, 12), QRect(4, 20, 4, 12));
+        }
+        if (!capeImg.isNull() && capeImg.width() >= 22 && capeImg.height() >= 17) {
+            const QImage capeFront = capeImg.copy(QRect(1, 1, 10, 16));
+            p.drawImage(QRect(ox + 3 * S, oy + 8 * S, 10 * S, 16 * S), capeFront);
+        }
+    }
+    return canvas;
+}
+
+class AuraSkinPreviewDialog : public QDialog {
+   public:
+    explicit AuraSkinPreviewDialog(QWidget* parent) : QDialog(parent)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Unified Skin & Cape Preview (Java + Rust Edition)"));
+        resize(520, 440);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        MinecraftAccountPtr acc = APPLICATION->accounts()->defaultAccount();
+        m_playerName = acc ? (!acc->profileName().isEmpty() ? acc->profileName() : acc->displayName()) : QStringLiteral("AuraPlayer");
+        const QString accKind = !acc ? QObject::tr("No Account (Offline)")
+                                     : (acc->accountType() == AccountType::MSA       ? QObject::tr("Microsoft Account")
+                                        : acc->accountType() == AccountType::Offline ? QObject::tr("Offline Account")
+                                                                                     : QObject::tr("Ely.by Account"));
+
+        auto* titleLbl = new QLabel(QObject::tr("%1  —  %2").arg(m_playerName, accKind), this);
+        QFont tf = titleLbl->font();
+        tf.setPointSize(tf.pointSize() + 2);
+        tf.setBold(true);
+        titleLbl->setFont(tf);
+        root->addWidget(titleLbl);
+
+        m_statusLbl = new QLabel(QObject::tr("Loading skin & cape textures for %1...").arg(m_playerName), this);
+        m_statusLbl->setWordWrap(true);
+        root->addWidget(m_statusLbl);
+
+        auto* previewRow = new QHBoxLayout();
+        previewRow->setSpacing(16);
+        previewRow->addStretch(1);
+
+        auto makeCard = [&](const QString& caption, QLabel** outImgLbl) {
+            auto* box = new QGroupBox(caption, this);
+            auto* bl = new QVBoxLayout(box);
+            auto* lbl = new QLabel(box);
+            lbl->setFixedSize(148, 224);
+            lbl->setAlignment(Qt::AlignCenter);
+            bl->addWidget(lbl);
+            *outImgLbl = lbl;
+            previewRow->addWidget(box);
+        };
+        makeCard(QObject::tr("Front View"), &m_frontLbl);
+        makeCard(QObject::tr("Back & Cape"), &m_backLbl);
+        previewRow->addStretch(1);
+        root->addLayout(previewRow, 1);
+
+        if (acc && !acc->getFace().isNull()) {
+            const QPixmap facePm = acc->getFace().pixmap(96, 96);
+            m_frontLbl->setPixmap(facePm);
+            m_backLbl->setPixmap(facePm);
+        }
+
+        auto* btnRow = new QHBoxLayout();
+        btnRow->setSpacing(8);
+        auto* btnSyncRust = new QPushButton(QIcon::fromTheme(QStringLiteral("flame")), QObject::tr("Sync Skin to Rust Edition"), this);
+        btnSyncRust->setDefault(true);
+        auto* btnLocalSkin = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Load Local .png..."), this);
+        auto* btnClose = new QPushButton(QObject::tr("Close"), this);
+
+        btnRow->addWidget(btnSyncRust);
+        btnRow->addWidget(btnLocalSkin);
+        btnRow->addStretch(1);
+        btnRow->addWidget(btnClose);
+        root->addLayout(btnRow);
+
+        connect(btnSyncRust, &QPushButton::clicked, this, [this]() { syncSkinToRustInstances(); });
+        connect(btnLocalSkin, &QPushButton::clicked, this, [this]() {
+            const QString file = QFileDialog::getOpenFileName(this, QObject::tr("Select Minecraft Skin PNG"), QDir::homePath(),
+                                                              QObject::tr("PNG Skin Images (*.png)"));
+            if (file.isEmpty()) {
+                return;
+            }
+            QImage img(file);
+            if (img.isNull() || img.width() < 64 || img.height() < 32) {
+                QMessageBox::warning(this, QObject::tr("Invalid Skin"), QObject::tr("Please pick a standard 64x64 or 64x32 Minecraft skin PNG."));
+                return;
+            }
+            m_skinImage = img;
+            renderPreviews();
+            m_statusLbl->setText(QObject::tr("Loaded local skin: %1").arg(QFileInfo(file).fileName()));
+        });
+        connect(btnClose, &QPushButton::clicked, this, &QDialog::close);
+
+        fetchTextures();
+    }
+
+    ~AuraSkinPreviewDialog() override
+    {
+        for (const QPointer<QNetworkReply>& rep : m_replies) {
+            if (rep) {
+                rep->disconnect(this);
+                rep->abort();
+                rep->deleteLater();
+            }
+        }
+        m_replies.clear();
+    }
+
+   private:
+    void renderPreviews()
+    {
+        if (m_skinImage.isNull()) {
+            return;
+        }
+        m_frontLbl->setPixmap(composeMinecraft2DPreview(m_skinImage, m_capeImage, false));
+        m_backLbl->setPixmap(composeMinecraft2DPreview(m_skinImage, m_capeImage, true));
+    }
+
+    void downloadImage(const QUrl& url, bool isCape)
+    {
+        if (!url.isValid()) {
+            return;
+        }
+        QNetworkRequest req(url);
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(15000);
+        QNetworkReply* rep = APPLICATION->network()->get(req);
+        m_replies.append(rep);
+        connect(rep, &QNetworkReply::finished, this, [this, rep, isCape]() {
+            m_replies.removeAll(rep);
+            const QByteArray bytes = (rep->error() == QNetworkReply::NoError) ? rep->readAll() : QByteArray();
+            rep->deleteLater();
+            if (bytes.isEmpty()) {
+                return;
+            }
+            QImage img;
+            if (img.loadFromData(bytes) && !img.isNull()) {
+                if (isCape) {
+                    m_capeImage = img;
+                    m_statusLbl->setText(QObject::tr("Skin & Cape loaded for %1!").arg(m_playerName));
+                } else {
+                    m_skinImage = img;
+                    m_statusLbl->setText(QObject::tr("Skin loaded for %1 (%2x%3).").arg(m_playerName).arg(img.width()).arg(img.height()));
+                }
+                renderPreviews();
+            }
+        });
+    }
+
+    void fetchTextures()
+    {
+        const QString safeUser = QString::fromUtf8(QUrl::toPercentEncoding(m_playerName));
+        QNetworkRequest req(QUrl(QStringLiteral("https://skinsystem.ely.by/textures/%1").arg(safeUser)));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+        req.setTransferTimeout(15000);
+        QNetworkReply* rep = APPLICATION->network()->get(req);
+        m_replies.append(rep);
+
+        connect(rep, &QNetworkReply::finished, this, [this, rep, safeUser]() {
+            m_replies.removeAll(rep);
+            const QByteArray payload = (rep->error() == QNetworkReply::NoError) ? rep->readAll() : QByteArray();
+            rep->deleteLater();
+
+            const QJsonObject root = QJsonDocument::fromJson(payload).object();
+            const QString skinUrl = root.value(QStringLiteral("SKIN")).toObject().value(QStringLiteral("url")).toString().trimmed();
+            const QString capeUrl = root.value(QStringLiteral("CAPE")).toObject().value(QStringLiteral("url")).toString().trimmed();
+            if (!skinUrl.isEmpty()) {
+                downloadImage(QUrl(skinUrl), false);
+                if (!capeUrl.isEmpty()) {
+                    downloadImage(QUrl(capeUrl), true);
+                }
+                return;
+            }
+            downloadImage(QUrl(QStringLiteral("https://minotar.net/skin/%1").arg(safeUser)), false);
+            m_statusLbl->setText(QObject::tr("Checking public Minecraft skin for %1... (or click Load Local .png)").arg(m_playerName));
+        });
+    }
+
+    void syncSkinToRustInstances()
+    {
+        if (m_skinImage.isNull()) {
+            QMessageBox::information(this, QObject::tr("No Skin Loaded Yet"),
+                                     QObject::tr("Wait for the skin preview to finish loading or click 'Load Local .png...' first."));
+            return;
+        }
+        int synced = 0;
+        if (APPLICATION && APPLICATION->instances()) {
+            for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+                BaseInstance* inst = APPLICATION->instances()->at(i);
+                if (!inst || !isHorizonInstance(inst)) {
+                    continue;
+                }
+                const QString skinDir = QDir(inst->instanceRoot()).filePath(QStringLiteral("horizon-home/skins"));
+                QDir().mkpath(skinDir);
+                const QString outPng = QDir(skinDir).filePath(sanitizeHorizonPlayerName(m_playerName) + QStringLiteral(".png"));
+                if (m_skinImage.save(outPng, "PNG")) {
+                    if (!m_capeImage.isNull()) {
+                        m_capeImage.save(QDir(skinDir).filePath(sanitizeHorizonPlayerName(m_playerName) + QStringLiteral("_cape.png")), "PNG");
+                    }
+                    QJsonObject meta;
+                    meta.insert(QStringLiteral("player"), m_playerName);
+                    meta.insert(QStringLiteral("skinFile"), QFileInfo(outPng).fileName());
+                    meta.insert(QStringLiteral("hasCape"), !m_capeImage.isNull());
+                    writeUtf8File(QDir(skinDir).filePath(QStringLiteral("aura-skin.json")),
+                                  QString::fromUtf8(QJsonDocument(meta).toJson(QJsonDocument::Indented)));
+                    ++synced;
+                }
+            }
+        }
+        m_statusLbl->setText(
+            synced > 0 ? QObject::tr("Synced %1's skin%2 to %3 Rust Edition instance(s)!")
+                             .arg(m_playerName, !m_capeImage.isNull() ? QObject::tr(" + cape") : QString())
+                             .arg(synced)
+                       : QObject::tr("No Minecraft Rust Edition instance found to sync to."));
+    }
+
+    QString m_playerName;
+    QImage m_skinImage;
+    QImage m_capeImage;
+    QLabel* m_statusLbl = nullptr;
+    QLabel* m_frontLbl = nullptr;
+    QLabel* m_backLbl = nullptr;
+    QList<QPointer<QNetworkReply>> m_replies;
+};
+
+class AuraAppearanceDialog : public QDialog {
+   public:
+    explicit AuraAppearanceDialog(MainWindow* mainWin) : QDialog(mainWin), m_mainWin(mainWin)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Wallpaper & Liquid Glass Accent Tint"));
+        resize(560, 440);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(18, 16, 18, 16);
+        root->setSpacing(10);
+
+        auto* titleLbl = new QLabel(QObject::tr("Customize Aura Liquid Glass"), this);
+        QFont tf = titleLbl->font();
+        tf.setPointSize(tf.pointSize() + 2);
+        tf.setBold(true);
+        titleLbl->setFont(tf);
+        root->addWidget(titleLbl);
+
+        auto* tintBox = new QGroupBox(QObject::tr("Glass Accent Tint"), this);
+        auto* tintRow = new QHBoxLayout(tintBox);
+        tintRow->setSpacing(8);
+        const QString curKey = auraActiveAccentKeyStore();
+        for (const QString& key : { QStringLiteral("emerald"), QStringLiteral("violet"), QStringLiteral("amber"), QStringLiteral("cyan") }) {
+            const AuraAccentTheme th = auraAccentThemeForKey(key);
+            auto* btn = new QPushButton(th.label, tintBox);
+            btn->setCheckable(true);
+            btn->setChecked(curKey == key);
+            btn->setStyleSheet(QStringLiteral(
+                                   "QPushButton { border: 1.5px solid %1; border-radius: 10px; padding: 6px 10px; }"
+                                   "QPushButton:checked { background-color: %1; color: #0a141c; font-weight: 700; }")
+                                   .arg(th.cssHexPrimary));
+            tintRow->addWidget(btn);
+            m_tintBtns.insert(key, btn);
+            connect(btn, &QPushButton::clicked, this, [this, key]() { selectTint(key); });
+        }
+        root->addWidget(tintBox);
+
+        auto* wpBox = new QGroupBox(QObject::tr("Wallpaper (Zero-RAM 240x135 Cached Blur)"), this);
+        auto* wpLayout = new QVBoxLayout(wpBox);
+        m_wpList = new QListWidget(wpBox);
+        wpLayout->addWidget(m_wpList, 1);
+
+        auto* wpBtns = new QHBoxLayout();
+        wpBtns->setSpacing(8);
+        auto* btnBrowse = new QPushButton(QIcon::fromTheme(QStringLiteral("viewfolder")), QObject::tr("Add Image..."), wpBox);
+        auto* btnFolder = new QPushButton(QObject::tr("Open aura-wallpapers"), wpBox);
+        auto* btnReset = new QPushButton(QObject::tr("Reset Default Aurora"), wpBox);
+        wpBtns->addWidget(btnBrowse);
+        wpBtns->addWidget(btnFolder);
+        wpBtns->addWidget(btnReset);
+        wpBtns->addStretch(1);
+        wpLayout->addLayout(wpBtns);
+        root->addWidget(wpBox, 1);
+
+        auto* footer = new QHBoxLayout();
+        footer->addStretch(1);
+        auto* btnClose = new QPushButton(QObject::tr("Done"), this);
+        btnClose->setDefault(true);
+        footer->addWidget(btnClose);
+        root->addLayout(footer);
+
+        connect(m_wpList, &QListWidget::itemClicked, this, [this](QListWidgetItem* item) {
+            if (!item) {
+                return;
+            }
+            applyWallpaper(item->data(Qt::UserRole).toString());
+        });
+        connect(btnBrowse, &QPushButton::clicked, this, [this]() {
+            const QString picked = QFileDialog::getOpenFileName(
+                this, QObject::tr("Select Wallpaper Image"), QDir::homePath(),
+                QObject::tr("Images (*.png *.jpg *.jpeg *.webp *.bmp)"));
+            if (picked.isEmpty()) {
+                return;
+            }
+            const QString dst = QDir(auraWallpapersDir()).filePath(QFileInfo(picked).fileName());
+            if (QFileInfo(picked).canonicalFilePath() != QFileInfo(dst).canonicalFilePath()) {
+                if (QFileInfo::exists(dst)) {
+                    QFile::remove(dst);
+                }
+                QFile::copy(picked, dst);
+            }
+            populateWallpapers();
+            applyWallpaper(QFileInfo::exists(dst) ? dst : picked);
+        });
+        connect(btnFolder, &QPushButton::clicked, this, []() { DesktopServices::openPath(auraWallpapersDir(), true); });
+        connect(btnReset, &QPushButton::clicked, this, [this]() { applyWallpaper({}); });
+        connect(btnClose, &QPushButton::clicked, this, &QDialog::close);
+
+        populateWallpapers();
+    }
+
+   private:
+    void populateWallpapers()
+    {
+        m_wpList->clear();
+        auto* defItem = new QListWidgetItem(QObject::tr("Built-in Aura Aurora (Default)"), m_wpList);
+        defItem->setData(Qt::UserRole, QString());
+
+        const QDir dir(auraWallpapersDir());
+        const QFileInfoList imgs = dir.entryInfoList(
+            { QStringLiteral("*.png"), QStringLiteral("*.jpg"), QStringLiteral("*.jpeg"), QStringLiteral("*.webp"), QStringLiteral("*.bmp") },
+            QDir::Files, QDir::Name);
+        const QString curWp = auraEffectiveWallpaperPath();
+        for (const QFileInfo& fi : imgs) {
+            auto* it = new QListWidgetItem(fi.fileName(), m_wpList);
+            it->setData(Qt::UserRole, QDir::cleanPath(fi.absoluteFilePath()));
+            if (QDir::cleanPath(fi.absoluteFilePath()) == curWp) {
+                m_wpList->setCurrentItem(it);
+            }
+        }
+        if (curWp == QLatin1String(":/background.png")) {
+            m_wpList->setCurrentItem(defItem);
+        }
+    }
+
+    void selectTint(const QString& key)
+    {
+        for (auto it = m_tintBtns.begin(); it != m_tintBtns.end(); ++it) {
+            it.value()->setChecked(it.key() == key);
+        }
+        auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraAccentTint"));
+        if (s) {
+            s->set(key);
+        }
+        if (auto* bd = findAuraBackdrop(m_mainWin)) {
+            bd->reloadAppearance(auraEffectiveWallpaperPath(), key);
+        }
+    }
+
+    void applyWallpaper(const QString& path)
+    {
+        auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraCustomWallpaper"));
+        if (s) {
+            s->set(path);
+        }
+        if (auto* bd = findAuraBackdrop(m_mainWin)) {
+            bd->reloadAppearance(path, auraActiveAccentKeyStore());
+        }
+    }
+
+    MainWindow* m_mainWin = nullptr;
+    QListWidget* m_wpList = nullptr;
+    QHash<QString, QPushButton*> m_tintBtns;
+};
+
+bool exportAuraProfileInteractive(QWidget* parent, BaseInstance* inst)
+{
+    if (!inst) {
+        QMessageBox::information(parent, QObject::tr("No Instance Selected"),
+                                 QObject::tr("Select a Java or Rust Edition instance first to export its .aura profile."));
+        return false;
+    }
+
+    const QString defaultName = sanitizeInstanceFolderName(inst->name()) + QStringLiteral(".aura");
+    const QString savePath = QFileDialog::getSaveFileName(
+        parent, QObject::tr("Export Lightweight .aura Profile"), QDir::home().filePath(defaultName),
+        QObject::tr("Aura Instance Profile (*.aura)"));
+    if (savePath.isEmpty()) {
+        return false;
+    }
+
+    const bool isRust = isHorizonInstance(inst);
+    const QString instRoot = inst->instanceRoot();
+    const QString cfgPath = QDir(instRoot).filePath(QStringLiteral("instance.cfg"));
+    const QString mcDir = QDir(instRoot).filePath(QStringLiteral(".minecraft"));
+
+    QJsonObject root;
+    root.insert(QStringLiteral("format"), QStringLiteral("aura-profile"));
+    root.insert(QStringLiteral("schema"), 1);
+    root.insert(QStringLiteral("launcher"), auraResolvedDisplayName());
+    root.insert(QStringLiteral("name"), inst->name());
+    root.insert(QStringLiteral("engine"), isRust ? QStringLiteral("rust") : QStringLiteral("java"));
+    root.insert(QStringLiteral("iconKey"), inst->iconKey().isEmpty() ? (isRust ? QStringLiteral("flame") : QStringLiteral("grass")) : inst->iconKey());
+    root.insert(QStringLiteral("group"), APPLICATION->instances()->getInstanceGroup(inst->id()));
+
+    QString mcVersion = QStringLiteral("26.3");
+    QFile packF(QDir(instRoot).filePath(QStringLiteral("mmc-pack.json")));
+    if (packF.open(QIODevice::ReadOnly)) {
+        const QJsonArray comps = QJsonDocument::fromJson(packF.readAll()).object().value(QStringLiteral("components")).toArray();
+        for (const QJsonValue& cv : comps) {
+            const QJsonObject co = cv.toObject();
+            if (co.value(QStringLiteral("uid")).toString() == QLatin1String("net.minecraft")) {
+                const QString v = co.value(QStringLiteral("version")).toString().trimmed();
+                if (!v.isEmpty()) {
+                    mcVersion = v;
+                }
+            }
+        }
+    }
+    root.insert(QStringLiteral("minecraftVersion"), mcVersion);
+
+    QJsonObject perf;
+    perf.insert(QStringLiteral("potatoMode"), auraPotatoModeEnabled());
+    perf.insert(QStringLiteral("rustGpuBackend"), auraRustGpuBackend());
+    perf.insert(QStringLiteral("overrideMemory"), readIniKeyValue(cfgPath, QStringLiteral("OverrideMemory")));
+    perf.insert(QStringLiteral("minMemAlloc"), readIniKeyValue(cfgPath, QStringLiteral("MinMemAlloc")));
+    perf.insert(QStringLiteral("maxMemAlloc"), readIniKeyValue(cfgPath, QStringLiteral("MaxMemAlloc")));
+    perf.insert(QStringLiteral("overrideJavaArgs"), readIniKeyValue(cfgPath, QStringLiteral("OverrideJavaArgs")));
+    perf.insert(QStringLiteral("jvmArgs"), readIniKeyValue(cfgPath, QStringLiteral("JvmArgs")));
+    root.insert(QStringLiteral("performance"), perf);
+
+    if (isRust) {
+        QJsonArray modsArr;
+        for (const RustInstalledItem& it : loadInstalledRustContent(mcDir)) {
+            QJsonObject mo;
+            mo.insert(QStringLiteral("id"), it.id);
+            mo.insert(QStringLiteral("kind"), it.kind);
+            mo.insert(QStringLiteral("name"), it.name);
+            mo.insert(QStringLiteral("version"), it.version);
+            mo.insert(QStringLiteral("filename"), it.filename);
+            mo.insert(QStringLiteral("enabled"), it.enabled);
+            modsArr.append(mo);
+        }
+        root.insert(QStringLiteral("rustContent"), modsArr);
+        root.insert(QStringLiteral("horizonModsTxt"), readTrimmedUtf8File(QDir(mcDir).filePath(QStringLiteral("horizon-mods.txt"))));
+    } else {
+        QJsonArray javaMods;
+        for (const QFileInfo& fi : QDir(QDir(mcDir).filePath(QStringLiteral("mods"))).entryInfoList({ QStringLiteral("*.jar"), QStringLiteral("*.jar.disabled") }, QDir::Files)) {
+            javaMods.append(fi.fileName());
+        }
+        root.insert(QStringLiteral("javaMods"), javaMods);
+    }
+
+    QJsonArray shadersArr;
+    for (const QFileInfo& fi : QDir(QDir(mcDir).filePath(QStringLiteral("shaderpacks"))).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+        shadersArr.append(fi.fileName());
+    }
+    root.insert(QStringLiteral("shaderPacks"), shadersArr);
+
+    QJsonArray rpArr;
+    for (const QFileInfo& fi : QDir(QDir(mcDir).filePath(QStringLiteral("resourcepacks"))).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot)) {
+        rpArr.append(fi.fileName());
+    }
+    root.insert(QStringLiteral("resourcePacks"), rpArr);
+
+    const QString jsonStr = QString::fromUtf8(QJsonDocument(root).toJson(QJsonDocument::Indented));
+    if (!writeUtf8File(savePath, jsonStr)) {
+        QMessageBox::warning(parent, QObject::tr("Export Failed"), QObject::tr("Could not write .aura profile to:\n%1").arg(savePath));
+        return false;
+    }
+
+    QMessageBox::information(
+        parent, QObject::tr(".aura Profile Exported"),
+        QObject::tr("Saved lightweight profile (%1) to:\n%2\n\nFriends can drag-and-drop this file onto Aura Launcher to recreate the setup!")
+            .arg(formatByteSize(jsonStr.toUtf8().size()), QDir::toNativeSeparators(savePath)));
+    return true;
+}
+
+bool importAuraProfileFromFile(QWidget* parent, const QString& filePath, std::function<void(const QString&)> onSelectNewId)
+{
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        QMessageBox::warning(parent, QObject::tr("Import Failed"), QObject::tr("Could not read:\n%1").arg(filePath));
+        return false;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject() || doc.object().value(QStringLiteral("format")).toString() != QLatin1String("aura-profile")) {
+        QMessageBox::warning(parent, QObject::tr("Invalid .aura Profile"),
+                             QObject::tr("This file is not a valid Aura Launcher .aura profile."));
+        return false;
+    }
+
+    const QJsonObject root = doc.object();
+    const QString rawName = root.value(QStringLiteral("name")).toString(QStringLiteral("Imported Aura Instance")).trimmed();
+    const bool isRust = (root.value(QStringLiteral("engine")).toString().toLower() == QLatin1String("rust"));
+    const QString iconKey = root.value(QStringLiteral("iconKey")).toString(isRust ? QStringLiteral("flame") : QStringLiteral("grass"));
+    const QString group = root.value(QStringLiteral("group")).toString(isRust ? QStringLiteral("Rust Edition") : QStringLiteral("Java Edition"));
+
+    const QString baseDir = auraInstancesBaseDir();
+    QDir().mkpath(baseDir);
+    QString folderName = sanitizeInstanceFolderName(rawName);
+    if (QDir(baseDir).exists(folderName)) {
+        int suffix = 2;
+        while (QDir(baseDir).exists(QStringLiteral("%1 (%2)").arg(folderName).arg(suffix))) {
+            ++suffix;
+        }
+        folderName = QStringLiteral("%1 (%2)").arg(folderName).arg(suffix);
+    }
+
+    const bool created = createStarterInstanceOnDisk(
+        baseDir, folderName, rawName, iconKey,
+        QObject::tr("Imported from %1").arg(QFileInfo(filePath).fileName()), isRust, rawName);
+    if (!created) {
+        QMessageBox::warning(parent, QObject::tr("Import Failed"), QObject::tr("Could not create instance folder in %1").arg(baseDir));
+        return false;
+    }
+
+    const QString instRoot = QDir(baseDir).filePath(folderName);
+    const QString mcDir = QDir(instRoot).filePath(QStringLiteral(".minecraft"));
+    const QString cfgPath = QDir(instRoot).filePath(QStringLiteral("instance.cfg"));
+
+    const QJsonObject perf = root.value(QStringLiteral("performance")).toObject();
+    if (!perf.isEmpty()) {
+        QHash<QString, QString> cfgUpdates;
+        for (const QPair<QString, QString>& pair : QList<QPair<QString, QString>>{
+                 { QStringLiteral("overrideMemory"), QStringLiteral("OverrideMemory") },
+                 { QStringLiteral("minMemAlloc"), QStringLiteral("MinMemAlloc") },
+                 { QStringLiteral("maxMemAlloc"), QStringLiteral("MaxMemAlloc") },
+                 { QStringLiteral("overrideJavaArgs"), QStringLiteral("OverrideJavaArgs") },
+                 { QStringLiteral("jvmArgs"), QStringLiteral("JvmArgs") } }) {
+            const QString val = perf.value(pair.first).toString().trimmed();
+            if (!val.isEmpty()) {
+                cfgUpdates.insert(pair.second, val);
+            }
+        }
+        if (!cfgUpdates.isEmpty()) {
+            updateIniKeyValues(cfgPath, cfgUpdates);
+        }
+        const QString backend = perf.value(QStringLiteral("rustGpuBackend")).toString().trimmed().toLower();
+        if (!backend.isEmpty() && backend != QLatin1String("auto")) {
+            setAuraRustGpuBackend(backend);
+        }
+    }
+
+    if (isRust) {
+        const QString hModsTxt = root.value(QStringLiteral("horizonModsTxt")).toString().trimmed();
+        if (!hModsTxt.isEmpty()) {
+            writeUtf8File(QDir(mcDir).filePath(QStringLiteral("horizon-mods.txt")), hModsTxt + QLatin1Char('\n'));
+        }
+    }
+
+    APPLICATION->instances()->loadList();
+    if (!group.isEmpty()) {
+        APPLICATION->instances()->setInstanceGroup(folderName, group);
+    }
+    if (onSelectNewId) {
+        onSelectNewId(folderName);
+    }
+
+    const int modCnt = isRust ? root.value(QStringLiteral("rustContent")).toArray().size()
+                              : root.value(QStringLiteral("javaMods")).toArray().size();
+    QMessageBox::information(
+        parent, QObject::tr(".aura Profile Imported"),
+        QObject::tr("Created \"%1\" (%2 Edition) with saved performance & config flags!\n\n"
+                    "Recorded content references: %3 mod(s), %4 shader pack(s), %5 resource pack(s).")
+            .arg(rawName, isRust ? QObject::tr("Rust") : QObject::tr("Java"))
+            .arg(modCnt)
+            .arg(root.value(QStringLiteral("shaderPacks")).toArray().size())
+            .arg(root.value(QStringLiteral("resourcePacks")).toArray().size()));
+    return true;
+}
+
+class AuraTelemetryController : public QObject {
+   public:
+    AuraTelemetryController(MainWindow* window, QLabel* pillLabel)
+        : QObject(window), m_window(window), m_pill(pillLabel)
+    {
+        m_pill->hide();
+        m_timer = new QTimer(this);
+        m_timer->setInterval(2000);
+        connect(m_timer, &QTimer::timeout, this, [this]() { tick(); });
+        m_timer->start();
+    }
+
+   private:
+    void tick()
+    {
+        if (!m_pill || !m_window) {
+            return;
+        }
+        qint64 pid = 0;
+        QString engineTag;
+        if (auto* mgr = findHorizonManager(m_window); mgr && mgr->hasAnyRunning()) {
+            pid = mgr->activeProcessPid();
+            engineTag = QStringLiteral("Rust");
+        } else if (APPLICATION && APPLICATION->instances()) {
+            bool anyJavaRunning = false;
+            for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+                if (BaseInstance* bi = APPLICATION->instances()->at(i); bi && !isHorizonInstance(bi) && bi->isRunning()) {
+                    anyJavaRunning = true;
+                    break;
+                }
+            }
+            if (anyJavaRunning) {
+                pid = auraFindActiveJavaGamePid();
+                engineTag = QStringLiteral("Java");
+            }
+        }
+
+        if (engineTag.isEmpty()) {
+            if (m_pill->isVisible()) {
+                m_pill->hide();
+            }
+            m_cpuState = {};
+            return;
+        }
+
+        qint64 ramMb = -1;
+        double cpuPct = -1.0;
+        if (pid > 0 && auraSampleProcessStats(pid, &m_cpuState, &ramMb, &cpuPct)) {
+            QString txt = QObject::tr("%1  RAM: %2 MB").arg(engineTag).arg(ramMb);
+            if (cpuPct >= 0.0) {
+                txt += QObject::tr("  •  CPU: %1%").arg(qRound(cpuPct));
+            }
+            m_pill->setText(txt);
+            m_pill->show();
+            return;
+        }
+
+        qint64 totalMb = 0;
+        qint64 availMb = 0;
+        if (auraSystemMemoryMb(&totalMb, &availMb) && totalMb > 0) {
+            m_pill->setText(QObject::tr("%1 Running  •  Free RAM: %2 MB").arg(engineTag).arg(availMb));
+            m_pill->show();
+        }
+    }
+
+    MainWindow* m_window = nullptr;
+    QLabel* m_pill = nullptr;
+    QTimer* m_timer = nullptr;
+    AuraCpuSampleState m_cpuState;
+};
+
+class AuraCardBadgeOverlay : public QObject {
+   public:
+    AuraCardBadgeOverlay(MainWindow* window, InstanceView* view)
+        : QObject(window), m_window(window), m_view(view)
+    {
+        if (m_view && m_view->viewport()) {
+            m_view->viewport()->installEventFilter(this);
+        }
+    }
+
+   protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() != QEvent::Paint || !m_view || watched != m_view->viewport() || m_inPaint) {
+            return false;
+        }
+
+        m_inPaint = true;
+        QCoreApplication::sendEvent(watched, event);
+        m_inPaint = false;
+
+        QAbstractItemModel* mdl = m_view->model();
+        if (!mdl || !APPLICATION || !APPLICATION->instances()) {
+            return true;
+        }
+
+        QPainter p(m_view->viewport());
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRect vpRect = m_view->viewport()->rect();
+
+        QFont badgeFont = p.font();
+        badgeFont.setPixelSize(9);
+        badgeFont.setBold(true);
+        p.setFont(badgeFont);
+
+        const int rows = mdl->rowCount();
+        for (int r = 0; r < rows; ++r) {
+            const QModelIndex idx = mdl->index(r, 0);
+            if (!idx.isValid()) {
+                continue;
+            }
+            const QRect cardRect = m_view->visualRect(idx);
+            if (!cardRect.isValid() || !cardRect.intersects(vpRect) || cardRect.width() < 56 || cardRect.height() < 56) {
+                continue;
+            }
+            const QString id = idx.data(InstanceList::InstanceIDRole).toString();
+            if (id.isEmpty()) {
+                continue;
+            }
+            BaseInstance* inst = APPLICATION->instances()->getInstanceById(id);
+            if (!inst) {
+                continue;
+            }
+
+            const BadgeMeta meta = cachedMetaFor(inst);
+            const bool isRunning = meta.isRust ? (findHorizonManager(m_window) && findHorizonManager(m_window)->isRunning(id))
+                                               : inst->isRunning();
+
+            const QString engText = meta.isRust ? QStringLiteral("RUST") : QStringLiteral("JAVA");
+            const QRectF engRect(cardRect.left() + 6.0, cardRect.top() + 5.0, 34.0, 14.0);
+            p.setPen(QPen(meta.isRust ? QColor(255, 188, 128, 185) : QColor(145, 255, 206, 175), 0.9));
+            p.setBrush(meta.isRust ? QColor(178, 72, 26, 200) : QColor(20, 118, 74, 195));
+            p.drawRoundedRect(engRect, 5.0, 5.0);
+            p.setPen(QColor(246, 255, 250));
+            p.drawText(engRect, Qt::AlignCenter, engText);
+
+            const QString verText = meta.mcVersion.isEmpty() ? QStringLiteral("MC") : meta.mcVersion.left(7);
+            const qreal verW = qBound<qreal>(34.0, static_cast<qreal>(verText.size()) * 6.0 + 18.0, 62.0);
+            const QRectF verRect(cardRect.right() - verW - 6.0, cardRect.top() + 5.0, verW, 14.0);
+            p.setPen(QPen(QColor(185, 255, 228, 95), 0.85));
+            p.setBrush(QColor(10, 20, 28, 190));
+            p.drawRoundedRect(verRect, 5.0, 5.0);
+
+            const QColor dotCol = isRunning ? QColor(74, 245, 152) : (meta.ready ? QColor(98, 224, 158) : QColor(255, 198, 86));
+            p.setPen(Qt::NoPen);
+            p.setBrush(dotCol);
+            p.drawEllipse(QPointF(verRect.left() + 6.5, verRect.center().y()), 2.8, 2.8);
+
+            p.setPen(QColor(232, 248, 240));
+            p.drawText(verRect.adjusted(11.0, 0.0, -3.0, 0.0), Qt::AlignVCenter | Qt::AlignLeft, verText);
+        }
+
+        return true;
+    }
+
+   private:
+    struct BadgeMeta {
+        bool isRust = false;
+        bool ready = true;
+        QString mcVersion;
+        qint64 cachedAtMs = 0;
+    };
+
+    BadgeMeta cachedMetaFor(BaseInstance* inst)
+    {
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        const QString id = inst->id();
+        auto it = m_cache.constFind(id);
+        if (it != m_cache.cend() && (nowMs - it.value().cachedAtMs) < 15000) {
+            return it.value();
+        }
+
+        BadgeMeta m;
+        m.isRust = isHorizonInstance(inst);
+        m.cachedAtMs = nowMs;
+        m.ready = true;
+        if (m.isRust) {
+            auto* mgr = findHorizonManager(m_window);
+            m.ready = mgr && mgr->hasCompleteElyhorizonBinaries() && mgr->hasPreparedHorizonResources();
+            m.mcVersion = QStringLiteral("26.3");
+        } else {
+            QFile pf(QDir(inst->instanceRoot()).filePath(QStringLiteral("mmc-pack.json")));
+            if (pf.open(QIODevice::ReadOnly)) {
+                const QJsonArray comps = QJsonDocument::fromJson(pf.readAll()).object().value(QStringLiteral("components")).toArray();
+                for (const QJsonValue& cv : comps) {
+                    const QJsonObject co = cv.toObject();
+                    if (co.value(QStringLiteral("uid")).toString() == QLatin1String("net.minecraft")) {
+                        m.mcVersion = co.value(QStringLiteral("version")).toString().trimmed();
+                        break;
+                    }
+                }
+            }
+        }
+        m_cache.insert(id, m);
+        return m;
+    }
+
+    MainWindow* m_window = nullptr;
+    InstanceView* m_view = nullptr;
+    QHash<QString, BadgeMeta> m_cache;
+    bool m_inPaint = false;
+};
+
+struct AuraPaletteAction {
+    QString title;
+    QString subtitle;
+    QString keywords;
+    QIcon icon;
+    std::function<void()> run;
+};
+
+class AuraCommandPaletteDialog : public QDialog {
+   public:
+    AuraCommandPaletteDialog(QWidget* parent, const QList<AuraPaletteAction>& actions)
+        : QDialog(parent), m_allActions(actions)
+    {
+        setAttribute(Qt::WA_DeleteOnClose);
+        setWindowTitle(QObject::tr("Aura Command Palette (Ctrl+K)"));
+        resize(580, 420);
+
+        auto* root = new QVBoxLayout(this);
+        root->setContentsMargins(16, 14, 16, 14);
+        root->setSpacing(8);
+
+        m_searchEdit = new QLineEdit(this);
+        m_searchEdit->setPlaceholderText(QObject::tr("Type to launch an instance, switch account, or run any Aura tool..."));
+        m_searchEdit->setMinimumHeight(34);
+        root->addWidget(m_searchEdit);
+
+        m_list = new QListWidget(this);
+        m_list->setIconSize(QSize(20, 20));
+        root->addWidget(m_list, 1);
+
+        auto* hint = new QLabel(QObject::tr("Enter: Run selected   •   Up/Down: Navigate   •   Esc: Close"), this);
+        hint->setStyleSheet(QStringLiteral("color: rgba(200, 232, 218, 175); font-size: 11px;"));
+        root->addWidget(hint);
+
+        connect(m_searchEdit, &QLineEdit::textChanged, this, [this](const QString& q) { rebuildList(q); });
+        connect(m_searchEdit, &QLineEdit::returnPressed, this, [this]() { executeSelected(); });
+        connect(m_list, &QListWidget::itemActivated, this, [this](QListWidgetItem*) { executeSelected(); });
+        m_searchEdit->installEventFilter(this);
+
+        rebuildList({});
+        m_searchEdit->setFocus();
+    }
+
+   protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (watched == m_searchEdit && event->type() == QEvent::KeyPress) {
+            auto* ke = static_cast<QKeyEvent*>(event);
+            if (ke->key() == Qt::Key_Down && m_list->count() > 0) {
+                const int next = qMin(m_list->count() - 1, m_list->currentRow() + 1);
+                m_list->setCurrentRow(next);
+                return true;
+            }
+            if (ke->key() == Qt::Key_Up && m_list->count() > 0) {
+                const int prev = qMax(0, m_list->currentRow() - 1);
+                m_list->setCurrentRow(prev);
+                return true;
+            }
+        }
+        return QDialog::eventFilter(watched, event);
+    }
+
+   private:
+    void rebuildList(const QString& query)
+    {
+        m_list->clear();
+        m_visibleIndices.clear();
+        const QString q = query.trimmed().toLower();
+        for (int i = 0; i < m_allActions.size(); ++i) {
+            const AuraPaletteAction& a = m_allActions.at(i);
+            const QString hay = (a.title + QLatin1Char(' ') + a.subtitle + QLatin1Char(' ') + a.keywords).toLower();
+            if (!q.isEmpty() && !hay.contains(q)) {
+                continue;
+            }
+            auto* item = new QListWidgetItem(a.icon, a.subtitle.isEmpty() ? a.title : QStringLiteral("%1  —  %2").arg(a.title, a.subtitle), m_list);
+            item->setSizeHint(QSize(0, 32));
+            m_visibleIndices.append(i);
+        }
+        if (m_list->count() > 0) {
+            m_list->setCurrentRow(0);
+        }
+    }
+
+    void executeSelected()
+    {
+        const int row = m_list->currentRow();
+        if (row < 0 || row >= m_visibleIndices.size()) {
+            return;
+        }
+        const int idx = m_visibleIndices.at(row);
+        auto fn = m_allActions.at(idx).run;
+        close();
+        if (fn) {
+            fn();
+        }
+    }
+
+    QList<AuraPaletteAction> m_allActions;
+    QList<int> m_visibleIndices;
+    QLineEdit* m_searchEdit = nullptr;
+    QListWidget* m_list = nullptr;
+};
 
 }  // namespace
 
@@ -12672,6 +14853,51 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     statusBar()->addPermanentWidget(m_statusLeft, 1);
     statusBar()->addPermanentWidget(m_statusCenter, 0);
 
+    // Live Side-by-Side RAM & CPU Telemetry Pill (hidden automatically when idle)
+    auto* telemetryPill = new QLabel(this);
+    telemetryPill->setObjectName(QStringLiteral("auraTelemetryPill"));
+    telemetryPill->setStyleSheet(QStringLiteral(R"(
+        QLabel#auraTelemetryPill {
+            background-color: rgba(24, 146, 94, 92);
+            border: 1px solid rgba(135, 252, 198, 130);
+            border-radius: 9px;
+            padding: 1px 10px;
+            margin: 0px 4px;
+            color: #d8ffec;
+            font-size: 11px;
+            font-weight: 600;
+        }
+    )"));
+    statusBar()->addPermanentWidget(telemetryPill, 0);
+    new AuraTelemetryController(this, telemetryPill);
+
+    // Compact Quick Command Palette (Ctrl+K) pill right beside Feedback
+    auto* paletteStatusBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("settings")), tr("Aura Tools (Ctrl+K)"), this);
+    paletteStatusBtn->setObjectName(QStringLiteral("auraPaletteStatusButton"));
+    paletteStatusBtn->setCursor(Qt::PointingHandCursor);
+    paletteStatusBtn->setFlat(true);
+    paletteStatusBtn->setFixedHeight(22);
+    paletteStatusBtn->setIconSize(QSize(13, 13));
+    paletteStatusBtn->setToolTip(tr("Open Aura Command Palette (Ctrl+K): Optimizer, Wallpaper & Tint, Bridge, Skin Preview, .aura Profiles"));
+    paletteStatusBtn->setStyleSheet(QStringLiteral(R"(
+        QPushButton#auraPaletteStatusButton {
+            background-color: rgba(255, 255, 255, 14);
+            border: 1px solid rgba(165, 255, 218, 66);
+            border-radius: 9px;
+            padding: 1px 9px 1px 8px;
+            margin: 0px 3px;
+            color: #d8faea;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        QPushButton#auraPaletteStatusButton:hover {
+            background-color: rgba(36, 186, 114, 118);
+            border: 1px solid rgba(165, 255, 218, 185);
+            color: #ffffff;
+        }
+    )"));
+    statusBar()->addPermanentWidget(paletteStatusBtn, 0);
+
     // Compact, clearly visible Liquid Glass Feedback button in the bottom-right status bar
     auto* feedbackStatusBtn = new QPushButton(makeFeedbackBubbleIcon(14), tr("Feedback"), this);
     feedbackStatusBtn->setObjectName(QStringLiteral("auraFeedbackStatusButton"));
@@ -12810,7 +15036,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         }
     }
 
-    setStyleSheet(QStringLiteral(R"(
+    const QString auraMainBaseQss = QStringLiteral(R"(
         QMainWindow {
             border-image: url(:/background.png) 0 0 0 0 stretch stretch;
         }
@@ -13040,7 +15266,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             background-color: rgba(185, 255, 225, 36);
             margin: 4px 8px;
         }
-    )"));
+    )");
+    setStyleSheet(auraMainBaseQss);
     view->setStyleSheet(QStringLiteral(R"(
         QAbstractItemView {
             background: transparent;
@@ -13071,6 +15298,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     // Attach cached frosted glass backdrop with synced outer float + inner glass margins
     auto* glassBackdrop = new AuraGlassBackdrop(this);
+    glassBackdrop->setBaseStyleSheetTemplate(auraMainBaseQss);
+    new AuraCardBadgeOverlay(this, view);
     glassBackdrop->registerDock(ui->mainToolBar,
                                 { QMargins(12, 8, 12, 6), QMargins(10, 8, 10, 8), QMargins(0, 16, 0, 14), 16.0, false, true, 34 });
     glassBackdrop->registerDock(ui->instanceToolBar,
@@ -13216,6 +15445,180 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
         }
     });
     QTimer::singleShot(5500, auraUpdater, [auraUpdater]() { auraUpdater->checkForUpdates(true); });
+
+    // Wire Aura Suite launchers + Command Palette (Ctrl+K)
+    auto openOptimizer = [this]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraOptimizerDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraOptimizerDialog(this, m_selectedInstance);
+        dlg->setObjectName(QStringLiteral("auraOptimizerDialog"));
+        dlg->show();
+    };
+    auto openBridge = [this]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraBridgeDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraCrossEditionBridgeDialog(this);
+        dlg->setObjectName(QStringLiteral("auraBridgeDialog"));
+        dlg->show();
+    };
+    auto openSkinPreview = [this]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraSkinPreviewDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraSkinPreviewDialog(this);
+        dlg->setObjectName(QStringLiteral("auraSkinPreviewDialog"));
+        dlg->show();
+    };
+    auto openAppearance = [this]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraAppearanceDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraAppearanceDialog(this);
+        dlg->setObjectName(QStringLiteral("auraAppearanceDialog"));
+        dlg->show();
+    };
+    auto importAuraInteractive = [this]() {
+        const QString file = QFileDialog::getOpenFileName(
+            this, tr("Import Lightweight .aura Instance Profile"), QDir::homePath(), tr("Aura Instance Profile (*.aura)"));
+        if (!file.isEmpty()) {
+            importAuraProfileFromFile(this, file, [this](const QString& newId) {
+                proxymodel->invalidate();
+                proxymodel->sort(0);
+                setSelectedInstanceById(newId);
+            });
+        }
+    };
+
+    auto openCommandPalette = [this, horizonMgr, auraUpdater, openFeedbackDialog, openOptimizer, openBridge, openSkinPreview,
+                               openAppearance, importAuraInteractive]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraCommandPaletteDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        QList<AuraPaletteAction> items;
+
+        if (APPLICATION && APPLICATION->instances()) {
+            for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
+                BaseInstance* inst = APPLICATION->instances()->at(i);
+                if (!inst) {
+                    continue;
+                }
+                const QString id = inst->id();
+                const bool isRust = isHorizonInstance(inst);
+                const bool running = isRust ? horizonMgr->isRunning(id) : inst->isRunning();
+                items.append({ running ? tr("Kill %1").arg(inst->name()) : tr("Launch %1").arg(inst->name()),
+                               isRust ? tr("Minecraft Rust Edition") : tr("Minecraft Java Edition"),
+                               QStringLiteral("play start instance ") + (isRust ? QStringLiteral("rust horizon") : QStringLiteral("java")),
+                               QIcon::fromTheme(isRust ? QStringLiteral("flame") : QStringLiteral("launch")),
+                               [this, horizonMgr, id, isRust, running]() {
+                                   BaseInstance* target = APPLICATION->instances()->getInstanceById(id);
+                                   if (!target) {
+                                       return;
+                                   }
+                                   setSelectedInstanceById(id);
+                                   if (running) {
+                                       if (isRust) horizonMgr->killInstance(target);
+                                       else APPLICATION->kill(target);
+                                   } else {
+                                       activateInstance(target);
+                                   }
+                               } });
+            }
+        }
+
+        items.append({ tr("Potato / iGPU Optimizer & RAM Guard"), tr("Optimize for 4GB RAM & Intel HD Graphics"),
+                       QStringLiteral("potato igpu ram gpu backend dx12 opengl performance"),
+                       QIcon::fromTheme(QStringLiteral("settings")), openOptimizer });
+        items.append({ tr("Wallpaper & Liquid Glass Accent Tint"), tr("Custom wallpaper + Emerald / Violet / Amber / Cyan"),
+                       QStringLiteral("wallpaper theme tint color appearance glass"),
+                       QIcon::fromTheme(QStringLiteral("appearance")), openAppearance });
+        items.append({ tr("Cross-Edition Bridge (Java <-> Rust)"), tr("Zero-space NTFS hardlinks for resource packs & screenshots"),
+                       QStringLiteral("bridge sync resourcepacks screenshots hardlink"),
+                       QIcon::fromTheme(QStringLiteral("refresh")), openBridge });
+        items.append({ tr("Unified Skin & Cape Preview"), tr("Preview Ely.by / MSA / Offline skin & sync to Rust Edition"),
+                       QStringLiteral("skin cape ely.by avatar player"),
+                       QIcon::fromTheme(QStringLiteral("accounts")), openSkinPreview });
+        items.append({ tr("Export Selected Instance as .aura Profile"), tr("Save lightweight shareable setup (<15 KB)"),
+                       QStringLiteral("export share profile aura json"),
+                       QIcon::fromTheme(QStringLiteral("export")),
+                       [this]() { exportAuraProfileInteractive(this, m_selectedInstance); } });
+        items.append({ tr("Import .aura Instance Profile..."), tr("Recreate an instance from a .aura file"),
+                       QStringLiteral("import load profile aura json"),
+                       QIcon::fromTheme(QStringLiteral("new")), importAuraInteractive });
+        items.append({ tr("Rust Edition Mods, Shaders & Resource Packs"), tr("Browse Horizon registry & Modrinth"),
+                       QStringLiteral("rust mods hmod shaders resourcepacks"),
+                       QIcon::fromTheme(QStringLiteral("flame")),
+                       [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 0); } });
+        items.append({ tr("Rust Mod Builder & Compiler"), tr("Toolchain & native .hmod compatibility guard"),
+                       QStringLiteral("rust builder compiler cargo llvm"),
+                       QIcon::fromTheme(QStringLiteral("settings")),
+                       [this, horizonMgr]() { horizonMgr->openContentManager(m_selectedInstance, 4); } });
+        items.append({ tr("Send Feedback to GitHub"), tr("Submit bugs or ideas directly (optional crash log attach)"),
+                       QStringLiteral("feedback bug report issue crash log"),
+                       makeFeedbackBubbleIcon(16), openFeedbackDialog });
+        items.append({ tr("Check for Aura Launcher Updates"), tr("6x parallel zero-data-loss self-updater"),
+                       QStringLiteral("update version upgrade"),
+                       QIcon::fromTheme(QStringLiteral("checkupdate")),
+                       [auraUpdater]() { auraUpdater->checkForUpdates(false); } });
+
+        if (APPLICATION && APPLICATION->accounts()) {
+            for (int i = 0; i < APPLICATION->accounts()->count(); ++i) {
+                MinecraftAccountPtr acc = APPLICATION->accounts()->at(i);
+                if (!acc) {
+                    continue;
+                }
+                const QString dname = acc->displayName();
+                items.append({ tr("Switch Account: %1").arg(dname), tr("Set as active Aura account"),
+                               QStringLiteral("account login switch ely.by"),
+                               acc->getFace().isNull() ? QIcon::fromTheme(QStringLiteral("accounts")) : acc->getFace(),
+                               [this, i]() {
+                                   if (i < APPLICATION->accounts()->count()) {
+                                       APPLICATION->accounts()->setDefaultAccount(APPLICATION->accounts()->at(i));
+                                       defaultAccountChanged();
+                                   }
+                               } });
+            }
+        }
+
+        auto* dlg = new AuraCommandPaletteDialog(this, items);
+        dlg->setObjectName(QStringLiteral("auraCommandPaletteDialog"));
+        dlg->show();
+    };
+
+    connect(paletteStatusBtn, &QPushButton::clicked, this, openCommandPalette);
+    auto* cmdPaletteShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
+    connect(cmdPaletteShortcut, &QShortcut::activated, this, openCommandPalette);
+
+    if (ui->actionHelpButton && ui->actionHelpButton->menu()) {
+        QMenu* helpMenu = ui->actionHelpButton->menu();
+        QMenu* auraToolsMenu = helpMenu->addMenu(QIcon::fromTheme(QStringLiteral("flame")), tr("Aura Tools"));
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")), tr("Command Palette (Ctrl+K)...")),
+                &QAction::triggered, this, openCommandPalette);
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("settings")), tr("Potato / iGPU Optimizer & RAM Guard...")),
+                &QAction::triggered, this, openOptimizer);
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("appearance")), tr("Wallpaper & Glass Accent Tint...")),
+                &QAction::triggered, this, openAppearance);
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("refresh")), tr("Cross-Edition Bridge (Java <-> Rust)...")),
+                &QAction::triggered, this, openBridge);
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("accounts")), tr("Unified Skin & Cape Preview...")),
+                &QAction::triggered, this, openSkinPreview);
+        auraToolsMenu->addSeparator();
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("export")), tr("Export Selected .aura Profile...")),
+                &QAction::triggered, this, [this]() { exportAuraProfileInteractive(this, m_selectedInstance); });
+        connect(auraToolsMenu->addAction(QIcon::fromTheme(QStringLiteral("new")), tr("Import .aura Profile...")),
+                &QAction::triggered, this, importAuraInteractive);
+    }
 
     for (auto* menu : findChildren<QMenu*>()) {
         glassBackdrop->prepareMenu(menu);
@@ -13569,6 +15972,18 @@ void MainWindow::repopulateAccountsMenu()
     connect(ui->actionNoDefaultAccount, &QAction::triggered, this, &MainWindow::changeActiveAccount);
 
     ui->accountsMenu->addSeparator();
+    QAction* actAuraSkinPreview = new QAction(QIcon::fromTheme(QStringLiteral("accounts")), tr("Skin && Cape Preview..."), ui->accountsMenu);
+    connect(actAuraSkinPreview, &QAction::triggered, this, [this]() {
+        if (auto* ex = findChild<QDialog*>(QStringLiteral("auraSkinPreviewDialog"))) {
+            ex->raise();
+            ex->activateWindow();
+            return;
+        }
+        auto* dlg = new AuraSkinPreviewDialog(this);
+        dlg->setObjectName(QStringLiteral("auraSkinPreviewDialog"));
+        dlg->show();
+    });
+    ui->accountsMenu->addAction(actAuraSkinPreview);
     ui->accountsMenu->addAction(ui->actionManageSkins);
     ui->accountsMenu->addAction(ui->actionManageAccounts);
 
@@ -13973,6 +16388,15 @@ void MainWindow::processURLs(QList<QUrl> urls)
 
         if (localFileName.isEmpty() || !localFileInfo.exists()) {
             qDebug() << "Ignoring invalid path" << localFileName;
+            continue;
+        }
+
+        if (localFileName.endsWith(QLatin1String(".aura"), Qt::CaseInsensitive)) {
+            importAuraProfileFromFile(this, localFileName, [this](const QString& newId) {
+                proxymodel->invalidate();
+                proxymodel->sort(0);
+                setSelectedInstanceById(newId);
+            });
             continue;
         }
 
@@ -14485,6 +16909,9 @@ void MainWindow::on_actionLaunchInstance_triggered()
         return;
     }
     if (!m_selectedInstance->isRunning()) {
+        if (!checkSmartRamGuardBeforeLaunch(this, m_selectedInstance)) {
+            return;
+        }
         APPLICATION->launch(m_selectedInstance);
     }
 }
@@ -14498,6 +16925,9 @@ void MainWindow::activateInstance(BaseInstance* instance)
         if (auto* mgr = findHorizonManager(this)) {
             mgr->launchInstance(instance);
         }
+        return;
+    }
+    if (!checkSmartRamGuardBeforeLaunch(this, instance)) {
         return;
     }
     APPLICATION->launch(instance);
