@@ -139,25 +139,6 @@
 #include <functional>
 #include <memory>
 #include <utility>
-#ifdef Q_OS_WIN
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <tlhelp32.h>
-#ifdef ERROR
-#undef ERROR
-#endif
-#ifdef DELETE
-#undef DELETE
-#endif
-#ifdef interface
-#undef interface
-#endif
-#endif
 
 #include <BaseInstance.h>
 #include <BuildConfig.h>
@@ -219,6 +200,53 @@
 #include "Json.h"
 
 #include "MMCTime.h"
+
+#ifdef Q_OS_WIN
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#ifdef OPTIONAL
+#undef OPTIONAL
+#endif
+#ifdef ERROR
+#undef ERROR
+#endif
+#ifdef DELETE
+#undef DELETE
+#endif
+#ifdef interface
+#undef interface
+#endif
+#ifdef IGNORE
+#undef IGNORE
+#endif
+#ifdef IN
+#undef IN
+#endif
+#ifdef OUT
+#undef OUT
+#endif
+#ifdef TRANSPARENT
+#undef TRANSPARENT
+#endif
+#ifdef OPAQUE
+#undef OPAQUE
+#endif
+#ifdef small
+#undef small
+#endif
+#ifdef NEAR
+#undef NEAR
+#endif
+#ifdef FAR
+#undef FAR
+#endif
+#endif
 
 namespace {
 constexpr qreal kLiquidPi = 3.14159265358979323846;
@@ -3366,7 +3394,7 @@ bool updateIniKeyValues(const QString& filePath, const QHash<QString, QString>& 
     QSet<QString> handled;
     for (QString& line : lines) {
         const QString trimmed = line.trimmed();
-        const int eq = trimmed.indexOf(QLatin1Char('='));
+        const qsizetype eq = trimmed.indexOf(QLatin1Char('='));
         if (eq > 0) {
             const QString k = trimmed.left(eq).trimmed();
             for (auto it = updates.cbegin(); it != updates.cend(); ++it) {
@@ -3400,7 +3428,7 @@ void updateMinecraftOptionsTxt(const QString& optionsPath, const QHash<QString, 
     QSet<QString> handled;
     for (QString& line : lines) {
         const QString trimmed = line.trimmed();
-        const int sep = trimmed.indexOf(QLatin1Char(':'));
+        const qsizetype sep = trimmed.indexOf(QLatin1Char(':'));
         if (sep > 0) {
             const QString k = trimmed.left(sep).trimmed();
             if (updates.contains(k)) {
@@ -3531,21 +3559,21 @@ QString collectLatestCrashReport(const QString& preferredInstRoot, QString* outS
         QFile f(bestFile);
         if (f.open(QIODevice::ReadOnly)) {
             const QStringList allLines = QString::fromUtf8(f.readAll()).split(QLatin1Char('\n'));
-            const int startIdx = qMax(0, allLines.size() - maxLines);
+            const qsizetype startIdx = qMax<qsizetype>(0, allLines.size() - static_cast<qsizetype>(maxLines));
             if (outSourceLabel) {
                 *outSourceLabel = QFileInfo(bestFile).fileName();
             }
-            return allLines.mid(startIdx).join(QLatin1Char('\n')).trimmed();
+            return QStringList(allLines.mid(startIdx)).join(QLatin1Char('\n')).trimmed();
         }
     }
 
     if (!auraLastRustOutputLog().trimmed().isEmpty()) {
         const QStringList allLines = auraLastRustOutputLog().split(QLatin1Char('\n'));
-        const int startIdx = qMax(0, allLines.size() - maxLines);
+        const qsizetype startIdx = qMax<qsizetype>(0, allLines.size() - static_cast<qsizetype>(maxLines));
         if (outSourceLabel) {
             *outSourceLabel = QStringLiteral("Last Rust Edition Runtime Log");
         }
-        return allLines.mid(startIdx).join(QLatin1Char('\n')).trimmed();
+        return QStringList(allLines.mid(startIdx)).join(QLatin1Char('\n')).trimmed();
     }
     return {};
 }
@@ -13613,10 +13641,10 @@ class AuraCrossEditionBridgeDialog : public QDialog {
             m_countsLbl->setText(QObject::tr("Need at least one Java Edition and one Rust Edition instance to bridge."));
             return;
         }
-        const int jPacks = QDir(QDir(jGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
-        const int rPacks = QDir(QDir(rGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
-        const int jShots = QDir(QDir(jGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
-        const int rShots = QDir(QDir(rGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
+        const qsizetype jPacks = QDir(QDir(jGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
+        const qsizetype rPacks = QDir(QDir(rGame).filePath(QStringLiteral("resourcepacks"))).entryList({ QStringLiteral("*.zip") }, QDir::Files).size();
+        const qsizetype jShots = QDir(QDir(jGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
+        const qsizetype rShots = QDir(QDir(rGame).filePath(QStringLiteral("screenshots"))).entryList({ QStringLiteral("*.png"), QStringLiteral("*.jpg") }, QDir::Files).size();
         m_countsLbl->setText(
             QObject::tr("Java Edition: %1 resource packs, %2 screenshots   |   Rust Edition: %3 resource packs, %4 screenshots")
                 .arg(jPacks).arg(jShots).arg(rPacks).arg(rShots));
@@ -14283,7 +14311,7 @@ bool importAuraProfileFromFile(QWidget* parent, const QString& filePath, std::fu
         onSelectNewId(folderName);
     }
 
-    const int modCnt = isRust ? root.value(QStringLiteral("rustContent")).toArray().size()
+    const qsizetype modCnt = isRust ? root.value(QStringLiteral("rustContent")).toArray().size()
                               : root.value(QStringLiteral("javaMods")).toArray().size();
     QMessageBox::information(
         parent, QObject::tr(".aura Profile Imported"),
@@ -14568,7 +14596,7 @@ class AuraCommandPaletteDialog : public QDialog {
         m_list->clear();
         m_visibleIndices.clear();
         const QString q = query.trimmed().toLower();
-        for (int i = 0; i < m_allActions.size(); ++i) {
+        for (qsizetype i = 0; i < m_allActions.size(); ++i) {
             const AuraPaletteAction& a = m_allActions.at(i);
             const QString hay = (a.title + QLatin1Char(' ') + a.subtitle + QLatin1Char(' ') + a.keywords).toLower();
             if (!q.isEmpty() && !hay.contains(q)) {
@@ -14586,10 +14614,10 @@ class AuraCommandPaletteDialog : public QDialog {
     void executeSelected()
     {
         const int row = m_list->currentRow();
-        if (row < 0 || row >= m_visibleIndices.size()) {
+        if (row < 0 || static_cast<qsizetype>(row) >= m_visibleIndices.size()) {
             return;
         }
-        const int idx = m_visibleIndices.at(row);
+        const qsizetype idx = m_visibleIndices.at(static_cast<qsizetype>(row));
         auto fn = m_allActions.at(idx).run;
         close();
         if (fn) {
@@ -14598,7 +14626,7 @@ class AuraCommandPaletteDialog : public QDialog {
     }
 
     QList<AuraPaletteAction> m_allActions;
-    QList<int> m_visibleIndices;
+    QList<qsizetype> m_visibleIndices;
     QLineEdit* m_searchEdit = nullptr;
     QListWidget* m_list = nullptr;
 };
