@@ -138,6 +138,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <utility>
 #ifdef Q_OS_WIN
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1573,7 +1574,8 @@ class AuraGlassBackdrop : public QObject {
     explicit AuraGlassBackdrop(QMainWindow* window) : QObject(window), m_window(window)
     {
         if (auto* mwPtr = qobject_cast<MainWindow*>(window)) {
-            auraBackdropRegistry().insert(mwPtr, this);
+            m_regKey = mwPtr;
+            auraBackdropRegistry().insert(m_regKey, this);
         }
         auraActiveAccentKeyStore() = auraSavedAccentKey();
         // Decode & blur once to a tiny 240x135 buffer, then drop the full-res QImage immediately.
@@ -1595,10 +1597,8 @@ class AuraGlassBackdrop : public QObject {
 
     ~AuraGlassBackdrop() override
     {
-        if (auto* mwPtr = qobject_cast<MainWindow*>(m_window)) {
-            if (auraBackdropRegistry().value(mwPtr, nullptr) == this) {
-                auraBackdropRegistry().remove(mwPtr);
-            }
+        if (m_regKey && auraBackdropRegistry().value(m_regKey, nullptr) == this) {
+            auraBackdropRegistry().remove(m_regKey);
         }
         if (m_uiAnimTimer) {
             m_uiAnimTimer->stop();
@@ -1670,17 +1670,20 @@ class AuraGlassBackdrop : public QObject {
                         stop:1 rgba(%4, %5, %6, 224));
                     border: 1px solid rgba(%7, %8, %9, 185);
                 }
-                QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover,
-                QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:hover {
-                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-                        stop:0 rgba(%10, %11, %12, 240),
-                        stop:1 rgba(%1, %2, %3, 240));
-                }
             )")
                        .arg(th.primaryMid.red()).arg(th.primaryMid.green()).arg(th.primaryMid.blue())
                        .arg(th.primaryBot.red()).arg(th.primaryBot.green()).arg(th.primaryBot.blue())
-                       .arg(th.rimBright.red()).arg(th.rimBright.green()).arg(th.rimBright.blue())
-                       .arg(th.primaryTop.red()).arg(th.primaryTop.green()).arg(th.primaryTop.blue());
+                       .arg(th.rimBright.red()).arg(th.rimBright.green()).arg(th.rimBright.blue());
+            qss += QStringLiteral(R"(
+                QMainWindow > QToolBar#mainToolBar QToolButton#addInstanceButton:hover,
+                QMainWindow > QToolBar#instanceToolBar QToolButton#launchButton:hover {
+                    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+                        stop:0 rgba(%1, %2, %3, 240),
+                        stop:1 rgba(%4, %5, %6, 240));
+                }
+            )")
+                       .arg(th.primaryTop.red()).arg(th.primaryTop.green()).arg(th.primaryTop.blue())
+                       .arg(th.primaryMid.red()).arg(th.primaryMid.green()).arg(th.primaryMid.blue());
         }
         m_window->setStyleSheet(qss);
     }
@@ -2951,6 +2954,7 @@ class AuraGlassBackdrop : public QObject {
     }
 
     QMainWindow* m_window = nullptr;
+    const MainWindow* m_regKey = nullptr;
     QImage m_smallBlur;
     QPixmap m_blurredBg;
     QSize m_cachedSize;
@@ -3145,15 +3149,15 @@ void setAuraPotatoModeEnabled(bool on)
 
 bool auraRamGuardEnabled()
 {
-    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardEnabled"), true);
-    return s ? s->get().toBool() : true;
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardDisabled"));
+    return s ? !s->get().toBool() : true;
 }
 
 void setAuraRamGuardEnabled(bool on)
 {
-    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardEnabled"), true);
+    auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraRamGuardDisabled"));
     if (s) {
-        s->set(on);
+        s->set(!on);
     }
 }
 
@@ -3251,7 +3255,7 @@ bool auraSampleProcessStats(qint64 pid, AuraCpuSampleState* cpuState, qint64* ou
     }
     static K32GetProcMemInfoFn s_getMemInfo = []() -> K32GetProcMemInfoFn {
         HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-        return k32 ? reinterpret_cast<K32GetProcMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
+        return k32 ? reinterpret_cast<K32GetProcMemInfoFn>(reinterpret_cast<void*>(GetProcAddress(k32, "K32GetProcessMemoryInfo"))) : nullptr;
     }();
     if (s_getMemInfo) {
         AuraWinProcessMemCounters pmc{};
@@ -13779,7 +13783,7 @@ class AuraSkinPreviewDialog : public QDialog {
         root->addLayout(previewRow, 1);
 
         if (acc && !acc->getFace().isNull()) {
-            const QPixmap facePm = acc->getFace().pixmap(96, 96);
+            const QPixmap facePm = QIcon(acc->getFace()).pixmap(96, 96);
             m_frontLbl->setPixmap(facePm);
             m_backLbl->setPixmap(facePm);
         }
@@ -14244,7 +14248,7 @@ bool importAuraProfileFromFile(QWidget* parent, const QString& filePath, std::fu
     const QJsonObject perf = root.value(QStringLiteral("performance")).toObject();
     if (!perf.isEmpty()) {
         QHash<QString, QString> cfgUpdates;
-        for (const QPair<QString, QString>& pair : QList<QPair<QString, QString>>{
+        for (const std::pair<QString, QString>& pair : QList<std::pair<QString, QString>>{
                  { QStringLiteral("overrideMemory"), QStringLiteral("OverrideMemory") },
                  { QStringLiteral("minMemAlloc"), QStringLiteral("MinMemAlloc") },
                  { QStringLiteral("maxMemAlloc"), QStringLiteral("MaxMemAlloc") },
@@ -15581,7 +15585,7 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
                 const QString dname = acc->displayName();
                 items.append({ tr("Switch Account: %1").arg(dname), tr("Set as active Aura account"),
                                QStringLiteral("account login switch ely.by"),
-                               acc->getFace().isNull() ? QIcon::fromTheme(QStringLiteral("accounts")) : acc->getFace(),
+                               acc->getFace().isNull() ? QIcon::fromTheme(QStringLiteral("accounts")) : QIcon(acc->getFace()),
                                [this, i]() {
                                    if (i < APPLICATION->accounts()->count()) {
                                        APPLICATION->accounts()->setDefaultAccount(APPLICATION->accounts()->at(i));
