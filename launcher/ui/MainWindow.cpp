@@ -3506,8 +3506,11 @@ QString applyPotatoOptimizerToInstance(BaseInstance* inst, bool alsoGlobal, cons
         optUpdates.insert(QStringLiteral("particles"), QStringLiteral("1"));
         optUpdates.insert(QStringLiteral("graphicsMode"), QStringLiteral("0"));
         optUpdates.insert(QStringLiteral("maxFps"), QStringLiteral("60"));
+        optUpdates.insert(QStringLiteral("fullscreen"), QStringLiteral("false"));
+        optUpdates.insert(QStringLiteral("onboardAccessibility"), QStringLiteral("false"));
+        optUpdates.insert(QStringLiteral("narrator"), QStringLiteral("0"));
         updateMinecraftOptionsTxt(QDir(mcDir).filePath(QStringLiteral("options.txt")), optUpdates);
-        appliedNotes << QObject::tr("Applied lightweight options.txt defaults (renderDistance=%1, fast graphics)")
+        appliedNotes << QObject::tr("Applied lightweight options.txt defaults (renderDistance=%1, fast graphics, onboarding overlay skipped)")
                             .arg(lowSpec4Gb ? QStringLiteral("6") : QStringLiteral("8"));
     }
 
@@ -3551,6 +3554,23 @@ QString collectLatestCrashReport(const QString& preferredInstRoot, QString* outS
         for (int i = 0; i < APPLICATION->instances()->count(); ++i) {
             if (BaseInstance* inst = APPLICATION->instances()->at(i)) {
                 scanInstanceRoot(inst->instanceRoot());
+            }
+        }
+    }
+
+    if (bestFile.isEmpty() && !preferredInstRoot.isEmpty()) {
+        const QDir r(preferredInstRoot);
+        for (const QString& rel : { QStringLiteral("horizon-home/logs/latest.log"),
+                                    QStringLiteral(".minecraft/logs/latest.log"),
+                                    QStringLiteral("minecraft/logs/latest.log") }) {
+            const QString cand = r.filePath(rel);
+            const QFileInfo fi(cand);
+            if (fi.exists() && fi.size() > 0) {
+                const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
+                if (bestFile.isEmpty() || mt > bestMtime) {
+                    bestFile = fi.absoluteFilePath();
+                    bestMtime = mt;
+                }
             }
         }
     }
@@ -3630,6 +3650,25 @@ struct AuraCrashDiagnosis {
     QString recommendedBackend;
 };
 
+bool isMissingPreparedResourcesError(const QString& lowLog, qint64 elapsedMs)
+{
+    // Once Horizon has compiled pipelines or started rendering frames, prepared 26.3 resources
+    // ALREADY loaded cleanly — any later crash is a GPU/RAM/runtime crash, NEVER missing assets!
+    if (elapsedMs >= 4500
+        || lowLog.contains(QLatin1String("pipelines ready"))
+        || lowLog.contains(QLatin1String("configuring the surface"))
+        || lowLog.contains(QLatin1String("acquiring the first frame"))
+        || lowLog.contains(QLatin1String("wgpu_core::validation"))) {
+        return false;
+    }
+    return lowLog.contains(QLatin1String("not prepared"))
+           || lowLog.contains(QLatin1String("no version installed"))
+           || lowLog.contains(QLatin1String("missing horizon-resources.json"))
+           || lowLog.contains(QLatin1String("failed to read horizon-resources.json"))
+           || lowLog.contains(QLatin1String("could not find horizon-resources.json"))
+           || lowLog.contains(QLatin1String("output_version mismatch"));
+}
+
 AuraCrashDiagnosis diagnoseMinecraftCrash(int exitCode, const QString& combinedLog, bool isRust)
 {
     const QString low = combinedLog.toLower();
@@ -3639,7 +3678,7 @@ AuraCrashDiagnosis diagnoseMinecraftCrash(int exitCode, const QString& combinedL
         || low.contains(QLatin1String("failed to allocate")) || exitCode == -1073740791 || exitCode == 137) {
         return { QObject::tr("Out of Memory (RAM / VRAM Exhausted)"),
                  QObject::tr("The game ran out of free RAM or graphics memory while building textures/tables. "
-                             "Enabling Aura's Potato / iGPU profile caps memory usage and reduces startup load."),
+                             "Enabling Aura's Potato / iGPU profile caps memory usage, skips the first-launch overlay, and reduces startup load."),
                  QObject::tr("Apply Potato / iGPU Mode && Relaunch"),
                  AuraCrashFixAction::ApplyPotatoAndRelaunch,
                  QStringLiteral("dx12") };
@@ -3649,14 +3688,28 @@ AuraCrashDiagnosis diagnoseMinecraftCrash(int exitCode, const QString& combinedL
         || low.contains(QLatin1String("devicelost")) || low.contains(QLatin1String("surface"))
         || low.contains(QLatin1String("swapchain")) || low.contains(QLatin1String("vulkan"))
         || low.contains(QLatin1String("direct3d")) || low.contains(QLatin1String("adapter"))
+        || low.contains(QLatin1String("gpu culling unavailable"))
+        || low.contains(QLatin1String("detected unexpected shutdown during last game startup"))
         || low.contains(QLatin1String("shader")) || exitCode == -1073741819) {
         const QString curBackend = auraRustGpuBackend();
         const QString nextBackend = (curBackend == QLatin1String("dx12")) ? QStringLiteral("gl") : QStringLiteral("dx12");
-        return { QObject::tr("Graphics Backend / GPU Driver Crash"),
-                 QObject::tr("Your graphics adapter (e.g. integrated Intel HD Graphics) rejected the active rendering backend or pipeline. "
-                             "Switching Rust Edition to %1 with low-power iGPU mode resolves most title-screen crashes.")
+        return { QObject::tr("Graphics Backend / Integrated GPU Crash (Exit Code %1)").arg(exitCode),
+                 QObject::tr("Your graphics driver (e.g. integrated Intel HD Graphics) reset or rejected the active rendering backend after opening the title screen. "
+                             "Switching Rust Edition to %1 with Potato / iGPU low-power mode and skipping the onboarding overlay resolves most title-screen freezes.")
                      .arg(nextBackend.toUpper()),
-                 QObject::tr("Switch Backend to %1 && Relaunch").arg(nextBackend.toUpper()),
+                 QObject::tr("Switch to %1 + iGPU Safe Mode && Relaunch").arg(nextBackend.toUpper()),
+                 AuraCrashFixAction::SwitchGpuBackendAndRelaunch,
+                 nextBackend };
+    }
+
+    if (isRust && (exitCode == 101 || low.contains(QLatin1String("panicked at")))) {
+        const QString curBackend = auraRustGpuBackend();
+        const QString nextBackend = (curBackend == QLatin1String("dx12")) ? QStringLiteral("gl") : QStringLiteral("dx12");
+        return { QObject::tr("Horizon Rust Client Panic (Exit Code %1)").arg(exitCode),
+                 QObject::tr("Horizon hit an internal Rust panic during startup or title-screen initialization. "
+                             "Check the panic line in the log below, or relaunch with Potato / iGPU Safe Mode (%1).")
+                     .arg(nextBackend.toUpper()),
+                 QObject::tr("Try %1 + iGPU Safe Mode && Relaunch").arg(nextBackend.toUpper()),
                  AuraCrashFixAction::SwitchGpuBackendAndRelaunch,
                  nextBackend };
     }
@@ -3671,9 +3724,7 @@ AuraCrashDiagnosis diagnoseMinecraftCrash(int exitCode, const QString& combinedL
                  {} };
     }
 
-    if (isRust
-        && (low.contains(QLatin1String("not prepared")) || low.contains(QLatin1String("horizon-resources.json"))
-            || low.contains(QLatin1String("output_version")) || low.contains(QLatin1String("no version installed")))) {
+    if (isRust && isMissingPreparedResourcesError(low, 0)) {
         return { QObject::tr("Missing or Outdated Prepared 26.3 Assets"),
                  QObject::tr("Horizon could not read its prepared Minecraft 26.3 resource tables. Re-preparing assets will rebuild them cleanly."),
                  QObject::tr("Re-Prepare 26.3 Assets"),
@@ -3704,10 +3755,10 @@ class AuraCrashAnalyzerDialog : public QDialog {
     {
         setAttribute(Qt::WA_DeleteOnClose);
         setWindowTitle(QObject::tr("Aura Crash Analyzer — %1").arg(instName));
-        resize(680, 470);
+        resize(720, 490);
 
         QString crashSource;
-        const QString fileCrash = collectLatestCrashReport(instRoot, &crashSource, 55);
+        const QString fileCrash = collectLatestCrashReport(instRoot, &crashSource, 80);
         QString combined = runtimeOutput.trimmed();
         if (!fileCrash.isEmpty() && !combined.contains(fileCrash.left(60))) {
             if (!combined.isEmpty()) {
@@ -3753,6 +3804,19 @@ class AuraCrashAnalyzerDialog : public QDialog {
                 close();
                 if (cb) {
                     cb(diag.fixAction, diag.recommendedBackend);
+                }
+            });
+        }
+
+        if (isRust && diag.fixAction != AuraCrashFixAction::RePrepareAssets) {
+            const QString altBackend = (diag.recommendedBackend == QLatin1String("gl")) ? QStringLiteral("dx12") : QStringLiteral("gl");
+            auto* altBtn = new QPushButton(QObject::tr("Try %1 Backend").arg(altBackend.toUpper()), this);
+            btnRow->addWidget(altBtn);
+            connect(altBtn, &QPushButton::clicked, this, [this, altBackend]() {
+                auto cb = m_onFixChosen;
+                close();
+                if (cb) {
+                    cb(AuraCrashFixAction::SwitchGpuBackendAndRelaunch, altBackend);
                 }
             });
         }
@@ -4366,7 +4430,7 @@ class ParallelFileDownloader : public QObject {
 
         auto* headNam = new QNetworkAccessManager(this);
         QNetworkRequest headReq(m_url);
-        headReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        headReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         headReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         headReq.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         headReq.setTransferTimeout(20000);
@@ -4508,7 +4572,7 @@ class ParallelFileDownloader : public QObject {
 
         auto* chunkNam = new QNetworkAccessManager(this);
         QNetworkRequest req(finalUrl);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setRawHeader("Range", QByteArray("bytes=") + QByteArray::number(curStartOff) + "-" + QByteArray::number(endOff));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
@@ -4646,7 +4710,7 @@ class ParallelFileDownloader : public QObject {
         m_receivedBytes = 0;
         auto* singleNam = new QNetworkAccessManager(this);
         QNetworkRequest req(finalUrl);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setAttribute(QNetworkRequest::Http2AllowedAttribute, false);
         req.setTransferTimeout(45000);
@@ -4855,6 +4919,7 @@ class RustAutoSetupDialog : public QDialog {
         connect(m_playOfflineBtn, &QPushButton::clicked, this, [this]() {
             m_authRow->hide();
             m_forceOffline = true;
+            m_launchAttempted = false;
             step6LaunchRustEdition();
         });
         connect(m_elySignInBtn, &QPushButton::clicked, this, [this]() { runAccountSignIn(true); });
@@ -4865,6 +4930,7 @@ class RustAutoSetupDialog : public QDialog {
             m_retryBtn->hide();
             m_cancelled = false;
             m_finished = false;
+            m_launchAttempted = false;
             m_cancelBtn->setText(QObject::tr("Cancel"));
             startPipeline();
         });
@@ -4989,6 +5055,7 @@ class RustAutoSetupDialog : public QDialog {
     bool m_finished = false;
     bool m_triedJavaInstall = false;
     bool m_triedBaseVersionInstall = false;
+    bool m_launchAttempted = false;
 
     QString m_launcherExe;
     QString m_clientExe;
@@ -5523,15 +5590,60 @@ class ElyhorizonManager : public QObject {
     // Main entry point when user clicks Launch or double-clicks a Rust Edition card.
     // Automatically uses Offline launch if the selected Aura Launcher account is Offline (or none),
     // and Online launch via Elyhorizon if an Online account (MSA / Ely.by) is selected.
+    bool isSetupActive() const
+    {
+        return !m_activeSetupDlg.isNull();
+    }
+
+    void raiseActiveSetupDialog() const
+    {
+        if (m_activeSetupDlg) {
+            m_activeSetupDlg->raise();
+            m_activeSetupDlg->activateWindow();
+        }
+    }
+
+    void dismissAlreadyRunningNotice()
+    {
+        if (m_alreadyRunningBox) {
+            m_alreadyRunningBox->close();
+            m_alreadyRunningBox.clear();
+        }
+    }
+
+    void showAlreadyRunningNotice(const QString& instName)
+    {
+        // Never stack a modal popup over Automatic Setup or block the Qt event loop!
+        if (m_activeSetupDlg) {
+            raiseActiveSetupDialog();
+            return;
+        }
+        if (m_alreadyRunningBox) {
+            m_alreadyRunningBox->setText(QObject::tr("\"%1\" is already running.").arg(instName));
+            m_alreadyRunningBox->raise();
+            m_alreadyRunningBox->activateWindow();
+            return;
+        }
+        auto* box = new QMessageBox(QMessageBox::Information, QObject::tr("Already Running"),
+                                    QObject::tr("\"%1\" is already running.").arg(instName), QMessageBox::Ok, m_window);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->setModal(false);
+        m_alreadyRunningBox = box;
+        box->show();
+    }
+
     void launchInstance(BaseInstance* inst, bool forceOffline = false)
     {
         if (!inst) {
             return;
         }
+        if (m_activeSetupDlg) {
+            raiseActiveSetupDialog();
+            return;
+        }
         const QString instId = inst->id();
         if (isRunning(instId)) {
-            QMessageBox::information(m_window, QObject::tr("Already Running"),
-                                     QObject::tr("\"%1\" is already running.").arg(inst->name()));
+            showAlreadyRunningNotice(inst->name());
             return;
         }
 
@@ -5690,9 +5802,13 @@ class ElyhorizonManager : public QObject {
                              bool forcePrepare,
                              bool forceOffline)
     {
+        if (!instId.isEmpty() && isRunning(instId)) {
+            showAlreadyRunningNotice(instName);
+            return;
+        }
+        dismissAlreadyRunningNotice();
         if (m_activeSetupDlg) {
-            m_activeSetupDlg->raise();
-            m_activeSetupDlg->activateWindow();
+            raiseActiveSetupDialog();
             return;
         }
         auto* dlg =
@@ -5972,7 +6088,10 @@ class ElyhorizonManager : public QObject {
         if (gpuBackend != QLatin1String("auto")) {
             procEnv.insert(QStringLiteral("WGPU_BACKEND"), gpuBackend);
         }
-        if (auraPotatoModeEnabled()) {
+        qint64 sysTotalMb = 0;
+        auraSystemMemoryMb(&sysTotalMb, nullptr);
+        const bool lowSpecAuto = (sysTotalMb > 0 && sysTotalMb <= 4600);
+        if (auraPotatoModeEnabled() || lowSpecAuto) {
             procEnv.insert(QStringLiteral("WGPU_POWER_PREF"), QStringLiteral("low"));
             procEnv.insert(QStringLiteral("HORIZON_LOW_MEM"), QStringLiteral("1"));
         }
@@ -5986,19 +6105,24 @@ class ElyhorizonManager : public QObject {
 
         connect(gameProc, &QProcess::readyRead, this, [gameProc, outputBuf]() {
             outputBuf->append(gameProc->readAll());
-            if (outputBuf->size() > 8192) {
-                *outputBuf = outputBuf->right(8192);
+            if (outputBuf->size() > 65536) {
+                *outputBuf = outputBuf->right(65536);
             }
         });
 
         QPointer<QProcess> guardedGame(gameProc);
-        QTimer::singleShot(3000, this, [this, instId, guardedGame, feedbackSent, onFeedback]() {
+        // Wait 5s before dismissing Automatic Setup, and NEVER clear m_autoPrepRetried until 30s of healthy runtime!
+        QTimer::singleShot(5000, this, [guardedGame, feedbackSent, onFeedback]() {
             if (guardedGame && guardedGame->state() != QProcess::NotRunning && !*feedbackSent) {
-                m_autoPrepRetried.remove(instId);
                 *feedbackSent = true;
                 if (onFeedback) {
                     onFeedback(true, false, false, {});
                 }
+            }
+        });
+        QTimer::singleShot(30000, this, [this, instId, guardedGame]() {
+            if (guardedGame && guardedGame->state() != QProcess::NotRunning) {
+                m_autoPrepRetried.remove(instId);
             }
         });
 
@@ -6007,6 +6131,7 @@ class ElyhorizonManager : public QObject {
                     if (err == QProcess::FailedToStart) {
                         m_runningProcesses.remove(instId);
                         m_runningModes.remove(instId);
+                        dismissAlreadyRunningNotice();
                         notifyStateChanged();
                         const QString errMsg = gameProc->errorString();
                         gameProc->deleteLater();
@@ -6027,9 +6152,11 @@ class ElyhorizonManager : public QObject {
                 [this, gameProc, instId, displayName, safeName, outputBuf, startClock, feedbackSent, onFeedback, effectivePassName,
                  passHomeFlag, passGameDirFlag, forceRuntimeResync](int exitCode, QProcess::ExitStatus exitStatus) {
                     const bool userKilled = gameProc->property("auraUserKilled").toBool();
+                    const qint64 elapsedMs = startClock->elapsed();
                     outputBuf->append(gameProc->readAll());
                     m_runningProcesses.remove(instId);
                     m_runningModes.remove(instId);
+                    dismissAlreadyRunningNotice();
                     notifyStateChanged();
                     gameProc->deleteLater();
 
@@ -6043,14 +6170,14 @@ class ElyhorizonManager : public QObject {
 
                         // Exit code 78 (run-leases / unregistered cache dir): force clean isolated runtime resync & retry once!
                         if ((exitCode == 78 || low.contains(QLatin1String("run-leases"))) && !forceRuntimeResync
-                            && startClock->elapsed() < 8000) {
+                            && elapsedMs < 8000) {
                             launchOfflineDirectly(instId, displayName, safeName, onFeedback, effectivePassName, passHomeFlag,
                                                   passGameDirFlag, true);
                             return;
                         }
 
                         // Exit code 2 means horizon-client refused an option flag; drop optional flags cleanly & retry immediately!
-                        if (exitCode == 2 && startClock->elapsed() < 5000) {
+                        if (exitCode == 2 && elapsedMs < 5000) {
                             if (effectivePassName) {
                                 m_clientSupportsNameFlag = false;
                                 launchOfflineDirectly(instId, displayName, safeName, onFeedback, false, passHomeFlag,
@@ -6073,12 +6200,8 @@ class ElyhorizonManager : public QObject {
                             auraLastRustOutputLog() = outStr;
                         }
 
-                        // Strict missing-resource check ONLY (never match generic "resources" startup logs, preventing infinite relaunch loops!)
-                        const bool needsPrep =
-                            low.contains(QLatin1String("not prepared"))
-                            || low.contains(QLatin1String("horizon-resources.json"))
-                            || low.contains(QLatin1String("output_version"))
-                            || low.contains(QLatin1String("no version installed"));
+                        // Strict missing-resource check ONLY before rendering started — never re-loop after a title-screen crash!
+                        const bool needsPrep = isMissingPreparedResourcesError(low, elapsedMs) && !hasPreparedHorizonResources();
 
                         if (!*feedbackSent && onFeedback) {
                             *feedbackSent = true;
@@ -6163,7 +6286,9 @@ class ElyhorizonManager : public QObject {
             if (gpuBackend != QLatin1String("auto")) {
                 pEnv.insert(QStringLiteral("WGPU_BACKEND"), gpuBackend);
             }
-            if (auraPotatoModeEnabled()) {
+            qint64 sysTotalMb = 0;
+            auraSystemMemoryMb(&sysTotalMb, nullptr);
+            if (auraPotatoModeEnabled() || (sysTotalMb > 0 && sysTotalMb <= 4600)) {
                 pEnv.insert(QStringLiteral("WGPU_POWER_PREF"), QStringLiteral("low"));
                 pEnv.insert(QStringLiteral("HORIZON_LOW_MEM"), QStringLiteral("1"));
             }
@@ -6177,19 +6302,23 @@ class ElyhorizonManager : public QObject {
 
             connect(gameProc, &QProcess::readyRead, this, [gameProc, outputBuf]() {
                 outputBuf->append(gameProc->readAll());
-                if (outputBuf->size() > 8192) {
-                    *outputBuf = outputBuf->right(8192);
+                if (outputBuf->size() > 65536) {
+                    *outputBuf = outputBuf->right(65536);
                 }
             });
 
-            // If the process stays alive for 3.5 seconds, the Rust client booted cleanly!
             QPointer<QProcess> guardedGame(gameProc);
-            QTimer::singleShot(3500, this, [guardedGame, feedbackSent, onFeedback]() {
+            QTimer::singleShot(5000, this, [guardedGame, feedbackSent, onFeedback]() {
                 if (guardedGame && guardedGame->state() != QProcess::NotRunning && !*feedbackSent) {
                     *feedbackSent = true;
                     if (onFeedback) {
                         onFeedback(true, false, false, {});
                     }
+                }
+            });
+            QTimer::singleShot(30000, this, [this, instId, guardedGame]() {
+                if (guardedGame && guardedGame->state() != QProcess::NotRunning) {
+                    m_autoPrepRetried.remove(instId);
                 }
             });
 
@@ -6198,6 +6327,7 @@ class ElyhorizonManager : public QObject {
                         if (err == QProcess::FailedToStart) {
                             m_runningProcesses.remove(instId);
                             m_runningModes.remove(instId);
+                            dismissAlreadyRunningNotice();
                             notifyStateChanged();
                             const QString errMsg = gameProc->errorString();
                             gameProc->deleteLater();
@@ -6215,12 +6345,14 @@ class ElyhorizonManager : public QObject {
                     });
 
             connect(gameProc, &QProcess::finished, this,
-                    [this, gameProc, instId, displayName, hName, outputBuf, startClock, feedbackSent, onFeedback](
+                    [this, gameProc, instId, displayName, hName, preferredAccount, outputBuf, startClock, feedbackSent, onFeedback](
                         int exitCode, QProcess::ExitStatus exitStatus) {
                         const bool userKilled = gameProc->property("auraUserKilled").toBool();
+                        const qint64 elapsedMs = startClock->elapsed();
                         outputBuf->append(gameProc->readAll());
                         m_runningProcesses.remove(instId);
                         m_runningModes.remove(instId);
+                        dismissAlreadyRunningNotice();
                         notifyStateChanged();
                         gameProc->deleteLater();
 
@@ -6235,14 +6367,13 @@ class ElyhorizonManager : public QObject {
                                 auraLastRustOutputLog() = outStr;
                             }
                             const bool needsPrep =
-                                (low.contains(QLatin1String("not prepared"))
-                                 || low.contains(QLatin1String("no version installed"))
-                                 || low.contains(QLatin1String("horizon-resources.json")))
+                                isMissingPreparedResourcesError(low, elapsedMs) && !hasPreparedHorizonResources()
                                 && !m_autoPrepRetried.contains(instId);
                             const bool needsAuth =
-                                low.contains(QLatin1String("account")) || low.contains(QLatin1String("sign in"))
-                                || low.contains(QLatin1String("sign-in")) || low.contains(QLatin1String("login"))
-                                || low.contains(QLatin1String("owner"));
+                                elapsedMs < 5000
+                                && (low.contains(QLatin1String("account")) || low.contains(QLatin1String("sign in"))
+                                    || low.contains(QLatin1String("sign-in")) || low.contains(QLatin1String("login"))
+                                    || low.contains(QLatin1String("owner")));
 
                             if (!*feedbackSent && onFeedback) {
                                 *feedbackSent = true;
@@ -6283,26 +6414,27 @@ class ElyhorizonManager : public QObject {
                                 return;
                             }
 
-                            if (startClock->elapsed() < 15000) {
-                                QString nick;
-                                resolveAuraAccountForRust(&nick, nullptr);
-                                QMessageBox box(m_window);
-                                box.setIcon(QMessageBox::Warning);
-                                box.setWindowTitle(QObject::tr("Rust Edition Exited"));
-                                box.setText(QObject::tr("\"%1\" exited with code %2.").arg(displayName).arg(exitCode));
-                                if (!outStr.isEmpty()) {
-                                    box.setDetailedText(outStr);
-                                }
-                                QPushButton* offBtn = box.addButton(QObject::tr("Launch Offline"), QMessageBox::AcceptRole);
-                                QPushButton* setupBtn = box.addButton(QObject::tr("Run Auto Setup"), QMessageBox::ActionRole);
-                                box.addButton(QMessageBox::Close);
-                                box.exec();
-                                if (box.clickedButton() == offBtn) {
-                                    launchOfflineDirectly(instId, displayName, nick, nullptr);
-                                } else if (box.clickedButton() == setupBtn) {
-                                    openAutoSetupDialog(instId, displayName, hName, true, true, false);
-                                }
+                            QString crashInstRoot;
+                            if (BaseInstance* bi = APPLICATION->instances()->getInstanceById(instId)) {
+                                crashInstRoot = bi->instanceRoot();
                             }
+                            auto* crashDlg = new AuraCrashAnalyzerDialog(
+                                m_window, displayName, crashInstRoot, exitCode, outStr, true,
+                                [this, instId, displayName, hName, preferredAccount](AuraCrashFixAction act, const QString& recBackend) {
+                                    BaseInstance* bi = APPLICATION->instances()->getInstanceById(instId);
+                                    if (act == AuraCrashFixAction::ApplyPotatoAndRelaunch) {
+                                        applyPotatoOptimizerToInstance(bi, true, recBackend);
+                                        launchPreparedDirectly(instId, displayName, hName, nullptr, preferredAccount);
+                                    } else if (act == AuraCrashFixAction::SwitchGpuBackendAndRelaunch) {
+                                        applyPotatoOptimizerToInstance(bi, false, recBackend);
+                                        launchPreparedDirectly(instId, displayName, hName, nullptr, preferredAccount);
+                                    } else if (act == AuraCrashFixAction::OpenModsManager) {
+                                        openContentManager(bi, 0);
+                                    } else if (act == AuraCrashFixAction::RePrepareAssets) {
+                                        openAutoSetupDialog(instId, displayName, hName, true, true, false);
+                                    }
+                                });
+                            crashDlg->show();
                         } else if (!*feedbackSent && onFeedback) {
                             *feedbackSent = true;
                             onFeedback(true, false, false, {});
@@ -6429,7 +6561,7 @@ class ElyhorizonManager : public QObject {
         m_updateInFlight = true;
 
         QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setRawHeader("Accept", "application/vnd.github+json");
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
@@ -6731,6 +6863,7 @@ class ElyhorizonManager : public QObject {
     QHash<QString, QPointer<QProcess>> m_runningProcesses;
     QHash<QString, QString> m_runningModes;
     QPointer<RustAutoSetupDialog> m_activeSetupDlg;
+    QPointer<QMessageBox> m_alreadyRunningBox;
     QPointer<RustContentManagerDialog> m_activeContentDlg;
     QPointer<ParallelFileDownloader> m_updateDownloader;
     bool m_updateInFlight = false;
@@ -6783,7 +6916,7 @@ void RustAutoSetupDialog::downloadLatestElyhorizon()
              QObject::tr("Querying latest kkerneldev/Elyhorizon release on GitHub..."), true);
 
     QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
     req.setRawHeader("Accept", "application/vnd.github+json");
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
@@ -7092,7 +7225,16 @@ void RustAutoSetupDialog::step3RegisterClientBuild()
             if (fullOut.contains(QLatin1String("prepared already"), Qt::CaseInsensitive) && m_mgr->hasPreparedHorizonResources()) {
                 m_forcePrepare = false;
                 logLine(QObject::tr("Imported build already has prepared Minecraft 26.3 assets — skipping redundant prepare."));
-                step6LaunchRustEdition();
+                if (m_launchAfterSetup) {
+                    step6LaunchRustEdition();
+                } else {
+                    m_finished = true;
+                    m_stageLabel->setText(QObject::tr("Minecraft Rust Edition Is Ready!"));
+                    m_detailLabel->setText(QObject::tr("All Rust Edition assets are prepared. Click Close and launch anytime."));
+                    m_progress->setRange(0, 100);
+                    m_progress->setValue(100);
+                    m_cancelBtn->setText(QObject::tr("Close"));
+                }
                 return;
             }
         } else {
@@ -7154,7 +7296,7 @@ void RustAutoSetupDialog::downloadVanillaMinecraft263(const QString& targetMcDir
              QObject::tr("Fetching official Mojang version manifest..."), true);
 
     QNetworkRequest req(QUrl(QStringLiteral("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")));
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
     QNetworkReply* reply = APPLICATION->network()->get(req);
@@ -7202,7 +7344,7 @@ void RustAutoSetupDialog::download263Manifest(const QString& targetMcDir, const 
              QObject::tr("Fetching Minecraft 26.3 metadata & asset index..."), true);
 
     QNetworkRequest req(versionUrl);
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
     QNetworkReply* reply = APPLICATION->network()->get(req);
@@ -7308,7 +7450,7 @@ void RustAutoSetupDialog::download263Manifest(const QString& targetMcDir, const 
         }
 
         QNetworkRequest idxReq{ QUrl(assetIdxUrl) };
-        idxReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        idxReq.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         idxReq.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
 
         QNetworkReply* idxReply = APPLICATION->network()->get(idxReq);
@@ -7494,7 +7636,7 @@ void RustAutoSetupDialog::pumpDownloadQueue(const QString& targetMcDir, const QS
         }
 
         QNetworkRequest req(item.url);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         // 4 independent QNetworkAccessManagers with HTTP/2 enabled = 4 parallel persistent TLS connections
         // (4x single-flow ISP bandwidth + HPACK compression + ZERO repeated TLS 1.3 handshakes across 5,000+ small files!).
@@ -7808,9 +7950,10 @@ void RustAutoSetupDialog::installHorizonJavaAndRetryPrepare(const QString& mcDir
 
 void RustAutoSetupDialog::step6LaunchRustEdition()
 {
-    if (!m_mgr || m_cancelled) {
+    if (!m_mgr || m_cancelled || m_launchAttempted) {
         return;
     }
+    m_launchAttempted = true;
 
     if (BaseInstance* targetInst = APPLICATION->instances()->getInstanceById(m_instId)) {
         if (!m_mgr->checkRustModsBeforeLaunch(targetInst, m_forceOffline)) {
@@ -9672,7 +9815,7 @@ class RustContentManagerDialog : public QDialog {
         if (remoteIconUrl.isValid() && !m_iconFetchInFlight.contains(cacheKey)) {
             m_iconFetchInFlight.insert(cacheKey);
             QNetworkRequest req(remoteIconUrl);
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
             req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
             req.setTransferTimeout(15000);
@@ -10098,7 +10241,7 @@ class RustContentManagerDialog : public QDialog {
         logVersion(QObject::tr("=== Update All (RUST EDITION) started ==="));
 
         QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/kkerneldev/Elyhorizon/releases?per_page=15")));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setRawHeader("Accept", "application/vnd.github+json");
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(20000);
@@ -10376,7 +10519,7 @@ class RustContentManagerDialog : public QDialog {
 
             // Check GitHub for newer commit SHA so we ONLY recompile cargo-horizon-mod if an update actually exists!
             QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/horizon-rust/horizon/commits/main")));
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setRawHeader("Accept", "application/vnd.github+json");
             req.setTransferTimeout(15000);
             QNetworkReply* rep = nextPoolNam()->get(req);
@@ -10415,7 +10558,7 @@ class RustContentManagerDialog : public QDialog {
 
             m_statusLabel->setText(QObject::tr("Checking portable LLVM-MinGW C/C++ linker on GitHub..."));
             QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest")));
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setRawHeader("Accept", "application/vnd.github+json");
             req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
             req.setTransferTimeout(20000);
@@ -11462,7 +11605,7 @@ class RustContentManagerDialog : public QDialog {
         }
 
         QNetworkRequest req(QUrl(QStringLiteral("https://horizon-rust.github.io/horizon-mods/index.json")));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
         req.setTransferTimeout(25000);
@@ -11529,7 +11672,7 @@ class RustContentManagerDialog : public QDialog {
                                                                                  : QObject::tr("Resource Packs")));
 
         QNetworkRequest req(url);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(20000);
 
@@ -11736,7 +11879,7 @@ class RustContentManagerDialog : public QDialog {
             const QString itemKind = it.kind;
             const QUrl verUrl(QStringLiteral("https://api.modrinth.com/v2/project/%1/version").arg(itemId));
             QNetworkRequest req(verUrl);
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setTransferTimeout(20000);
             QNetworkReply* rep = nextPoolNam()->get(req);
             m_activeReplies.append(rep);
@@ -11873,7 +12016,7 @@ class RustContentManagerDialog : public QDialog {
         for (const RustRegistryEntry& e : modrinthToResolve) {
             const QUrl verUrl(QStringLiteral("https://api.modrinth.com/v2/project/%1/version").arg(e.id));
             QNetworkRequest req(verUrl);
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setTransferTimeout(20000);
             QNetworkReply* rep = nextPoolNam()->get(req);
             m_activeReplies.append(rep);
@@ -12117,7 +12260,7 @@ class RustContentManagerDialog : public QDialog {
             const RustBatchInstallTask task = m_batchQueue.dequeue();
 
             QNetworkRequest req(task.url);
-            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+            req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
             req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
             req.setAttribute(QNetworkRequest::Http2AllowedAttribute, true);
             req.setTransferTimeout(30000);
@@ -12583,7 +12726,7 @@ QList<int> parseSemverNumbers(const QString& rawTag)
     if (s.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
         s.remove(0, 1);
     }
-    const int dash = s.indexOf(QLatin1Char('-'));
+    const qsizetype dash = s.indexOf(QLatin1Char('-'));
     if (dash >= 0) {
         s = s.left(dash);
     }
@@ -12615,8 +12758,8 @@ bool isRemoteAuraReleaseNewer(const QString& localTag, const QString& remoteTag)
     const QList<int> lv = parseSemverNumbers(loc);
     const QList<int> rv = parseSemverNumbers(rem);
     if (!lv.isEmpty() && !rv.isEmpty()) {
-        const int maxLen = qMax(lv.size(), rv.size());
-        for (int i = 0; i < maxLen; ++i) {
+        const qsizetype maxLen = qMax(lv.size(), rv.size());
+        for (qsizetype i = 0; i < maxLen; ++i) {
             const int a = (i < lv.size()) ? lv.at(i) : 0;
             const int b = (i < rv.size()) ? rv.at(i) : 0;
             if (b != a) {
@@ -12660,9 +12803,13 @@ class AuraSelfUpdater : public QObject {
 
     QString installedVersion() const
     {
+        const QString built = QStringLiteral("v1.1.0");
         const QString appDir = QCoreApplication::applicationDirPath();
         const QString saved = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-version.txt")));
-        return saved.isEmpty() ? QStringLiteral("v1.0.0") : saved;
+        if (saved.isEmpty()) {
+            return built;
+        }
+        return isRemoteAuraReleaseNewer(saved, built) ? built : saved;
     }
 
     void checkForUpdates(bool silent)
@@ -12678,7 +12825,7 @@ class AuraSelfUpdater : public QObject {
 
         const QString repo = repoSlug();
         QNetworkRequest req(QUrl(QStringLiteral("https://api.github.com/repos/%1/releases?per_page=10").arg(repo)));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setRawHeader("Accept", "application/vnd.github+json");
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(20000);
@@ -13058,15 +13205,20 @@ class AuraSelfUpdater : public QObject {
 
 QString auraResolvedVersionString()
 {
+    const QString built = QStringLiteral("1.1.0");
     const QString appDir = QCoreApplication::applicationDirPath();
     QString raw = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-version.txt")));
     if (raw.isEmpty() || raw.startsWith(QLatin1String("dev-"), Qt::CaseInsensitive)) {
-        return {};
+        return built;
     }
     if (raw.startsWith(QLatin1Char('v'), Qt::CaseInsensitive)) {
         raw.remove(0, 1);
     }
-    return raw.trimmed();
+    raw = raw.trimmed();
+    if (raw.isEmpty() || isRemoteAuraReleaseNewer(raw, built)) {
+        return built;
+    }
+    return raw;
 }
 
 QString auraResolvedDisplayName()
@@ -13338,7 +13490,7 @@ class AuraFeedbackDialog : public QDialog {
 
         QNetworkRequest req{ QUrl(endpoint) };
         req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json; charset=utf-8"));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(20000);
 
@@ -13878,7 +14030,7 @@ class AuraSkinPreviewDialog : public QDialog {
             return;
         }
         QNetworkRequest req(url);
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(15000);
         QNetworkReply* rep = APPLICATION->network()->get(req);
@@ -13908,7 +14060,7 @@ class AuraSkinPreviewDialog : public QDialog {
     {
         const QString safeUser = QString::fromUtf8(QUrl::toPercentEncoding(m_playerName));
         QNetworkRequest req(QUrl(QStringLiteral("https://skinsystem.ely.by/textures/%1").arg(safeUser)));
-        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.0"));
+        req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("AuraLauncher/1.1.0"));
         req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
         req.setTransferTimeout(15000);
         QNetworkReply* rep = APPLICATION->network()->get(req);
@@ -16935,8 +17087,12 @@ void MainWindow::on_actionLaunchInstance_triggered()
         return;
     }
     if (isHorizonInstance(m_selectedInstance)) {
-        if (auto* mgr = findHorizonManager(this); mgr && !mgr->isRunning(m_selectedInstance->id())) {
-            mgr->launchInstance(m_selectedInstance);
+        if (auto* mgr = findHorizonManager(this)) {
+            if (mgr->isSetupActive()) {
+                mgr->raiseActiveSetupDialog();
+            } else if (!mgr->isRunning(m_selectedInstance->id())) {
+                mgr->launchInstance(m_selectedInstance);
+            }
         }
         return;
     }
@@ -16955,7 +17111,11 @@ void MainWindow::activateInstance(BaseInstance* instance)
     }
     if (isHorizonInstance(instance)) {
         if (auto* mgr = findHorizonManager(this)) {
-            mgr->launchInstance(instance);
+            if (mgr->isSetupActive()) {
+                mgr->raiseActiveSetupDialog();
+            } else {
+                mgr->launchInstance(instance);
+            }
         }
         return;
     }
