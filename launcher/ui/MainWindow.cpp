@@ -761,13 +761,14 @@ void paintGlassMenuPanel(QPainter* painter,
     bounce.setColorAt(1.0, QColor(110, 248, 180, 18));
     painter->fillRect(QRectF(panelRect.left(), panelRect.bottom() - bounceH, panelRect.width(), bounceH), bounce);
 
-    // 4. Cursor caustic light gliding across the menu glass
+    // 4. Cursor caustic light gliding across the menu glass (theme-aware)
+    const AuraAccentTheme th = auraActiveAccent();
     const qreal ha = qBound<qreal>(0.0, hoverAlpha, 1.0);
     if (ha > 0.01) {
         QRadialGradient caustic(cursorPos, kMenuCausticRadius);
-        caustic.setColorAt(0.0, QColor(225, 255, 244, qRound(42 * ha)));
-        caustic.setColorAt(0.42, QColor(115, 248, 190, qRound(18 * ha)));
-        caustic.setColorAt(1.0, QColor(115, 248, 190, 0));
+        caustic.setColorAt(0.0, withAlpha(th.rimBright, qRound(42 * ha)));
+        caustic.setColorAt(0.42, withAlpha(th.glowLight, qRound(18 * ha)));
+        caustic.setColorAt(1.0, withAlpha(th.glowLight, 0));
         painter->fillRect(panelRect, caustic);
     }
 
@@ -785,30 +786,30 @@ void paintGlassMenuPanel(QPainter* painter,
             painter->setClipPath(dropPath, Qt::IntersectClip);
 
             QLinearGradient fillGrad(drawRect.topLeft(), drawRect.bottomRight());
-            fillGrad.setColorAt(0.0, QColor(46, 206, 126, qRound(142 * da)));
-            fillGrad.setColorAt(0.55, QColor(32, 178, 110, qRound(108 * da)));
-            fillGrad.setColorAt(1.0, QColor(24, 148, 96, qRound(94 * da)));
+            fillGrad.setColorAt(0.0, withAlpha(th.primaryMid, qRound(144 * da)));
+            fillGrad.setColorAt(0.55, withAlpha(th.primaryBot, qRound(112 * da)));
+            fillGrad.setColorAt(1.0, withAlpha(th.primaryBot.darker(112), qRound(96 * da)));
             painter->fillRect(drawRect, fillGrad);
 
             const qreal glintR = qMax<qreal>(44.0, drawRect.width() * 0.52);
             QRadialGradient glint(cursorPos, glintR);
-            glint.setColorAt(0.0, QColor(255, 255, 255, qRound(64 * da)));
-            glint.setColorAt(0.5, QColor(175, 255, 224, qRound(22 * da)));
+            glint.setColorAt(0.0, QColor(255, 255, 255, qRound(68 * da)));
+            glint.setColorAt(0.5, withAlpha(th.rimBright, qRound(26 * da)));
             glint.setColorAt(1.0, QColor(255, 255, 255, 0));
             painter->fillRect(drawRect, glint);
 
             const qreal topH = qMin(drawRect.height() * 0.45, 14.0);
             QLinearGradient topSheen(drawRect.topLeft(), QPointF(drawRect.left(), drawRect.top() + topH));
-            topSheen.setColorAt(0.0, QColor(255, 255, 255, qRound(56 * da)));
+            topSheen.setColorAt(0.0, QColor(255, 255, 255, qRound(58 * da)));
             topSheen.setColorAt(1.0, QColor(255, 255, 255, 0));
             painter->fillRect(QRectF(drawRect.left(), drawRect.top(), drawRect.width(), topH), topSheen);
             painter->restore();
 
             painter->save();
             QLinearGradient rimGrad(drawRect.topLeft(), drawRect.bottomRight());
-            rimGrad.setColorAt(0.0, QColor(235, 255, 246, qRound(190 * da)));
-            rimGrad.setColorAt(0.5, QColor(120, 250, 188, qRound(145 * da)));
-            rimGrad.setColorAt(1.0, QColor(195, 255, 228, qRound(155 * da)));
+            rimGrad.setColorAt(0.0, QColor(245, 255, 250, qRound(196 * da)));
+            rimGrad.setColorAt(0.5, withAlpha(th.glowLight, qRound(150 * da)));
+            rimGrad.setColorAt(1.0, withAlpha(th.rimBright, qRound(160 * da)));
             painter->setBrush(Qt::NoBrush);
             painter->setPen(QPen(QBrush(rimGrad), 1.05));
             painter->drawRoundedRect(drawRect.adjusted(0.5, 0.5, -0.5, -0.5), dr, dr);
@@ -912,9 +913,80 @@ void paintLiquidLensOverlay(QPainter* painter,
     painter->setPen(QPen(QBrush(baseRim), 1.05));
     painter->drawRoundedRect(rimRect, r, r);
 
+    const AuraAccentTheme th = auraActiveAccent();
     QRadialGradient rimCatch(cursorPos, glintRadius * 0.92);
     rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(225 * ea)));
-    rimCatch.setColorAt(0.46, QColor(160, 255, 220, qRound(115 * ea)));
+    rimCatch.setColorAt(0.46, withAlpha(th.rimBright, qRound(122 * ea)));
+    rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->setPen(QPen(QBrush(rimCatch), 1.35));
+    painter->drawRoundedRect(rimRect, r, r);
+
+    painter->restore();
+}
+
+void paintLiquidGlassItemOverlay(QPainter* painter,
+                                 const QRectF& rect,
+                                 qreal radius,
+                                 const QPointF& cursorPos,
+                                 qreal alpha,
+                                 bool rustWarmAccent = false)
+{
+    const qreal a = qBound<qreal>(0.0, alpha, 1.0);
+    if (a <= 0.01 || rect.width() < 6.0 || rect.height() < 6.0) {
+        return;
+    }
+
+    const qreal ea = 1.0 - (1.0 - a) * (1.0 - a);
+    const qreal r = qMin(radius, qMin(rect.width(), rect.height()) * 0.5);
+    const AuraAccentTheme th = auraActiveAccent();
+    const QColor glowCol = rustWarmAccent ? QColor(255, 168, 92) : th.glowLight;
+    const QColor rimCol = rustWarmAccent ? QColor(255, 214, 166) : th.rimBright;
+    const QColor midCol = rustWarmAccent ? QColor(214, 102, 42) : th.primaryMid;
+
+    painter->save();
+    painter->setRenderHint(QPainter::Antialiasing, true);
+
+    QPainterPath clip;
+    clip.addRoundedRect(rect, r, r);
+    painter->setClipPath(clip);
+
+    // Subtle translucent glass glaze (preserves 100% text & icon crispness underneath)
+    QLinearGradient fillGrad(rect.topLeft(), rect.bottomLeft());
+    fillGrad.setColorAt(0.0, QColor(255, 255, 255, qRound(34 * ea)));
+    fillGrad.setColorAt(0.5, withAlpha(midCol, qRound(26 * ea)));
+    fillGrad.setColorAt(1.0, withAlpha(glowCol, qRound(30 * ea)));
+    painter->fillRect(rect, fillGrad);
+
+    // Cursor-tracked caustic spotlight
+    const qreal glintR = qBound<qreal>(42.0, qMax(rect.width(), rect.height()) * 0.72, 138.0);
+    QRadialGradient caustic(cursorPos, glintR);
+    caustic.setColorAt(0.0, QColor(255, 255, 255, qRound(58 * ea)));
+    caustic.setColorAt(0.45, withAlpha(rimCol, qRound(24 * ea)));
+    caustic.setColorAt(1.0, withAlpha(glowCol, 0));
+    painter->fillRect(rect, caustic);
+
+    // Soft upper glass meniscus reflection
+    const qreal sheenH = qMin(rect.height() * 0.42, 16.0);
+    QLinearGradient topSheen(rect.topLeft(), QPointF(rect.left(), rect.top() + sheenH));
+    topSheen.setColorAt(0.0, QColor(255, 255, 255, qRound(44 * ea)));
+    topSheen.setColorAt(1.0, QColor(255, 255, 255, 0));
+    painter->fillRect(QRectF(rect.left(), rect.top(), rect.width(), sheenH), topSheen);
+
+    painter->setClipping(false);
+
+    // Specular liquid glass border + cursor rim catch
+    const QRectF rimRect = rect.adjusted(0.6, 0.6, -0.6, -0.6);
+    painter->setBrush(Qt::NoBrush);
+    QLinearGradient baseRim(rimRect.topLeft(), rimRect.bottomRight());
+    baseRim.setColorAt(0.0, QColor(255, 255, 255, qRound(168 * ea)));
+    baseRim.setColorAt(0.5, withAlpha(glowCol, qRound(108 * ea)));
+    baseRim.setColorAt(1.0, withAlpha(rimCol, qRound(140 * ea)));
+    painter->setPen(QPen(QBrush(baseRim), 1.1));
+    painter->drawRoundedRect(rimRect, r, r);
+
+    QRadialGradient rimCatch(cursorPos, glintR * 0.9);
+    rimCatch.setColorAt(0.0, QColor(255, 255, 255, qRound(235 * ea)));
+    rimCatch.setColorAt(0.48, withAlpha(rimCol, qRound(124 * ea)));
     rimCatch.setColorAt(1.0, QColor(255, 255, 255, 0));
     painter->setPen(QPen(QBrush(rimCatch), 1.35));
     painter->drawRoundedRect(rimRect, r, r);
@@ -1513,6 +1585,19 @@ struct WidgetLiquidState {
     qreal hoverAlpha = 0.0;
 };
 
+struct GlideLiquidState {
+    QPointer<QWidget> target;
+    QPointF cursorPos;
+    bool cursorInside = false;
+    qreal hoverAlpha = 0.0;
+    QRectF dropStartRect;
+    QRectF dropTargetRect;
+    qreal dropProgress = 1.0;
+    qreal dropAlpha = 0.0;
+    bool verticalAxis = true;
+    qreal cornerRadius = 8.0;
+};
+
 struct ScopedPostPaintGuard {
     QWidget*& slot;
     QWidget* prev;
@@ -1637,6 +1722,7 @@ class AuraGlassBackdrop : public QObject {
         m_liquidStates.clear();
         m_menuStates.clear();
         m_widgetStates.clear();
+        m_glideStates.clear();
     }
 
     void setBaseStyleSheetTemplate(const QString& qssTemplate)
@@ -1951,12 +2037,20 @@ class AuraGlassBackdrop : public QObject {
             return false;
         }
 
-        // 1b. Fast O(1) hover tracking for child widgets inside registered docks
+        // 1b. Fast O(1) hover tracking for child widgets inside registered docks (including status-bar pills)
         if (QWidget* parentDock = findRegisteredDock(widget)) {
+            auto* statusPillBtn = qobject_cast<QPushButton*>(widget);
+            const bool isStatusPill =
+                statusPillBtn != nullptr
+                && (statusPillBtn->objectName() == QLatin1String("auraPaletteStatusButton")
+                    || statusPillBtn->objectName() == QLatin1String("auraFeedbackStatusButton"));
+
             if (et == QEvent::Leave || et == QEvent::HoverLeave) {
                 scheduleDockLeaveCheck(parentDock);
                 if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
                     handleWidgetHoverLeave(btn);
+                } else if (isStatusPill) {
+                    handleWidgetHoverLeave(statusPillBtn);
                 }
             } else if (et == QEvent::EnabledChange) {
                 if (DockLiquidState* st = m_liquidStates.value(parentDock, nullptr)) {
@@ -1967,12 +2061,16 @@ class AuraGlassBackdrop : public QObject {
                 }
                 if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn) && !btn->isEnabled()) {
                     handleWidgetHoverLeave(btn);
+                } else if (isStatusPill && !statusPillBtn->isEnabled()) {
+                    handleWidgetHoverLeave(statusPillBtn);
                 }
             } else if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
                 QToolButton* btn = findToolButtonInDock(widget, parentDock);
                 handleDockPointerMove(parentDock, btn);
                 if (btn && isAccentToolButton(btn) && btn->isEnabled()) {
                     handleWidgetHoverMove(btn);
+                } else if (isStatusPill && statusPillBtn->isEnabled()) {
+                    handleWidgetHoverMove(statusPillBtn);
                 }
             } else if (et == QEvent::Paint) {
                 if (auto* btn = qobject_cast<QToolButton*>(widget); btn && isAccentToolButton(btn)) {
@@ -1988,6 +2086,19 @@ class AuraGlassBackdrop : public QObject {
                         paintLiquidLensOverlay(&painter, QRectF(btn->rect()), r, st.cursorPos, st.hoverAlpha, true, false);
                         return true;
                     }
+                } else if (isStatusPill) {
+                    auto wit = m_widgetStates.constFind(statusPillBtn);
+                    if (wit != m_widgetStates.cend() && wit.value().hoverAlpha > 0.01) {
+                        const WidgetLiquidState st = wit.value();
+                        {
+                            ScopedPostPaintGuard guard(m_postPaintTarget, statusPillBtn);
+                            QCoreApplication::sendEvent(statusPillBtn, event);
+                        }
+                        QPainter painter(statusPillBtn);
+                        paintLiquidLensOverlay(&painter, QRectF(statusPillBtn->rect()).adjusted(1.0, 0.5, -1.0, -0.5), 9.0,
+                                               st.cursorPos, st.hoverAlpha, false, false);
+                        return true;
+                    }
                 }
             }
             return false;
@@ -1995,6 +2106,21 @@ class AuraGlassBackdrop : public QObject {
 
         // 2. Popup dialogs & secondary windows (Settings, New Instance, Edit Instance, InstanceWindow, etc.)
         if (isGlassSubWindow(widget)) {
+            if (et == QEvent::Show && isLegacyPrismUpdateDialog(widget)) {
+                // Suppress Prism's legacy ExternalUpdater dialog ("No Valid Release Assets: Windows-MSVC-Qt6")
+                // because AuraSelfUpdater handles zero-data-loss 6x parallel updates cleanly.
+                if (APPLICATION && APPLICATION->settings()) {
+                    APPLICATION->settings()->set(QStringLiteral("AutoUpdate"), false);
+                }
+                widget->hide();
+                QTimer::singleShot(0, widget, [w = QPointer<QWidget>(widget)]() {
+                    if (w) {
+                        w->close();
+                        w->deleteLater();
+                    }
+                });
+                return true;
+            }
             switch (et) {
                 case QEvent::Polish:
                 case QEvent::Show:
@@ -2022,8 +2148,9 @@ class AuraGlassBackdrop : public QObject {
         }
 
         // 3. Inside glass dialogs and secondary windows:
-        //    keep scroll areas & tab pages transparent with zero Paint-interception overhead so
-        //    Modrinth, CurseForge, FTB, and Settings render and load at full native Release speed.
+        //    keep scroll areas & tab pages transparent AND add event-driven Liquid Glass hover
+        //    (gliding droplet on Settings sidebar/lists & QTabBar tabs + caustic glass lens on buttons & GroupBox cards).
+        //    Zero Paint interception when idle (0% idle CPU, low-end iGPU friendly).
         QWidget* topWin = widget->window();
         if (!topWin || topWin == m_window || !topWin->property("auraGlassApplied").toBool()) {
             return false;
@@ -2047,6 +2174,110 @@ class AuraGlassBackdrop : public QObject {
                     }
                 }
             }
+
+            if (qobject_cast<QPushButton*>(widget) || qobject_cast<QToolButton*>(widget)
+                || qobject_cast<QTabBar*>(widget) || qobject_cast<QGroupBox*>(widget)) {
+                if (!widget->testAttribute(Qt::WA_Hover)) {
+                    widget->setAttribute(Qt::WA_Hover, true);
+                }
+            } else if (auto* itemView = qobject_cast<QAbstractItemView*>(widget->parentWidget())) {
+                if (itemView->viewport() == widget) {
+                    if (!widget->testAttribute(Qt::WA_Hover)) {
+                        widget->setAttribute(Qt::WA_Hover, true);
+                    }
+                    if (!widget->hasMouseTracking()) {
+                        widget->setMouseTracking(true);
+                    }
+                }
+            }
+            return false;
+        }
+
+        // 3a. Gliding Liquid Glass droplet on Settings sidebar, Language/Accounts/Mods lists & tables
+        if (auto* itemView = qobject_cast<QAbstractItemView*>(widget->parentWidget());
+            itemView && itemView->viewport() == widget
+            && (qobject_cast<QListView*>(itemView) || qobject_cast<QTreeView*>(itemView) || qobject_cast<QTableView*>(itemView))) {
+            if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                handleItemViewViewportHover(itemView, widget);
+            } else if (et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::Hide) {
+                handleGlideHoverLeave(widget);
+            } else if (et == QEvent::Paint) {
+                auto git = m_glideStates.find(widget);
+                if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
+                    const GlideLiquidState st = git.value();
+                    {
+                        ScopedPostPaintGuard guard(m_postPaintTarget, widget);
+                        QCoreApplication::sendEvent(widget, event);
+                    }
+                    const QRectF safe = QRectF(widget->rect()).adjusted(2.0, 2.0, -2.0, -2.0);
+                    const QRectF drawRect =
+                        interpolateLiquidRect(st.dropStartRect, st.dropTargetRect, st.dropProgress, safe, true, 0.55);
+                    QPainter painter(widget);
+                    paintLiquidGlassItemOverlay(&painter, drawRect, st.cornerRadius, st.cursorPos, st.dropAlpha, false);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 3b. Gliding Liquid Glass droplet across QTabBar tabs (Settings sub-tabs, Rust Content Manager tabs)
+        if (auto* tabBar = qobject_cast<QTabBar*>(widget)) {
+            if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                handleTabBarHover(tabBar);
+            } else if (et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::Hide) {
+                handleGlideHoverLeave(tabBar);
+            } else if (et == QEvent::Paint) {
+                auto git = m_glideStates.find(tabBar);
+                if (git != m_glideStates.end() && git.value().dropAlpha > 0.01 && !git.value().dropTargetRect.isEmpty()) {
+                    const GlideLiquidState st = git.value();
+                    {
+                        ScopedPostPaintGuard guard(m_postPaintTarget, tabBar);
+                        QCoreApplication::sendEvent(tabBar, event);
+                    }
+                    const QRectF safe = QRectF(tabBar->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+                    const QRectF drawRect =
+                        interpolateLiquidRect(st.dropStartRect, st.dropTargetRect, st.dropProgress, safe, false, 0.55);
+                    QPainter painter(tabBar);
+                    paintLiquidLensOverlay(&painter, drawRect, 9.5, st.cursorPos, st.dropAlpha, false, false);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // 3c. Cursor-tracked Liquid Glass hover sheen on dialog buttons & QGroupBox cards
+        const bool isDialogBtn = (qobject_cast<QPushButton*>(widget) != nullptr || qobject_cast<QToolButton*>(widget) != nullptr);
+        const bool isGroupCard = (qobject_cast<QGroupBox*>(widget) != nullptr);
+        if (isDialogBtn || isGroupCard) {
+            if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+                handleWidgetHoverMove(widget);
+            } else if (et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::Hide || et == QEvent::EnabledChange) {
+                if (et != QEvent::EnabledChange || !widget->isEnabled()) {
+                    handleWidgetHoverLeave(widget);
+                }
+            } else if (et == QEvent::Paint) {
+                auto wit = m_widgetStates.constFind(widget);
+                if (wit != m_widgetStates.cend() && wit.value().hoverAlpha > 0.01) {
+                    const WidgetLiquidState st = wit.value();
+                    {
+                        ScopedPostPaintGuard guard(m_postPaintTarget, widget);
+                        QCoreApplication::sendEvent(widget, event);
+                    }
+                    QPainter painter(widget);
+                    if (isGroupCard) {
+                        const QRectF cardRect = QRectF(widget->rect()).adjusted(0.5, 19.5, -0.5, -0.5);
+                        if (cardRect.width() > 20.0 && cardRect.height() > 20.0) {
+                            paintLiquidLensOverlay(&painter, cardRect, 13.0, st.cursorPos, st.hoverAlpha * 0.62, false, true);
+                        }
+                    } else {
+                        auto* pb = qobject_cast<QPushButton*>(widget);
+                        const bool isPrimary = pb && pb->isDefault();
+                        paintLiquidLensOverlay(&painter, QRectF(widget->rect()), 10.0, st.cursorPos, st.hoverAlpha, isPrimary, false);
+                    }
+                    return true;
+                }
+            }
+            return false;
         }
 
         return false;
@@ -2080,9 +2311,145 @@ class AuraGlassBackdrop : public QObject {
                 any = true;
             }
         }
+        for (auto it = m_glideStates.begin(); it != m_glideStates.end(); ++it) {
+            it.value().cursorInside = false;
+            if (it.value().hoverAlpha > 0.005 || it.value().dropAlpha > 0.005) {
+                any = true;
+            }
+        }
         if (any) {
             startUiAnimTimer();
         }
+    }
+
+    static bool isLegacyPrismUpdateDialog(QWidget* w)
+    {
+        if (!w) {
+            return false;
+        }
+        if (w->inherits("UpdateDialog")) {
+            return true;
+        }
+        auto* dlg = qobject_cast<QDialog*>(w);
+        if (!dlg || qobject_cast<QMessageBox*>(w) != nullptr) {
+            return false;
+        }
+        if (!dlg->windowTitle().startsWith(QLatin1String("Update Available"), Qt::CaseInsensitive)) {
+            return false;
+        }
+        for (const QPushButton* btn : dlg->findChildren<QPushButton*>()) {
+            if (btn->text().contains(QLatin1String("Skip This Version"), Qt::CaseInsensitive)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void updateGlideTarget(QWidget* target,
+                           const QPointF& localPos,
+                           const QRectF& targetRect,
+                           bool verticalAxis,
+                           qreal cornerRadius)
+    {
+        if (!target || !target->isVisible() || !target->isEnabled()) {
+            return;
+        }
+        if (!target->property("auraGlideHooked").toBool()) {
+            target->setProperty("auraGlideHooked", true);
+            connect(target, &QObject::destroyed, this, [this, target]() { m_glideStates.remove(target); });
+        }
+
+        GlideLiquidState& gs = m_glideStates[target];
+        gs.target = target;
+        gs.verticalAxis = verticalAxis;
+        gs.cornerRadius = cornerRadius;
+
+        const bool moved = !gs.cursorInside || (localPos - gs.cursorPos).manhattanLength() >= 2.0;
+        gs.cursorPos = localPos;
+
+        if (!targetRect.isEmpty()) {
+            gs.cursorInside = true;
+            const bool changedRect = qAbs(gs.dropTargetRect.top() - targetRect.top()) > 1.5
+                                     || qAbs(gs.dropTargetRect.left() - targetRect.left()) > 1.5
+                                     || qAbs(gs.dropTargetRect.width() - targetRect.width()) > 1.5
+                                     || qAbs(gs.dropTargetRect.height() - targetRect.height()) > 1.5;
+            if (changedRect) {
+                const QRectF safe = QRectF(target->rect()).adjusted(1.5, 1.5, -1.5, -1.5);
+                if (gs.dropAlpha < 0.06 || gs.dropTargetRect.isEmpty()) {
+                    gs.dropStartRect = targetRect;
+                    gs.dropTargetRect = targetRect;
+                    gs.dropProgress = 1.0;
+                } else {
+                    const QRectF cur =
+                        interpolateLiquidRect(gs.dropStartRect, gs.dropTargetRect, gs.dropProgress, safe, verticalAxis, 0.55);
+                    gs.dropStartRect = cur.isEmpty() ? targetRect : cur;
+                    gs.dropTargetRect = targetRect;
+                    gs.dropProgress = 0.0;
+                }
+                target->update();
+            } else if (moved) {
+                target->update();
+            }
+            startUiAnimTimer();
+        } else {
+            gs.cursorInside = false;
+            startUiAnimTimer();
+        }
+    }
+
+    void handleItemViewViewportHover(QAbstractItemView* itemView, QWidget* viewport)
+    {
+        if (!itemView || !viewport || !viewport->isVisible() || !itemView->isEnabled()) {
+            return;
+        }
+        const QPoint localPt = viewport->mapFromGlobal(QCursor::pos());
+        if (!viewport->rect().contains(localPt)) {
+            handleGlideHoverLeave(viewport);
+            return;
+        }
+        const QModelIndex idx = itemView->indexAt(localPt);
+        QRectF itemRect;
+        if (idx.isValid()) {
+            QRect vr = itemView->visualRect(idx);
+            if (vr.isValid() && vr.width() > 4 && vr.height() > 4) {
+                // Span full row width on trees/tables/lists for a clean cohesive glass pill
+                if (qobject_cast<QTreeView*>(itemView) || qobject_cast<QTableView*>(itemView)
+                    || qobject_cast<QListView*>(itemView)) {
+                    vr.setLeft(2);
+                    vr.setRight(qMax(vr.right(), viewport->width() - 3));
+                }
+                itemRect = QRectF(vr).adjusted(1.0, 1.0, -1.0, -1.0);
+            }
+        }
+        updateGlideTarget(viewport, QPointF(localPt), itemRect, true, 8.0);
+    }
+
+    void handleTabBarHover(QTabBar* tabBar)
+    {
+        if (!tabBar || !tabBar->isVisible() || !tabBar->isEnabled()) {
+            return;
+        }
+        const QPoint localPt = tabBar->mapFromGlobal(QCursor::pos());
+        if (!tabBar->rect().contains(localPt)) {
+            handleGlideHoverLeave(tabBar);
+            return;
+        }
+        const int tabIdx = tabBar->tabAt(localPt);
+        QRectF tabR;
+        if (tabIdx >= 0 && tabBar->isTabEnabled(tabIdx)) {
+            tabR = QRectF(tabBar->tabRect(tabIdx)).adjusted(1.0, 1.0, -3.0, -3.0);
+        }
+        updateGlideTarget(tabBar, QPointF(localPt), tabR, false, 9.5);
+    }
+
+    void handleGlideHoverLeave(QWidget* target)
+    {
+        auto it = m_glideStates.find(target);
+        if (it == m_glideStates.end()) {
+            return;
+        }
+        it.value().cursorInside = false;
+        startUiAnimTimer();
     }
 
     void handleMenuActionHovered(QMenu* menu, QAction* act)
@@ -2211,7 +2578,7 @@ class AuraGlassBackdrop : public QObject {
 
     void tickUiAnimations()
     {
-        const qreal dt = m_uiAnimClock.isValid() ? qBound<qreal>(0.004, m_uiAnimClock.restart() / 1000.0, 0.050) : 0.016;
+        const qreal dt = m_uiAnimClock.isValid() ? qBound<qreal>(0.004, static_cast<qreal>(m_uiAnimClock.restart()) / 1000.0, 0.050) : 0.016;
         constexpr qreal kFadeInSec = 0.125;
         constexpr qreal kFadeOutSec = 0.175;
         constexpr qreal kMenuGlideSec = 0.165;
@@ -2298,6 +2665,49 @@ class AuraGlassBackdrop : public QObject {
                 } else {
                     st.hoverAlpha = target;
                 }
+                ++it;
+            }
+        }
+
+        // 3. Gliding Liquid Glass droplets on Settings sidebar/lists & QTabBar tabs
+        for (auto it = m_glideStates.begin(); it != m_glideStates.end();) {
+            GlideLiquidState& gs = it.value();
+            if (!gs.target || !gs.target->isVisible()) {
+                it = m_glideStates.erase(it);
+                continue;
+            }
+            bool changed = false;
+
+            const qreal dTarget = (gs.cursorInside && !gs.dropTargetRect.isEmpty()) ? 1.0 : 0.0;
+            const qreal prevD = gs.dropAlpha;
+            gs.dropAlpha = (dTarget > gs.dropAlpha) ? qMin<qreal>(1.0, gs.dropAlpha + dt / kFadeInSec)
+                                                    : qMax<qreal>(0.0, gs.dropAlpha - dt / kFadeOutSec);
+            if (qAbs(gs.dropAlpha - prevD) > 0.0005) {
+                changed = true;
+            }
+            if (qAbs(gs.dropAlpha - dTarget) > 0.001) {
+                anyActive = true;
+            } else {
+                gs.dropAlpha = dTarget;
+            }
+
+            if (gs.dropProgress < 0.999) {
+                gs.dropProgress = qMin<qreal>(1.0, gs.dropProgress + dt / kMenuGlideSec);
+                changed = true;
+                if (gs.dropProgress < 0.999) {
+                    anyActive = true;
+                }
+            }
+
+            if (changed) {
+                gs.target->update();
+            }
+
+            if (!gs.cursorInside && gs.dropAlpha <= 0.001) {
+                gs.dropAlpha = 0.0;
+                gs.target->update();
+                it = m_glideStates.erase(it);
+            } else {
                 ++it;
             }
         }
@@ -2732,6 +3142,15 @@ class AuraGlassBackdrop : public QObject {
         for (auto* menu : w->findChildren<QMenu*>()) {
             prepareMenu(menu);
         }
+        for (auto* itemView : w->findChildren<QAbstractItemView*>()) {
+            if (itemView->viewport()) {
+                itemView->viewport()->setAttribute(Qt::WA_Hover, true);
+                itemView->viewport()->setMouseTracking(true);
+            }
+        }
+        for (auto* tabBar : w->findChildren<QTabBar*>()) {
+            tabBar->setAttribute(Qt::WA_Hover, true);
+        }
     }
 
     void scheduleLayoutFix(QWidget* widget)
@@ -2909,7 +3328,7 @@ class AuraGlassBackdrop : public QObject {
                 totalFixedW += s.naturalW;
             }
         }
-        const int totalSpacing = spacing * qMax(0, slotsList.size() - 1);
+        const int totalSpacing = spacing * qMax(0, static_cast<int>(slotsList.size()) - 1);
 
         if (totalFixedW + totalSpacing <= availW) {
             if (auto* extBtn = toolbar->findChild<QToolButton*>(QStringLiteral("qt_toolbar_ext_button"))) {
@@ -2990,6 +3409,7 @@ class AuraGlassBackdrop : public QObject {
     QHash<QWidget*, DockLiquidState*> m_liquidStates;
     QHash<QMenu*, MenuLiquidState> m_menuStates;
     QHash<QWidget*, WidgetLiquidState> m_widgetStates;
+    QHash<QWidget*, GlideLiquidState> m_glideStates;
     QTimer* m_uiAnimTimer = nullptr;
     QElapsedTimer m_uiAnimClock;
     QWidget* m_postPaintTarget = nullptr;
@@ -12920,7 +13340,7 @@ class AuraSelfUpdater : public QObject {
                 }
                 if (!silent) {
                     QMessageBox::information(
-                        m_window, QObject::tr("Aura Launcher Is Up to Date"),
+                        m_window, QObject::tr("Up to Date"),
                         QObject::tr("You are already running the latest stable Aura Launcher (%1).").arg(localVer));
                 }
                 return;
@@ -13234,6 +13654,16 @@ QString auraResolvedDisplayName()
 // In-Launcher GitHub Feedback (Direct Background Submission — Zero Browser Redirect)
 // ============================================================================
 
+QString auraFeedbackRepoSlug()
+{
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString saved = readTrimmedUtf8File(QDir(appDir).filePath(QStringLiteral("aura-repo.txt")));
+    if (!saved.isEmpty() && saved.contains(QLatin1Char('/'))) {
+        return saved;
+    }
+    return QStringLiteral("shreyashpanda21-a11y/Aura-Launcher");
+}
+
 QString auraFeedbackEndpoint()
 {
     // 1. Check aura-feedback-url.txt beside the executable (auto-stamped by build.yml or created locally)
@@ -13245,7 +13675,7 @@ QString auraFeedbackEndpoint()
     }
 
     // 2. Also check dataRoot for portable/dev builds
-    if (!APPLICATION->dataRoot().isEmpty()) {
+    if (APPLICATION && !APPLICATION->dataRoot().isEmpty()) {
         const QString fromData =
             readTrimmedUtf8File(QDir(APPLICATION->dataRoot()).filePath(QStringLiteral("aura-feedback-url.txt")));
         if (fromData.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
@@ -13254,7 +13684,17 @@ QString auraFeedbackEndpoint()
         }
     }
 
-    // 3. Optional built-in fallback relay URL (paste your Cloudflare Worker URL here if not using build.yml variable)
+    // 3. Check persistent launcher setting (saved via the in-dialog Relay URL button)
+    if (APPLICATION && APPLICATION->settings()) {
+        auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraFeedbackEndpoint"));
+        const QString fromSettings = s ? s->get().toString().trimmed() : QString();
+        if (fromSettings.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+            || fromSettings.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)) {
+            return fromSettings;
+        }
+    }
+
+    // 4. Optional built-in fallback relay URL (paste your Cloudflare Worker URL here if not using build.yml variable)
     static const QString kDefaultAuraFeedbackEndpoint = QStringLiteral("");
     return kDefaultAuraFeedbackEndpoint.trimmed();
 }
@@ -13294,7 +13734,7 @@ class AuraFeedbackDialog : public QDialog {
     {
         setAttribute(Qt::WA_DeleteOnClose);
         setWindowTitle(QObject::tr("Send Feedback — %1").arg(auraResolvedDisplayName()));
-        resize(530, 445);
+        resize(560, 500);
 
         auto* root = new QVBoxLayout(this);
         root->setContentsMargins(18, 16, 18, 16);
@@ -13307,12 +13747,10 @@ class AuraFeedbackDialog : public QDialog {
         titleLbl->setFont(tf);
         root->addWidget(titleLbl);
 
-        auto* subtitleLbl = new QLabel(
-            QObject::tr("Share bugs, ideas, or performance notes directly from Aura Launcher. Your feedback is posted to GitHub automatically in the background without opening a browser."),
-            this);
-        subtitleLbl->setWordWrap(true);
-        subtitleLbl->setStyleSheet(QStringLiteral("color: rgba(215, 240, 228, 195);"));
-        root->addWidget(subtitleLbl);
+        m_subtitleLbl = new QLabel(this);
+        m_subtitleLbl->setWordWrap(true);
+        m_subtitleLbl->setStyleSheet(QStringLiteral("color: rgba(215, 240, 228, 195);"));
+        root->addWidget(m_subtitleLbl);
 
         auto* catRow = new QHBoxLayout();
         catRow->setSpacing(8);
@@ -13380,8 +13818,29 @@ class AuraFeedbackDialog : public QDialog {
         m_progress->hide();
         root->addWidget(m_progress);
 
+        // Collapsible inline Relay URL configuration row (saves Cloudflare Worker URL for silent background posting)
+        m_relayRow = new QWidget(this);
+        auto* relayLayout = new QHBoxLayout(m_relayRow);
+        relayLayout->setContentsMargins(0, 2, 0, 2);
+        relayLayout->setSpacing(6);
+        m_relayEdit = new QLineEdit(m_relayRow);
+        m_relayEdit->setPlaceholderText(QObject::tr("https://your-worker.workers.dev (optional direct background relay)"));
+        m_relayEdit->setText(auraFeedbackEndpoint());
+        auto* saveRelayBtn = new QPushButton(QObject::tr("Save Relay"), m_relayRow);
+        relayLayout->addWidget(m_relayEdit, 1);
+        relayLayout->addWidget(saveRelayBtn);
+        m_relayRow->hide();
+        root->addWidget(m_relayRow);
+
         auto* btnRow = new QHBoxLayout();
         btnRow->setSpacing(8);
+        m_relayToggleBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("settings")), QObject::tr("Relay URL"), this);
+        m_relayToggleBtn->setToolTip(QObject::tr("Configure a Cloudflare Worker URL for silent zero-browser GitHub submission"));
+        m_githubFallbackBtn = new QPushButton(QObject::tr("Open in GitHub"), this);
+        m_githubFallbackBtn->setToolTip(QObject::tr("Open pre-filled GitHub Issue form in your browser"));
+        m_githubFallbackBtn->hide();
+        btnRow->addWidget(m_relayToggleBtn);
+        btnRow->addWidget(m_githubFallbackBtn);
         btnRow->addStretch(1);
         m_closeBtn = new QPushButton(QObject::tr("Close"), this);
         m_sendBtn = new QPushButton(makeFeedbackBubbleIcon(15), QObject::tr("Send Feedback"), this);
@@ -13390,6 +13849,41 @@ class AuraFeedbackDialog : public QDialog {
         btnRow->addWidget(m_sendBtn);
         root->addLayout(btnRow);
 
+        refreshSubtitleAndMode();
+
+        connect(m_relayToggleBtn, &QPushButton::clicked, this, [this]() {
+            m_relayRow->setVisible(!m_relayRow->isVisible());
+            if (m_relayRow->isVisible()) {
+                m_relayEdit->setFocus();
+            }
+        });
+        connect(saveRelayBtn, &QPushButton::clicked, this, [this]() {
+            const QString url = m_relayEdit->text().trimmed();
+            if (!url.isEmpty() && !url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+                && !url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)) {
+                setStatus(QObject::tr("Relay URL must start with https:// or be left blank to use GitHub Issues."), true);
+                return;
+            }
+            if (APPLICATION && APPLICATION->settings()) {
+                auto s = APPLICATION->settings()->getOrRegisterSetting(QStringLiteral("AuraFeedbackEndpoint"));
+                if (s) {
+                    s->set(url);
+                }
+            }
+            const QString appFile = QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("aura-feedback-url.txt"));
+            if (url.isEmpty()) {
+                QFile::remove(appFile);
+            } else {
+                writeUtf8File(appFile, url + QLatin1Char('\n'));
+            }
+            m_relayRow->hide();
+            refreshSubtitleAndMode();
+            setStatus(url.isEmpty()
+                          ? QObject::tr("Cleared custom relay URL. Feedback will open pre-filled in GitHub Issues.")
+                          : QObject::tr("Saved Cloudflare Worker relay URL! Feedback will now post directly in the background."),
+                      false, true);
+        });
+        connect(m_githubFallbackBtn, &QPushButton::clicked, this, [this]() { openPreFilledGitHubIssue(); });
         connect(m_closeBtn, &QPushButton::clicked, this, &QDialog::close);
         connect(m_sendBtn, &QPushButton::clicked, this, [this]() { submitFeedback(); });
     }
@@ -13446,17 +13940,16 @@ class AuraFeedbackDialog : public QDialog {
             m_titleEdit->setFocus();
             return;
         }
-        if (body.size() < 10) {
-            setStatus(QObject::tr("Please add a bit more detail (at least 10 characters)."), true);
+        if (body.size() < 3) {
+            setStatus(QObject::tr("Please add a short description (at least 3 characters)."), true);
             m_bodyEdit->setFocus();
             return;
         }
 
         const QString endpoint = auraFeedbackEndpoint();
         if (endpoint.isEmpty()) {
-            setStatus(
-                QObject::tr("Feedback relay endpoint is not configured yet. Add your Cloudflare Worker URL to aura-feedback-url.txt (or the AURA_FEEDBACK_ENDPOINT repository variable in GitHub)."),
-                true);
+            // No Cloudflare Worker relay configured yet -> submit seamlessly via pre-filled GitHub Issue!
+            openPreFilledGitHubIssue();
             return;
         }
 
@@ -13531,11 +14024,85 @@ class AuraFeedbackDialog : public QDialog {
             if (detail.isEmpty()) {
                 detail = !errStr.isEmpty() ? errStr : QObject::tr("HTTP %1").arg(httpStatus);
             }
-            setStatus(QObject::tr("Could not send feedback right now (%1). Please check your connection and try again.").arg(detail),
+            m_githubFallbackBtn->show();
+            setStatus(QObject::tr("Background relay failed (%1). You can retry or click 'Open in GitHub' to submit directly.").arg(detail),
                       true);
         });
     }
 
+    void refreshSubtitleAndMode()
+    {
+        const bool hasRelay = !auraFeedbackEndpoint().isEmpty();
+        if (hasRelay) {
+            m_subtitleLbl->setText(
+                QObject::tr("Share bugs, ideas, or performance notes directly from Aura Launcher. Your feedback is posted to GitHub automatically in the background without opening a browser."));
+        } else {
+            m_subtitleLbl->setText(
+                QObject::tr("Share bugs, ideas, or performance notes with Aura Launcher on GitHub. Click Send Feedback to open a pre-filled GitHub Issue, or set a Cloudflare Worker Relay URL for instant background submission."));
+        }
+    }
+
+    void openPreFilledGitHubIssue()
+    {
+        const QString title = m_titleEdit->text().trimmed();
+        const QString body = m_bodyEdit->toPlainText().trimmed();
+        if (title.size() < 3 || body.size() < 3) {
+            setStatus(QObject::tr("Please fill in both Summary and Feedback / Details first."), true);
+            return;
+        }
+
+        const QString category = m_categoryCombo->currentText();
+        const QString label = m_categoryCombo->currentData().toString();
+        const QString author = m_authorEdit->text().trimmed();
+
+        QString md;
+        md += QStringLiteral("### %1\n%2\n\n").arg(category, body);
+        md += QStringLiteral("**Submitted by:** %1\n").arg(author.isEmpty() ? QStringLiteral("Anonymous") : author);
+        md += QStringLiteral("**Launcher:** %1\n").arg(auraResolvedDisplayName());
+        if (m_includeSysInfoCheck && m_includeSysInfoCheck->isChecked()) {
+            md += QStringLiteral("**System:** %1 (%2) | Qt %3\n")
+                      .arg(QSysInfo::prettyProductName(), QSysInfo::currentCpuArchitecture(),
+                           QString::fromLatin1(qVersion()));
+        }
+
+        bool copiedCrash = false;
+        if (m_attachCrashCheck && m_attachCrashCheck->isChecked() && !m_cachedCrashSnippet.isEmpty()) {
+            const QString crashBlock =
+                QStringLiteral("\n<details>\n<summary>Attached Crash Log (%1)</summary>\n\n```text\n%2\n```\n</details>\n")
+                    .arg(m_cachedCrashName.isEmpty() ? QStringLiteral("latest") : m_cachedCrashName,
+                         m_cachedCrashSnippet.left(2600));
+            if (md.size() + crashBlock.size() <= 3500) {
+                md += crashBlock;
+            } else if (QApplication::clipboard()) {
+                QApplication::clipboard()->setText(md + crashBlock);
+                md += QStringLiteral("\n*(Full crash log copied to clipboard — press Ctrl+V here to attach.)*\n");
+                copiedCrash = true;
+            }
+        }
+
+        QUrl issueUrl(QStringLiteral("https://github.com/%1/issues/new").arg(auraFeedbackRepoSlug()));
+        QUrlQuery q;
+        q.addQueryItem(QStringLiteral("title"), QStringLiteral("[%1] %2").arg(category, title));
+        q.addQueryItem(QStringLiteral("body"), md);
+        if (!label.isEmpty()) {
+            q.addQueryItem(QStringLiteral("labels"), label);
+        }
+        issueUrl.setQuery(q);
+        DesktopServices::openUrl(issueUrl);
+
+        setStatus(copiedCrash
+                      ? QObject::tr("Opened pre-filled GitHub Issue! Your full crash log is also copied to clipboard (Ctrl+V to paste).")
+                      : QObject::tr("Opened pre-filled GitHub Issue in your browser! Click 'Create' on GitHub to submit."),
+                  false, true);
+        m_titleEdit->clear();
+        m_bodyEdit->clear();
+    }
+
+    QLabel* m_subtitleLbl = nullptr;
+    QWidget* m_relayRow = nullptr;
+    QLineEdit* m_relayEdit = nullptr;
+    QPushButton* m_relayToggleBtn = nullptr;
+    QPushButton* m_githubFallbackBtn = nullptr;
     QComboBox* m_categoryCombo = nullptr;
     QLineEdit* m_titleEdit = nullptr;
     QPlainTextEdit* m_bodyEdit = nullptr;
@@ -14552,7 +15119,13 @@ class AuraCardBadgeOverlay : public QObject {
     AuraCardBadgeOverlay(MainWindow* window, InstanceView* view)
         : QObject(window), m_window(window), m_view(view)
     {
+        m_animTimer = new QTimer(this);
+        m_animTimer->setInterval(16);
+        connect(m_animTimer, &QTimer::timeout, this, &AuraCardBadgeOverlay::tickHoverAnim);
+
         if (m_view && m_view->viewport()) {
+            m_view->viewport()->setAttribute(Qt::WA_Hover, true);
+            m_view->viewport()->setMouseTracking(true);
             m_view->viewport()->installEventFilter(this);
         }
     }
@@ -14560,7 +15133,22 @@ class AuraCardBadgeOverlay : public QObject {
    protected:
     bool eventFilter(QObject* watched, QEvent* event) override
     {
-        if (event->type() != QEvent::Paint || !m_view || watched != m_view->viewport() || m_inPaint) {
+        if (!m_view || watched != m_view->viewport()) {
+            return false;
+        }
+        const QEvent::Type et = event->type();
+
+        if (et == QEvent::Enter || et == QEvent::HoverEnter || et == QEvent::HoverMove || et == QEvent::MouseMove) {
+            handlePointerMove();
+            return false;
+        }
+        if (et == QEvent::Leave || et == QEvent::HoverLeave || et == QEvent::Hide) {
+            m_hoverActive = false;
+            startAnim();
+            return false;
+        }
+
+        if (et != QEvent::Paint || m_inPaint) {
             return false;
         }
 
@@ -14577,6 +15165,18 @@ class AuraCardBadgeOverlay : public QObject {
         p.setRenderHint(QPainter::Antialiasing, true);
         const QRect vpRect = m_view->viewport()->rect();
 
+        // 1. Gliding Liquid Glass hover lens across instance cards
+        if (m_hoverAlpha > 0.01 && !m_dropTargetRect.isEmpty()) {
+            const QRectF safe = QRectF(vpRect).adjusted(1.0, 1.0, -1.0, -1.0);
+            const QRectF drawRect =
+                interpolateLiquidRect(m_dropStartRect, m_dropTargetRect, m_dropProgress, safe, false, 0.45);
+            if (drawRect.intersects(QRectF(vpRect))) {
+                paintLiquidGlassItemOverlay(&p, drawRect.adjusted(1.0, 1.0, -1.0, -1.0), 14.0, m_cursorPos,
+                                            m_hoverAlpha, m_hoveredIsRust);
+            }
+        }
+
+        // 2. Crisp JAVA / RUST & Minecraft version badges drawn cleanly on top
         QFont badgeFont = p.font();
         badgeFont.setPixelSize(9);
         badgeFont.setBold(true);
@@ -14607,8 +15207,8 @@ class AuraCardBadgeOverlay : public QObject {
 
             const QString engText = meta.isRust ? QStringLiteral("RUST") : QStringLiteral("JAVA");
             const QRectF engRect(cardRect.left() + 6.0, cardRect.top() + 5.0, 34.0, 14.0);
-            p.setPen(QPen(meta.isRust ? QColor(255, 188, 128, 185) : QColor(145, 255, 206, 175), 0.9));
-            p.setBrush(meta.isRust ? QColor(178, 72, 26, 200) : QColor(20, 118, 74, 195));
+            p.setPen(QPen(meta.isRust ? QColor(255, 188, 128, 195) : QColor(145, 255, 206, 185), 0.9));
+            p.setBrush(meta.isRust ? QColor(178, 72, 26, 205) : QColor(20, 118, 74, 200));
             p.drawRoundedRect(engRect, 5.0, 5.0);
             p.setPen(QColor(246, 255, 250));
             p.drawText(engRect, Qt::AlignCenter, engText);
@@ -14616,8 +15216,8 @@ class AuraCardBadgeOverlay : public QObject {
             const QString verText = meta.mcVersion.isEmpty() ? QStringLiteral("MC") : meta.mcVersion.left(7);
             const qreal verW = qBound<qreal>(34.0, static_cast<qreal>(verText.size()) * 6.0 + 18.0, 62.0);
             const QRectF verRect(cardRect.right() - verW - 6.0, cardRect.top() + 5.0, verW, 14.0);
-            p.setPen(QPen(QColor(185, 255, 228, 95), 0.85));
-            p.setBrush(QColor(10, 20, 28, 190));
+            p.setPen(QPen(QColor(185, 255, 228, 105), 0.85));
+            p.setBrush(QColor(10, 20, 28, 195));
             p.drawRoundedRect(verRect, 5.0, 5.0);
 
             const QColor dotCol = isRunning ? QColor(74, 245, 152) : (meta.ready ? QColor(98, 224, 158) : QColor(255, 198, 86));
@@ -14639,6 +15239,126 @@ class AuraCardBadgeOverlay : public QObject {
         QString mcVersion;
         qint64 cachedAtMs = 0;
     };
+
+    void startAnim()
+    {
+        if (m_animTimer && !m_animTimer->isActive()) {
+            m_animClock.restart();
+            m_animTimer->start();
+        }
+    }
+
+    void handlePointerMove()
+    {
+        if (!m_view || !m_view->viewport()) {
+            return;
+        }
+        if (QApplication::activePopupWidget() != nullptr) {
+            m_hoverActive = false;
+            startAnim();
+            return;
+        }
+        QWidget* vp = m_view->viewport();
+        const QPoint localPt = vp->mapFromGlobal(QCursor::pos());
+        if (!vp->rect().contains(localPt)) {
+            m_hoverActive = false;
+            startAnim();
+            return;
+        }
+
+        const QPointF localPos(localPt);
+        const bool moved = !m_hoverActive || (localPos - m_cursorPos).manhattanLength() >= 2.0;
+        m_cursorPos = localPos;
+
+        const QModelIndex idx = m_view->indexAt(localPt);
+        if (idx.isValid()) {
+            const QRect vr = m_view->visualRect(idx);
+            if (vr.isValid() && vr.width() >= 56 && vr.height() >= 56) {
+                const QRectF targetRect(vr);
+                const QString id = idx.data(InstanceList::InstanceIDRole).toString();
+                if (BaseInstance* inst = APPLICATION->instances()->getInstanceById(id)) {
+                    m_hoveredIsRust = isHorizonInstance(inst);
+                } else {
+                    m_hoveredIsRust = false;
+                }
+
+                const bool switchedCard = (id != m_hoveredId)
+                                          || qAbs(m_dropTargetRect.left() - targetRect.left()) > 2.0
+                                          || qAbs(m_dropTargetRect.top() - targetRect.top()) > 2.0;
+                if (switchedCard) {
+                    const QRectF safe = QRectF(vp->rect()).adjusted(1.0, 1.0, -1.0, -1.0);
+                    if (m_hoverAlpha < 0.06 || m_dropTargetRect.isEmpty()) {
+                        m_dropStartRect = targetRect;
+                        m_dropTargetRect = targetRect;
+                        m_dropProgress = 1.0;
+                    } else {
+                        const QRectF cur =
+                            interpolateLiquidRect(m_dropStartRect, m_dropTargetRect, m_dropProgress, safe, false, 0.45);
+                        m_dropStartRect = cur.isEmpty() ? targetRect : cur;
+                        m_dropTargetRect = targetRect;
+                        m_dropProgress = 0.0;
+                    }
+                    m_hoveredId = id;
+                    vp->update();
+                } else if (moved) {
+                    vp->update(vr.adjusted(-8, -8, 8, 8));
+                }
+                m_hoverActive = true;
+                startAnim();
+                return;
+            }
+        }
+
+        if (m_hoverActive) {
+            m_hoverActive = false;
+            startAnim();
+        }
+    }
+
+    void tickHoverAnim()
+    {
+        if (!m_view || !m_view->viewport()) {
+            if (m_animTimer) {
+                m_animTimer->stop();
+            }
+            return;
+        }
+        const qreal dt = m_animClock.isValid() ? qBound<qreal>(0.004, static_cast<qreal>(m_animClock.restart()) / 1000.0, 0.050) : 0.016;
+        constexpr qreal kFadeInSec = 0.13;
+        constexpr qreal kFadeOutSec = 0.18;
+        constexpr qreal kGlideSec = 0.175;
+
+        bool anyActive = false;
+        bool changed = false;
+
+        const qreal target = (m_hoverActive && !m_dropTargetRect.isEmpty()) ? 1.0 : 0.0;
+        const qreal prevA = m_hoverAlpha;
+        m_hoverAlpha = (target > m_hoverAlpha) ? qMin<qreal>(1.0, m_hoverAlpha + dt / kFadeInSec)
+                                               : qMax<qreal>(0.0, m_hoverAlpha - dt / kFadeOutSec);
+        if (qAbs(m_hoverAlpha - prevA) > 0.0005) {
+            changed = true;
+        }
+        if (qAbs(m_hoverAlpha - target) > 0.001) {
+            anyActive = true;
+        } else {
+            m_hoverAlpha = target;
+        }
+
+        if (m_dropProgress < 0.999) {
+            m_dropProgress = qMin<qreal>(1.0, m_dropProgress + dt / kGlideSec);
+            changed = true;
+            if (m_dropProgress < 0.999) {
+                anyActive = true;
+            }
+        }
+
+        if (changed) {
+            m_view->viewport()->update();
+        }
+        if (!anyActive && m_animTimer) {
+            m_animTimer->stop();
+        }
+    }
 
     BadgeMeta cachedMetaFor(BaseInstance* inst)
     {
@@ -14677,6 +15397,16 @@ class AuraCardBadgeOverlay : public QObject {
     MainWindow* m_window = nullptr;
     InstanceView* m_view = nullptr;
     QHash<QString, BadgeMeta> m_cache;
+    QTimer* m_animTimer = nullptr;
+    QElapsedTimer m_animClock;
+    QPointF m_cursorPos;
+    QRectF m_dropStartRect;
+    QRectF m_dropTargetRect;
+    QString m_hoveredId;
+    qreal m_dropProgress = 1.0;
+    qreal m_hoverAlpha = 0.0;
+    bool m_hoverActive = false;
+    bool m_hoveredIsRust = false;
     bool m_inPaint = false;
 };
 
@@ -15030,23 +15760,29 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     // When the global settings page closes, we want to know about it and update our state
     connect(APPLICATION, &Application::globalSettingsApplied, this, &MainWindow::globalSettingsClosed);
 
+    statusBar()->setSizeGripEnabled(false);
+
     m_statusLeft = new QLabel(tr("No instance selected"), this);
     m_statusCenter = new QLabel(tr("Total playtime: 0s"), this);
+    m_statusLeft->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_statusLeft->setMinimumWidth(0);
     m_statusLeft->setContentsMargins(10, 0, 8, 0);
-    m_statusCenter->setContentsMargins(8, 0, 8, 0);
+    m_statusCenter->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    m_statusCenter->setContentsMargins(6, 0, 6, 0);
     statusBar()->addPermanentWidget(m_statusLeft, 1);
     statusBar()->addPermanentWidget(m_statusCenter, 0);
 
     // Live Side-by-Side RAM & CPU Telemetry Pill (hidden automatically when idle)
     auto* telemetryPill = new QLabel(this);
     telemetryPill->setObjectName(QStringLiteral("auraTelemetryPill"));
+    telemetryPill->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
     telemetryPill->setStyleSheet(QStringLiteral(R"(
         QLabel#auraTelemetryPill {
             background-color: rgba(24, 146, 94, 92);
             border: 1px solid rgba(135, 252, 198, 130);
             border-radius: 9px;
             padding: 1px 10px;
-            margin: 0px 4px;
+            margin: 0px 3px;
             color: #d8ffec;
             font-size: 11px;
             font-weight: 600;
@@ -15055,10 +15791,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     statusBar()->addPermanentWidget(telemetryPill, 0);
     new AuraTelemetryController(this, telemetryPill);
 
-    // Compact Quick Command Palette (Ctrl+K) pill right beside Feedback
-    auto* paletteStatusBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("settings")), tr("Aura Tools (Ctrl+K)"), this);
+    // Compact Quick Command Palette (Ctrl+K) pill right beside Feedback (never clipped!)
+    auto* paletteStatusBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("settings")), tr("Tools (Ctrl+K)"), this);
     paletteStatusBtn->setObjectName(QStringLiteral("auraPaletteStatusButton"));
     paletteStatusBtn->setCursor(Qt::PointingHandCursor);
+    paletteStatusBtn->setAttribute(Qt::WA_Hover, true);
+    paletteStatusBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     paletteStatusBtn->setFlat(true);
     paletteStatusBtn->setFixedHeight(22);
     paletteStatusBtn->setIconSize(QSize(13, 13));
@@ -15068,8 +15806,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
             background-color: rgba(255, 255, 255, 14);
             border: 1px solid rgba(165, 255, 218, 66);
             border-radius: 9px;
-            padding: 1px 9px 1px 8px;
-            margin: 0px 3px;
+            padding: 1px 8px 1px 7px;
+            margin: 0px 2px;
             color: #d8faea;
             font-size: 11px;
             font-weight: 600;
@@ -15086,17 +15824,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
     auto* feedbackStatusBtn = new QPushButton(makeFeedbackBubbleIcon(14), tr("Feedback"), this);
     feedbackStatusBtn->setObjectName(QStringLiteral("auraFeedbackStatusButton"));
     feedbackStatusBtn->setCursor(Qt::PointingHandCursor);
+    feedbackStatusBtn->setAttribute(Qt::WA_Hover, true);
+    feedbackStatusBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     feedbackStatusBtn->setFlat(true);
     feedbackStatusBtn->setFixedHeight(22);
     feedbackStatusBtn->setIconSize(QSize(14, 14));
-    feedbackStatusBtn->setToolTip(tr("Send feedback directly to Aura Launcher on GitHub (no browser redirect)"));
+    feedbackStatusBtn->setToolTip(tr("Send feedback to Aura Launcher on GitHub"));
     feedbackStatusBtn->setStyleSheet(QStringLiteral(R"(
         QPushButton#auraFeedbackStatusButton {
             background-color: rgba(255, 255, 255, 16);
             border: 1px solid rgba(165, 255, 218, 72);
             border-radius: 9px;
-            padding: 1px 10px 1px 8px;
-            margin: 0px 4px 0px 4px;
+            padding: 1px 9px 1px 8px;
+            margin: 0px 8px 0px 2px;
             color: #d8faea;
             font-size: 11px;
             font-weight: 600;
@@ -15616,6 +16356,11 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent), ui(new Ui::MainWi
 
     // Non-blocking background check for newer kkerneldev/Elyhorizon releases after startup settles
     QTimer::singleShot(4000, horizonMgr, [horizonMgr]() { horizonMgr->checkForUpdates(true, false); });
+
+    // Disable Prism's legacy ExternalUpdater auto-check (prevents "No Valid Release Assets: Windows-MSVC-Qt6" popup)
+    if (APPLICATION && APPLICATION->settings()) {
+        APPLICATION->settings()->set(QStringLiteral("AutoUpdate"), false);
+    }
 
     // Built-in continuous zero-data-loss Aura Launcher updater (GitHub Releases + 6x parallel download)
     auto* auraUpdater = new AuraSelfUpdater(this, [this](const QString& newTag) {
@@ -16830,6 +17575,10 @@ void MainWindow::on_actionSettings_triggered()
 
 void MainWindow::globalSettingsClosed()
 {
+    // Keep Prism's legacy ExternalUpdater disabled so AuraSelfUpdater handles updates cleanly
+    if (APPLICATION && APPLICATION->settings()) {
+        APPLICATION->settings()->set(QStringLiteral("AutoUpdate"), false);
+    }
     // FIXME: quick HACK to make this work. improve, optimize.
     APPLICATION->instances()->loadList();
     proxymodel->invalidate();
